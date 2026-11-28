@@ -55,8 +55,9 @@ Scorecard (deterministic for the same responses):
                       STRONG on its fix_sha / matched cases. A case without a fix_sha, or whose fix_sha does not
                       descend from bug_sha (fix_not_run on the entry), is listed under unmatched_cases in the summary
                       and is neither caught nor missed. A per-test FIX_NOT_RUN, FIX_FLAKY or FIX_INCOMPATIBLE is a
-                      matched miss. No matched case gives 0. A fix check or fix worktree that failed with an
-                      InfraError makes the scorecard ERROR.
+                      matched miss. No matched case gives 0. A Mode A/B fix check or a fix worktree setup that
+                      failed with an InfraError makes the scorecard ERROR; a Mode D unit whose fix check fails with
+                      an InfraError is recorded as FIX_NOT_RUN for its tests (a matched miss).
   any recall          vetted_recall_any: cases with any NEW_PR_BUG on the case, matched or not / cases
   false-positive rate controls with a NEW_PR_BUG verdict / controls
   <signal> recall/FP  cases / controls where that signal fired, per signal above (new_api, old, old_sometimes, pr_ci, pr_fails)
@@ -627,6 +628,7 @@ def hunt_entry(e: dict[str, Any], num: int, out: Path, dispatch_cmd: str | None,
     go_changed, web_changed = prepare.deps(repo, wt, wt_base, mb, head)
     wt_fix: Path | None = None
     fix_not_run: str | None = None
+    fix_error: str | None = None
     if e.get("fix_sha") and ("hunters" in signals or "review" in signals or "diff" in signals):
         # the commit that fixed the bug: a vetted test that passes there catches exactly what the fix removed
         try:
@@ -643,7 +645,7 @@ def hunt_entry(e: dict[str, Any], num: int, out: Path, dispatch_cmd: str | None,
                     prepare.webapp_deps(wt, candidate_wt_fix, head, fix)
                 wt_fix = candidate_wt_fix
         except InfraError as err:
-            fix_not_run = f"fix setup failed: {str(err)[-240:]}"
+            fix_not_run = fix_error = f"fix setup failed: {str(err)[-240:]}"
             wt_fix = None
     prep = {"repo": str(repo), "wt": str(wt), "wt_base": str(wt_base), "merge_base": mb, "head": head,
             "hunt_dir": str(hdir)}
@@ -710,7 +712,8 @@ def hunt_entry(e: dict[str, Any], num: int, out: Path, dispatch_cmd: str | None,
         results.append(old_signal(hdir, state))
     if "pr" in signals:
         results.append(pr_signal(hdir, state))
-    return {"results": results, "fix_not_run": fix_not_run}
+    fix_state = {"fix_not_run": fix_not_run, "fix_error": fix_error}
+    return {"results": results, **{k: v for k, v in fix_state.items() if v}}
 
 
 def score(entry: dict[str, Any]) -> tuple[bool, bool]:
@@ -776,6 +779,7 @@ def scorecard(manifest: dict[str, Any], hunted: dict[str, dict[str, Any]],
             f = flags(h, signals)
             tag_errors = [f"{r['hunter']}: {r['error']}" for r in h.get("results", []) if r.get("error")]
             tag_errors += [f"{r['hunter']} fix: {r['fix_error']}" for r in h.get("results", []) if r.get("fix_error")]
+            tag_errors += [h["fix_error"]] if h.get("fix_error") else []
             tag_errors += [f"{r['hunter']} vet: {r['vet_error']}" for r in h.get("results", []) if r.get("vet_error")]
             fixes = fix_counts(h)
             vet_error = _first(h, "vet_error")
@@ -786,7 +790,8 @@ def scorecard(manifest: dict[str, Any], hunted: dict[str, dict[str, Any]],
                          "raw": raw and "hunters" in signals,
                          "vetted": f["hunters_vetted"], **f, "admitted": admitted, "any": any(f[k] for k in FINDINGS),
                          "caught": _caught(h, kind == "case" and bool(e.get("fix_sha"))),
-                         "error": h.get("error"), "fix_error": _first(h, "fix_error"), "vet_error": vet_error,
+                         "error": h.get("error"), "fix_error": h.get("fix_error") or _first(h, "fix_error"),
+                         "vet_error": vet_error,
                          "old_error": _first(h, "old_error"), "pr_error": _first(h, "pr_error"),
                          "hunter_errors": tag_errors,
                          "has_fix": kind == "case" and bool(e.get("fix_sha")),

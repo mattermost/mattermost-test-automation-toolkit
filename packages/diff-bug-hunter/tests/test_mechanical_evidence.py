@@ -412,3 +412,14 @@ def test_a_kept_row_without_the_fix_stamp_reads_the_fix_file(tmp_path):
     h = tmp_path / "h"
     _strong_bug(h, _keep("A", "p::T"))
     assert ledger.keep_tier(h, [{**_keep("A", "p::T"), "mechanical_verdict": "NEW_PR_BUG"}]) == "Bug Proven"
+
+
+def test_an_archived_batch_keeps_its_own_fix_file_for_the_tier(tmp_path, monkeypatch):
+    monkeypatch.setenv("HUNT_TRUSTED_REF", trusted.WORKTREE)
+    h = tmp_path / "h"
+    _strong_bug(h, _keep("A", "p::T"))
+    hunt.stage_verdict(h)
+    ctx.archive_batch(h, 1)
+    assert not (h / "fix_A.json").exists() and (h / "batches" / "batch_1" / "fix_A.json").exists()
+    keep, _ = ledger.resolved_verdicts(h)
+    assert ledger.keep_tier(h, keep) == "Bug Proven"

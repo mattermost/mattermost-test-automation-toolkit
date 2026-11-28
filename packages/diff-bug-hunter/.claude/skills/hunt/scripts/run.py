@@ -1157,7 +1157,7 @@ def cmd_base(hdir: Path, state: dict[str, Any], tag: str) -> dict[str, Any]:
             o, gone = salvage_go(wt, state, tag, placed, failing=failing_arg, go_timeouts=go_timeouts, raw_errs=raw_errs)
             out.update(base_table({n: head[n] for n in unit_failing}, head_msgs, o))
             bugs = {n for n in unit_failing if out.get(n) == Verdict.NEW_PR_BUG}
-            confirmed = confirm_new_pr_bugs(wt, state, tag, placed, bugs, unit_failing, go_timeouts)
+            confirmed = confirm_new_pr_bugs(wt, state, tag, placed, bugs, failing_arg, go_timeouts)
             out.update(dict.fromkeys(bugs - confirmed, Verdict.FLAKY))
             for n, idents in gone.items():  # removed from the base copies: only confirmed PR-added APIs are NEW_API
                 if n in unit_failing:
