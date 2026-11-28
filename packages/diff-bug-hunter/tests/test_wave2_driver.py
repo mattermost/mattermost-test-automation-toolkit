@@ -330,12 +330,12 @@ def test_report_writes_only_kept_findings_in_the_schema_shape_and_gaps_in_the_au
                      tokens_out=20, cost_usd=0.25)
     out = report.write(hdir, "x")
     findings = json.loads((hdir / "findings.json").read_text())
-    assert out == {"tier": "Bug Proven", "findings": 1, "kept_tests": 1, "held": 1, "dropped": 0}
+    assert out == {"tier": "Regression, needs review", "findings": 1, "kept_tests": 1, "held": 1, "dropped": 0}
     assert set(findings[0]) == set(report.FINDING_KEYS)
     assert findings[0]["base_result"] == "NEW_PR_BUG" and findings[0]["head_result"] == "FAIL_3_OF_3"
     assert findings[0]["contradicts"] is None and findings[0]["actor_roles"] == []
     audit = (hdir / "audit.md").read_text()
-    assert "Bug Proven" in audit and "dispatch:B: B failed" in audit and "repro_cmd missing" in audit
+    assert "Regression, needs review" in audit and "dispatch:B: B failed" in audit and "repro_cmd missing" in audit
     assert "| dispatch | 1 | 2.0 | 100 | 60 | 30 | 20 | 0.2500 | 0 |" in audit
     assert "- Tokens in (cache write / cache read) / out: 100 (60 / 30) / 20" in audit
 
@@ -429,7 +429,7 @@ def test_end_to_end_go_bug_driver_writes_findings_audit_and_telemetry_and_resume
     assert json.loads((hdir / "run_A.json").read_text()) == {"calc::TestHuntA_ClampRangeAndIdentity": "FAIL_3_OF_3"}
     assert json.loads((hdir / "base_A.json").read_text()) == {"calc::TestHuntA_ClampRangeAndIdentity": "NEW_PR_BUG"}
     audit = (hdir / "audit.md").read_text()
-    assert "**Bug Proven**" in audit and "Telemetry" in audit
+    assert "**Regression, needs review**" in audit and "Telemetry" in audit
     rows = [json.loads(x) for x in (hdir / "telemetry.jsonl").read_text().splitlines()]
     stages = {r["stage"] for r in rows}
     assert {"step:prepare", "step:ctx", "step:dispatch", "step:run", "step:base", "step:vet", "step:report",
@@ -985,13 +985,13 @@ def test_report_keeps_archived_batch_findings_after_batch_switch(tmp_path):
     write_json(hdir / "verdict.json", {"vetted_present": True, "keep": [], "held": [drop_r]})
 
     res = report.write(hdir, "1")
-    assert res == {"tier": "Bug Proven", "findings": 1, "kept_tests": 1, "held": 1, "dropped": 1}
+    assert res == {"tier": "Regression, needs review", "findings": 1, "kept_tests": 1, "held": 1, "dropped": 1}
     findings = json.loads((hdir / "findings.json").read_text())
     assert len(findings) == 1 and findings[0]["root_cause"] == "a.go:10"
 
     counts, _c, reached, executable, mode_gaps = ledger._aggregate_modes(hdir)
     tier, _gaps = ledger._tier_and_gaps(hdir, counts, reached, executable, 0, 2, 2, mode_gaps, {})
-    assert tier == "Bug Proven"
+    assert tier == "Regression, needs review"
 
 
 def test_ledger_resolves_numeric_batches_supersedes_lesson_holds_and_archived_r(tmp_path):

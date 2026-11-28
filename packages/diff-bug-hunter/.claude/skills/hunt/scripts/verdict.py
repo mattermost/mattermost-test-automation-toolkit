@@ -5,7 +5,8 @@
 `vetted.json` (schema: ../vetted.schema.json) is the model's decision per candidate. This module decides what the
 author sees. A row is admitted (`keep`) only when ALL of these hold:
 
-  1. decision == KEEP;
+  1. decision == KEEP, or the mechanical verdict is NEW_PR_BUG and the fix verdict (fix_<tag>.json) is STRONG: both
+     are mechanical, so that row is admitted regardless of the skeptic decision;
   2. the mechanical verdict for the row's test is NEW_PR_BUG; or it is a Mode A/B row whose mechanical verdict is
      NEW_API and whose head run is FAIL_3_OF_3; or it is a Mode D row whose mechanical verdict is DIFF;
   3. entry_point is set (a real entry point the second test reproduces through);
@@ -13,8 +14,9 @@ author sees. A row is admitted (`keep`) only when ALL of these hold:
   5. the fix-commit check is not STRICTLY_WEAK. The mechanical result (fix_<tag>.json, fix_D.json, written by
      eval_bugs.py when a fix exists) decides; the model's fix_check can only add a STRICTLY_WEAK, never clear one.
 
-Every other row goes to `held` with the failing conditions named. The model can downgrade a row (DROP, HELD) but
-can never upgrade one: rule 2 reads the mechanical files, not the model's words.
+Every other row goes to `held` with the failing conditions named. The model can downgrade a row (DROP, HELD), except
+one rule 1 admits on its STRONG fix, and can never upgrade one: rule 2 reads the mechanical files, not the model's
+words.
 
 A missing vetted.json makes the result empty with `vetted_present` False; the ledger then reports "Partial".
 
@@ -156,9 +158,10 @@ def _held_reasons(hdir: Path, row: dict[str, Any]) -> list[str]:
     errs = row_errors(row)
     if errs:
         return [f"invalid row: {'; '.join(errs)}"]
-    if row["decision"] != Verdict.KEEP.value:
-        reasons.append(f"decision={row['decision']}")
     mech = mechanical_verdict(hdir, row)
+    fix_strong = mech == Verdict.NEW_PR_BUG.value and mechanical_fix(hdir, row) == Verdict.STRONG.value
+    if row["decision"] != Verdict.KEEP.value and not fix_strong:
+        reasons.append(f"decision={row['decision']}")
     if mech is None:
         reasons.append("no mechanical verdict for this id")
     elif not (mech == Verdict.NEW_PR_BUG.value or (row["source"] == "D" and mech == Verdict.DIFF.value)
@@ -180,7 +183,8 @@ def admissibility(hdir: Path) -> dict[str, Any]:
     """Split the vetted rows into what reaches the author and what stays in the HELD queue.
 
     Returns {"vetted_present": bool, "keep": [row...], "held": [{"row": row, "reasons": [str...]}...]}.
-    A keep row carries `mechanical_verdict`. A missing vetted.json yields no rows and vetted_present False.
+    A keep row carries `mechanical_verdict` and `mechanical_fix`, read from this batch's files. A missing vetted.json
+    yields no rows and vetted_present False.
     """
     rows = load_vetted(hdir)
     if rows is None:
@@ -192,7 +196,8 @@ def admissibility(hdir: Path) -> dict[str, Any]:
         if reasons:
             held.append({"row": row, "reasons": reasons})
         else:
-            keep.append({**row, "mechanical_verdict": mechanical_verdict(hdir, row)})
+            keep.append({**row, "mechanical_verdict": mechanical_verdict(hdir, row),
+                         "mechanical_fix": mechanical_fix(hdir, row)})
     return {"vetted_present": True, "keep": keep, "held": held}
 
 

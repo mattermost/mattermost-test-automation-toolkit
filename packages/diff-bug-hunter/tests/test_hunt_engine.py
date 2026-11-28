@@ -2376,7 +2376,8 @@ def test_eval_bugs_scores_a_real_bug_and_a_clean_control(tmp_path, monkeypatch, 
     out = capsys.readouterr().out
     assert code == 0 and "VERDICT: PASS" in out, out
     card = json.loads((tmp_path / "out" / "scorecard.json").read_text())
-    assert card["metrics"] == {"raw_recall": 1.0, "vetted_recall": 1.0, "fp_rate": 0.0, "raw_fp_rate": 0.0,
+    assert card["metrics"] == {"raw_recall": 1.0, "vetted_recall": 1.0, "vetted_recall_any": 1.0, "fp_rate": 0.0,
+                               "raw_fp_rate": 0.0,
                                "diff_recall": 0.0, "diff_fp_rate": 0.0,
                                "old_recall": 0.0, "old_fp_rate": 0.0, "combined_recall": 1.0, "combined_fp_rate": 0.0,
                                "new_api_recall": 0.0, "new_api_fp_rate": 0.0, "old_sometimes_recall": 0.0,

@@ -295,3 +295,20 @@ def test_single_line_go_candidate_swap_crlf_clean_untracked_and_invalid_parallel
     with pytest.raises(pr_tests.InfraError, match="HUNT_PR_TEST_PARALLEL"):
         pr_tests.cmd_pr(hdir, state)
     assert _clean(state["wt"])
+
+
+def test_old_break_needs_the_base_to_pass_three_times(tmp_path, monkeypatch):
+    hdir, state = make_hunt(tmp_path, "old_salvage")
+    real = old_tests.go_run
+    base_runs = {"n": 0}
+
+    def base_fails_on_its_second_run(w, patterns, race, into):
+        real(w, patterns, race, into)
+        if w == Path(state["wt_base"]):
+            base_runs["n"] += 1
+            if base_runs["n"] == 2:
+                into.results = dict.fromkeys(into.results, "FAIL")
+    monkeypatch.setattr(old_tests, "go_run", base_fails_on_its_second_run)
+    out = old_tests.cmd_old(hdir, state)
+    assert out["tests"]["sv::TestBreaks"] == "FLAKY"
+    assert _clean(state["wt"], state["wt_base"])

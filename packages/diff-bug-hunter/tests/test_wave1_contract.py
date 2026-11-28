@@ -309,14 +309,14 @@ def test_invalid_row_is_held_with_the_shape_error(tmp_path):
 
 # ---------------------------------------------------------------- A5: ledger tier calls the gate
 
-def test_ledger_bug_proven_iff_admissibility_keeps_a_row(tmp_path):
+def test_ledger_finding_tier_iff_admissibility_keeps_a_row(tmp_path):
     h = _hunt(tmp_path)
     _write_vetted(h, [_vetted_row(entry_point=None)])  # KEEP, but no entry point
     row = ledger.record("1", hdir=h, out_path=tmp_path / "a.jsonl")
     assert row["confidence_tier"] != "Bug Proven"
     _write_vetted(h, [_vetted_row()])
     row = ledger.record("1", hdir=h, out_path=tmp_path / "b.jsonl")
-    assert row["confidence_tier"] == "Bug Proven"
+    assert row["confidence_tier"] == "Regression, needs review"
 
 
 def test_ledger_has_one_tier_definition_and_it_uses_verdict_py():

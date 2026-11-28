@@ -14,14 +14,14 @@ Prefix is the source that writes the token. Values are the exact strings in JSON
 | `FAIL_3_OF_3` | RUN | Test failed all 3 head runs. The only input to vetting. |
 | `NOT_RUN` | RUN | Package did not compile or ran no test. Carries no result. |
 | `NOT_A_HEAD_FAILURE` | RUN | Test did not fail on head. Nothing to vet. |
-| `NEW_PR_BUG` | BASE | Fails 3/3 on head and passes on merge-base: the PR introduced the failure. Candidate only until vetted. |
+| `NEW_PR_BUG` | BASE | Fails 3/3 on head and passes 3/3 on merge-base: the PR introduced the failure. Candidate only until vetted. |
 | `PRE_EXISTING` | BASE | Fails on head and on merge-base: not introduced by the PR. |
 | `NEW_API` | BASE | Fails on head and cannot compile on merge-base because the PR adds the API it calls. Not a bug by itself. |
 | `BASE_UNCOMPILABLE` | BASE | Cannot compile on merge-base for another reason. Mode D: decide from the diff. |
 | `BASE_FAILS_DIFFERENTLY` | BASE | Fails on merge-base with a different failure. Decide from the diff. |
 | `NOT_RUN_ON_BASE` | BASE | Test or package did not run on merge-base. Decide from the diff. |
 | `UNVETTED` | BASE | Failing head test with no usable base result (missing or stale base file). |
-| `OLD_TEST_BREAKS` | OLD | Existing test fails 3/3 on head and passes on merge-base: the PR changed behaviour. |
+| `OLD_TEST_BREAKS` | OLD | Existing test fails 3/3 on head and passes 3/3 on merge-base: the PR changed behaviour. |
 | `OLD_TEST_SOMETIMES_BREAKS` | OLD | Existing test fails some head runs and passes 3/3 on merge-base. |
 | `OLD_TEST_UNCOMPILABLE` | OLD | Existing test no longer compiles against the head API. Listed, not a finding. |
 | `PR_TEST_FAILS_UNDER_CI` | PR | The PR's own test passes without CI flags and fails with ENABLE_FULLY_PARALLEL_TESTS=true. |

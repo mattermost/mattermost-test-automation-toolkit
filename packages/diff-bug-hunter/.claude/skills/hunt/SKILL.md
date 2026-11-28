@@ -107,19 +107,20 @@ and hunt dir, and a lock makes a second one stop with `INFRA_ERROR` while the fi
    - Always also run `run.py mutants <pr> PR` (a PR without tests in the hunted packages scores every mutant `SURVIVED`).
 7. **Report in chat only:**
    - **Verdict (confidence tier — never use a bare binary "Clean"):**
-     - **`Bug Proven`** — at least one vetted `NEW_PR_BUG` (from Mode A, B, or R; note that a Mode R `PROVEN` thread with
-       `base_verdict == "PRE_EXISTING"` reports under **Pre-Existing Bug** and does **not** escalate the PR's overall
-       verdict to `Bug Proven`), an unannounced / existing-data-breaking /
-       normalization-breaking `OLD_TEST_BREAKS` / `OLD_TEST_SOMETIMES_BREAKS`, a `PR_TEST_FAILS_UNDER_CI`,
-       or a confirmed `/verify` `REGRESSION` / unexplained `DIFF`.
+     - **`Bug Proven`** — a vetted `NEW_PR_BUG` whose test also passes 3/3 on the case's fix commit (`STRONG`). Both are
+       mechanical: no skeptic vote decides it. A live PR has no fix commit, so the tool does not print this tier there.
+     - **`Regression, needs review`** — a vetted `NEW_PR_BUG` the skeptic kept, with no `STRONG` fix verdict. The merge-base
+       passes and the head fails 3/3, so the KEEP stands behind it. Reported for review, not as proven.
      - **`Behaviour change, needs review`** — a vetted row the skeptic kept on a Mode D `DIFF` or a Mode A/B `NEW_API`:
        the merge-base has no `NEW_PR_BUG` for it, so the KEEP alone stands behind it. Reported for review, not as proven.
      - **`Partial or Unverified Coverage`** — no bug proven, AND at least one coverage gap occurred: any batch deferred
        (`batch 1/N` with `N > 1` without `--all-batches`), any hunter `EMPTY` or failed repair, any `NOT_RUN` / `INFRA_ERROR`
        / `BASE_UNCOMPILABLE` / `BASE_FAILED` / `RECORDER_FAILED` / `NO_RECORDS` / `NONDETERMINISTIC` / `FLAKY` /
-       `PR_TEST_FAILS` / unresolved `NEW_API`, any Mode R thread `UNPROVABLE_DYNAMICALLY` (including `UNVETTED`), or Mode A
-       `0/Y` changed lines reached (`Y > 0`), or a Mode A run whose changed lines were never measured (no
-       `run_A.coverage.json`), or a race-detector failure on head (`race detector fired on head in <test>`). List every
+       `PR_TEST_FAILS` / unresolved `NEW_API`, any Mode R thread `UNPROVABLE_DYNAMICALLY` (including `UNVETTED` and a
+       `FLAKY` merge-base), or Mode A `0/Y` changed lines reached (`Y > 0`), or a Mode A run whose changed lines were never
+       measured (no `run_A.coverage.json`), or a Mode A test whose coverage could not be measured
+       (`changed-line coverage not measured for <test> (Mode A)`), or a race-detector failure on head
+       (`race detector fired on head in <test>`). List every
        specific gap explicitly so a reviewer knows exactly what was not proven clean.
      - **`High-Confidence Clean`** — no bug proven, AND every batch ran, Modes A/B/D (and R when qualifying threads exist)
        completed without `EMPTY`/compile/infra errors, `old_tests.py` and `pr_tests.py` had no `NOT_RUN`/flaky/failure, zero
@@ -131,7 +132,8 @@ and hunt dir, and a lock makes a second one stop with `INFRA_ERROR` while the fi
      showing `path:line`, triage (`open_current` / `resolved_not_outdated` / `open_outdated_high_severity`), severity,
      verdict (`PROVEN` [+ `base_verdict`] / `DISPROVEN` / `UNPROVABLE_DYNAMICALLY`), test name(s), and reason, plus count of
      skipped threads (e.g. `resolved and outdated`). A `PROVEN` thread with `base_verdict == "PRE_EXISTING"` reports under
-     **Pre-Existing Bug** rather than escalating the PR's overall verdict to `Bug Proven`; an unvetted failing head test
+     **Pre-Existing Bug** rather than escalating the PR's overall verdict; a kept Mode R `NEW_PR_BUG` on a live PR is
+     `Regression, needs review` (`Bug Proven` needs a `STRONG` fix verdict); an unvetted failing head test
      (missing or stale `base_R.json`) stays `UNPROVABLE_DYNAMICALLY` (`UNVETTED`) until `run.py base <pr> R` runs. Skip
      section for range targets.
    - **Behaviour change the PR's tests absorbed**: each `OLD_TEST_BREAKS` / `OLD_TEST_SOMETIMES_BREAKS` with its failure

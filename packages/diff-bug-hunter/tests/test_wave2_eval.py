@@ -27,8 +27,8 @@ def _commit(repo: Path, name: str) -> str:
 
 
 def _card(**metrics: float) -> dict[str, Any]:
-    return {"metrics": {"vetted_recall": 0.5, "fp_rate": 0.0, **metrics}, "rows": [{"kind": "case", "id": "c1"}],
-            "errors": []}
+    return {"metrics": {"vetted_recall": 0.5, "vetted_recall_any": 0.5, "fp_rate": 0.0, **metrics},
+            "rows": [{"kind": "case", "id": "c1", "caught": None}], "errors": []}
 
 
 # ------------------------------------------------------------------ A6: every author-reaching FP rate is gated

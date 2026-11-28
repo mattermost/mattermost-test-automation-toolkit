@@ -23,12 +23,13 @@ from pathlib import Path
 from typing import Any
 
 from hunt_common import InfraError, hunt_dir, load_json, read_state, scratch, target_key, under, write_json
-from verdict import admissibility, mechanical_verdict
+from verdict import admissibility, mechanical_fix, mechanical_verdict
 from verdicts import Verdict
 
 _BAD_RUN = frozenset({Verdict.FLAKY, Verdict.SKIP, "(package failed)"})
 GO_RACE_MARK = "race detected during execution of test"
-_BAD_BASE = frozenset({Verdict.NEW_API, Verdict.BASE_UNCOMPILABLE, Verdict.BASE_FAILS_DIFFERENTLY, Verdict.NOT_RUN_ON_BASE, Verdict.UNVETTED})
+_BAD_BASE = frozenset({Verdict.NEW_API, Verdict.BASE_UNCOMPILABLE, Verdict.BASE_FAILS_DIFFERENTLY, Verdict.NOT_RUN_ON_BASE, Verdict.UNVETTED,
+                       Verdict.FLAKY})
 _BAD_DIFF = frozenset({Verdict.RECORDER_FAILED, Verdict.BASE_FAILED, Verdict.BASE_UNCOMPILABLE, Verdict.NO_RECORDS, Verdict.NONDETERMINISTIC})
 
 
@@ -228,10 +229,18 @@ def _aggregate_modes(hdir: Path) -> tuple[dict[str, int], dict[str, set[str]], i
         if isinstance(cov_data, dict):
             reached_sum += int(cov_data.get("reached") or 0)
             exec_sum += int(cov_data.get("executable") or 0)
+            if _unmeasured(bdir):
+                mode_gaps = True  # unmeasured lines are missing from `executable`, so that count is no evidence of Clean
         elif (bdir / "run_A.json").exists():
             mode_gaps = True  # Mode A ran but its changed lines were never measured: Clean needs that evidence
 
     return counts, caught_by_tag, reached_sum, exec_sum, mode_gaps
+
+
+def _unmeasured(bdir: Path) -> list[str]:
+    tests = _read_optional_dict(bdir / "run_A.coverage.json").get("tests")
+    return [f"changed-line coverage not measured for {ident} (Mode A)" for ident, t in sorted(tests.items())
+            if isinstance(t, dict) and t.get("verdict") == Verdict.UNKNOWN] if isinstance(tests, dict) else []
 
 
 def _skipped_info(hdir: Path) -> tuple[int, dict[str, str]]:
@@ -252,12 +261,17 @@ def _skipped_info(hdir: Path) -> tuple[int, dict[str, str]]:
 
 
 def keep_tier(hdir: Path, keep: list[dict[str, Any]]) -> str:
-    """Bug Proven only when a kept row has a merge-base NEW_PR_BUG oracle. A kept Mode D DIFF or Mode A/B NEW_API has no
-    such oracle, so the skeptic's KEEP alone stands behind it: that is a behaviour change for the author to review."""
+    """Bug Proven needs a merge-base NEW_PR_BUG and a STRONG fix verdict, both mechanical, so no skeptic vote is in it. A
+    kept NEW_PR_BUG without that fix is a regression for the author to review. A kept Mode D DIFF or Mode A/B NEW_API has
+    no such oracle: the skeptic's KEEP alone stands behind it, a behaviour change for the author to review."""
+    tier = "Behaviour change, needs review"
     for row in keep:
-        if (row.get("mechanical_verdict") or mechanical_verdict(hdir, row)) == Verdict.NEW_PR_BUG:
+        if (row.get("mechanical_verdict") or mechanical_verdict(hdir, row)) != Verdict.NEW_PR_BUG:
+            continue
+        if (row["mechanical_fix"] if "mechanical_fix" in row else mechanical_fix(hdir, row)) == Verdict.STRONG:
             return "Bug Proven"
-    return "Behaviour change, needs review"
+        tier = "Regression, needs review"
+    return tier
 
 
 def race_reports(hdir: Path) -> list[str]:
@@ -265,11 +279,21 @@ def race_reports(hdir: Path) -> list[str]:
     out. The detector is mechanical evidence, so it stands whatever the run count or the skeptic made of the test."""
     out: list[str] = []
     for bdir in _batch_dirs(hdir):
-        for tag in ("A", "A2", "B"):
+        for tag in ("A", "A2", "B", "R"):
             base = _read_optional_dict(bdir / f"base_{tag}.json")
             for ident, text in sorted(_read_optional_dict(bdir / f"run_{tag}.messages.json").items()):
                 if GO_RACE_MARK in str(text) and base.get(ident) != Verdict.PRE_EXISTING:
                     out.append(f"race detector fired on head in {ident} (Mode {tag})")
+    return out
+
+
+def keep_gaps(hdir: Path, keep: list[dict[str, Any]]) -> list[str]:
+    """Gap lines that stay visible under a kept finding: head races, and, for a behaviour change, the ids that have no
+    merge-base oracle (the tier already says so; the ids say which rows)."""
+    out = race_reports(hdir)
+    if keep_tier(hdir, keep) == "Behaviour change, needs review":
+        ids = ", ".join(str(row.get("id", "")) for row in keep)
+        out.insert(0, f"{len(keep)} kept finding(s) with no merge-base oracle: {ids}")
     return out
 
 
@@ -291,7 +315,7 @@ def _tier_and_gaps(hdir: Path, counts: dict[str, int],
     # A1: only a vetted row that passes verdict.admissibility (and any post-filter in verdict.json) reaches the author.
     resolved_keep, resolved_held = resolved_verdicts(hdir)
     if resolved_keep:
-        return keep_tier(hdir, resolved_keep), []
+        return keep_tier(hdir, resolved_keep), keep_gaps(hdir, resolved_keep)
     batch_unvetted = any(_batch_has_raw_bug(bdir) and not _batch_is_vetted(bdir, hdir) for bdir in _batch_dirs(hdir))
     whole_pr_raw = (
         has_r_bug
@@ -335,7 +359,8 @@ def _tier_and_gaps(hdir: Path, counts: dict[str, int],
     races = race_reports(hdir)
     if not gaps and not races:
         return "High-Confidence Clean", []
-    return "Partial or Unverified Coverage", (["unvetted findings"] if unvetted else []) + races
+    unmeasured = [line for bdir in _batch_dirs(hdir) for line in _unmeasured(bdir)]
+    return "Partial or Unverified Coverage", (["unvetted findings"] if unvetted else []) + unmeasured + races
 
 
 def _export_escapes(hdir: Path, state: dict[str, Any], pr_key: str,

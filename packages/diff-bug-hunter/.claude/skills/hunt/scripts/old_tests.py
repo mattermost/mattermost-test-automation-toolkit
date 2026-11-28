@@ -12,8 +12,9 @@ by itself: an intended change fails the same way, so the report sets it against 
 Per Go package with edited or deleted *_test.go files, the head worktree gets the merge-base set of test files (edited
 ones reverted, deleted ones restored, PR-added ones moved aside, since they may use the PR's new helpers) on top of the
 head production code. Only the Test functions whose body changed, that were deleted, or that call a changed helper of
-the same file run: 3 times on head without -race, then once on the merge-base. Jest: each edited or deleted
-*.test.[jt]s(x) file runs whole, with its snapshot file reverted too.
+the same file run: 3 times on head without -race, then once on the merge-base, and 3 times there when a test failed
+on head in some runs, or in all 3 and passed that first base run. Jest: each edited or deleted *.test.[jt]s(x) file runs
+whole, with its snapshot file reverted too.
 
 Store tests live in non-_test.go files under a storetest/ dir and are called from other packages' tests
 (`StoreTest(t, storetest.TestStatusStore)`): an edited or deleted storetest file is swapped back to its merge-base
@@ -25,7 +26,7 @@ most). Only the deleted Test functions are OLD_TEST_UNCOMPILABLE; an error outsi
 function left) loses the whole unit, as before. Test files of generated layers (retrylayer, timerlayer, ...) are not run:
 their tests fire mechanically whenever a store method is added.
 
-Verdicts: OLD_TEST_BREAKS (fails 3/3 on head, passes on base), OLD_TEST_SOMETIMES_BREAKS (fails on head in some of the
+Verdicts: OLD_TEST_BREAKS (fails 3/3 on head, passes 3/3 on base), OLD_TEST_SOMETIMES_BREAKS (fails on head in some of the
 3 runs, passes 3/3 on base: a probabilistic break), PASS, FLAKY, SKIP, PRE_EXISTING (fails on base too),
 NOT_RUN_ON_BASE, OLD_TEST_UNCOMPILABLE (the head API no longer fits the old test: the detail says why), NOT_RUN.
 Exit codes: 0 ok, 2 INFRA_ERROR.
@@ -63,7 +64,7 @@ from hunt_common import (
     under,
     write_json,
 )
-from run import PACKAGE_FAILED, CompileError, Outcome, classify, ensure_clean, go_root, go_run, jest_run
+from run import PACKAGE_FAILED, CompileError, Outcome, base_passes, classify, ensure_clean, go_root, go_run, jest_run
 from verdicts import Verdict
 
 GO_TEST = re.compile(r"^func (Test(?:[A-Z_0-9]\w*)?)\((?:\w+ )?\*(?:\w+\.)?T\)")
@@ -294,8 +295,8 @@ def _salvage(wt: Path, unit: dict[str, Any], swap: Swap, tests: list[str], error
 
 def _run_unit(wt: Path, wt_base: Path, unit: dict[str, Any], swap: Swap,
               base_swap: Swap) -> tuple[dict[str, str], dict[str, str]]:
-    """One Go package or Jest file: RUNS on head with the base tests swapped in, once on base (three times when a test
-    failed on head only some of the runs)."""
+    """One Go package or Jest file: RUNS on head with the base tests swapped in, once on base (RUNS times when a test
+    failed on head in only some of the runs, or in all of them and passed the first base run)."""
     go = unit["lang"] == "go"
     key = unit["key"]
     tests = list(unit["tests"])
@@ -343,7 +344,11 @@ def _run_unit(wt: Path, wt_base: Path, unit: dict[str, Any], swap: Swap,
             and not n.endswith(f"::{PACKAGE_FAILED}")]
     try:
         base = run_once(wt_base, tests)
-        more = [run_once(wt_base, [n.split("::", 1)[1] for n in some] if go else tests) for _ in range(RUNS - 1)] if some else []
+        breaks = [n for n in names if classify(seen[n]) == Verdict.FAIL_3_OF_3 and base_passes(base, n)]
+        again = some + breaks
+        whole = not go or any(n.endswith(f"::{PACKAGE_FAILED}") for n in breaks)
+        only = tests if whole else [n.split("::", 1)[1] for n in again]
+        more = [run_once(wt_base, only) for _ in range(RUNS - 1)] if again else []
     except CompileError as e:
         out: dict[str, str] = {f"{key}::{n}": Verdict.NOT_RUN for n in (tests if go else [unit["file"]])}
         out_msgs = {f"{key}::*": f"base uncompilable: {str(e)[-1500:]}"}
@@ -359,6 +364,8 @@ def _run_unit(wt: Path, wt_base: Path, unit: dict[str, Any], swap: Swap,
         v = verdict(seen[n], base.results.get(n), base.packages.get(n.split("::", 1)[0]), n)
         if n in some and v == Verdict.FLAKY and all(o.results.get(n) == Verdict.PASS for o in [base, *more]):
             v = Verdict.OLD_TEST_SOMETIMES_BREAKS
+        if n in breaks and v == Verdict.OLD_TEST_BREAKS and not all(base_passes(o, n) for o in more):
+            v = Verdict.FLAKY
         table[n] = v
         failure = next((h.messages[n] for h in heads if n in h.messages), None)
         if v != Verdict.PASS and failure is not None:

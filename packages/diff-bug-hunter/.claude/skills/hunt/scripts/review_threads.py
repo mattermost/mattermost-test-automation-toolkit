@@ -95,7 +95,7 @@ _BADGE_LINE = re.compile(
 )
 _BASE_VERDICT_PRIORITY = (
     Verdict.NEW_PR_BUG, Verdict.NEW_API, Verdict.BASE_FAILS_DIFFERENTLY, Verdict.BASE_UNCOMPILABLE,
-    Verdict.NOT_RUN_ON_BASE, Verdict.SKIP, Verdict.UNVETTED, Verdict.PRE_EXISTING,
+    Verdict.NOT_RUN_ON_BASE, Verdict.FLAKY, Verdict.SKIP, Verdict.UNVETTED, Verdict.PRE_EXISTING,
 )
 
 
@@ -537,6 +537,10 @@ def compute_verdicts(hdir: Path) -> dict[str, Any]:
                     f"failing 3/3 on head ({', '.join(failing)}), but merge-base vetting is missing or stale; "
                     f"run `run.py base {pr_ref} R` then rerun `review_threads.py verdicts {pr_ref}`"
                 )
+            elif bv == Verdict.FLAKY:
+                entry["verdict"] = Verdict.UNPROVABLE_DYNAMICALLY
+                entry["base_verdict"] = Verdict.FLAKY
+                entry["reason"] = f"failing 3/3 on head ({', '.join(failing)}), but the merge-base runs disagree (FLAKY)"
             else:
                 entry["verdict"] = Verdict.PROVEN
                 entry["base_verdict"] = bv

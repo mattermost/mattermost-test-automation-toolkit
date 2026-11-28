@@ -34,7 +34,7 @@ def test_raw_new_pr_bug_without_vetted_is_partial_with_gap(tmp_path):
     assert "unvetted findings" in row["gaps"]
 
 
-def test_vetted_keep_is_bug_proven(tmp_path):
+def test_vetted_keep_without_a_fix_is_a_regression(tmp_path):
     # A1: a KEEP reaches the author only when its mechanical verdict is NEW_PR_BUG and it has an entry point and repro.
     h = _hunt(tmp_path)
     keep = {"id": "p::T", "source": "A", "decision": "KEEP", "reason": "real", "file_line": "x.go:1", "caller": "api4",
@@ -42,16 +42,16 @@ def test_vetted_keep_is_bug_proven(tmp_path):
             "severity": "major", "fix_check": None}
     (h / "vetted.json").write_text(json.dumps({"rows": [{"id": "x", "decision": "DROP"}, keep]}))
     row = _rec(h, tmp_path)
-    assert row["confidence_tier"] == "Bug Proven" and row["gaps"] == []
+    assert row["confidence_tier"] == "Regression, needs review" and row["gaps"] == []
 
 
-def test_vetted_list_form_keep_is_bug_proven(tmp_path):
+def test_vetted_list_form_keep_without_a_fix_is_a_regression(tmp_path):
     h = _hunt(tmp_path)
     keep = {"id": "p::T", "source": "A", "decision": "KEEP", "reason": "real", "file_line": "x.go:1", "caller": "api4",
             "entry_point": "api4 GET /x", "repro_cmd": "go test ./x -run TestHuntA_T", "evidence_path": "run_A.json",
             "severity": "major", "fix_check": None}
     (h / "vetted.json").write_text(json.dumps([keep]))
-    assert _rec(h, tmp_path)["confidence_tier"] == "Bug Proven"
+    assert _rec(h, tmp_path)["confidence_tier"] == "Regression, needs review"
 
 
 def test_vetted_all_drop_is_not_bug_proven(tmp_path):
