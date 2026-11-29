@@ -917,10 +917,22 @@ def _strip_go_comments(src: str) -> str:
 
 
 def _declared_go_pkg(pkg_dir: Path) -> str | None:
-    for p in sorted(pkg_dir.glob("*.go")):
-        if p.name.endswith("_test.go"):
+    try:
+        p = sh(["go", "list", "-find", "-e", "-f", "{{.Name}}", "."], pkg_dir, check=False, timeout=30)
+        if p.returncode == 0 and p.stdout.strip():
+            name = p.stdout.strip().splitlines()[0].strip()
+            if re.fullmatch(r"\w+", name):
+                return name
+    except InfraError:
+        pass
+    for p_file in sorted(pkg_dir.glob("*.go")):
+        if p_file.name.endswith("_test.go"):
             continue
-        m = re.search(r"^\s*package\s+(\w+)\b", _strip_go_comments(p.read_text(errors="replace")), re.M)
+        raw = p_file.read_text(errors="replace")
+        hdr = raw.split("package ", 1)[0]
+        if re.search(r"^\s*//(?:go:build|\s*\+build)\s+ignore\b", hdr, re.M):
+            continue
+        m = re.search(r"^\s*package\s+(\w+)\b", _strip_go_comments(raw), re.M)
         if m:
             return m.group(1)
     return None

@@ -2455,8 +2455,6 @@ def test_round18_verify_ui_fixes(tmp_path):
 
 
 def test_round19_run_eval_and_verify_ui_fixes(tmp_path, monkeypatch):
-    from conftest import VERIFY_UI, _node_env
-
     # 1. run.py: fixed URL ports in assertion messages are preserved, while transport errors normalize
     assert run.base_verdict(
         "pkg::T", Verdict.FAIL, {"pkg::T": Verdict.FAIL_3_OF_3},
@@ -2578,6 +2576,11 @@ def test_round19_run_eval_and_verify_ui_fixes(tmp_path, monkeypatch):
         1, tmp_path / "eval_out", None, ("hunters",),
     )
     assert entry_res["results"][-1]["admissibility"]["keep"] == ["p::TestHuntA_1"]
+
+
+@needs_node
+def test_round19_verify_ui_node_checks(tmp_path):
+    from conftest import VERIFY_UI
 
     # 10-12. verify_ui.mjs: Secure cookie on non-localhost HTTP, step classification vs InfraError, TLS errors
     js = (
@@ -2953,7 +2956,6 @@ def test_round22_rework_fixes(tmp_path, monkeypatch):
     import ledger
     import report
     import verdict
-    from conftest import VERIFY_UI, JsonHandler, _node_env, http_server
     from hunt_common import InfraError
 
     # 1. ctx.py: fix_*.json is archived and reset with its batch / whole-PR reset
@@ -3152,6 +3154,11 @@ print(json.dumps({"total_cost_usd": 0.05}))
     write_json(h_bm / "diff_D.json", {"p::D": Verdict.SAME})
     _, _, _, _, mg_bm = ledger._aggregate_modes(h_bm)
     assert mg_bm is False
+
+
+@needs_node
+def test_round22_verify_ui_server_reachable_ping(tmp_path):
+    from conftest import VERIFY_UI, JsonHandler, http_server
 
     # 17. verify_ui.mjs: serverReachable probes /api/v4/system/ping
     seen_paths: list[str] = []
@@ -3370,9 +3377,15 @@ def test_round24_coderabbit_fixes(tmp_path, monkeypatch):
         assert dispatch.saved_stop_reason(req_clr) == "end_turn"
         cnt_mt.unlink(missing_ok=True)
         req_omit = build_requests.write(h_mt, "D", "sys", {"omit_check": 1}, build_requests.HUNTER_SCHEMA)
+        dispatch.write_atomic(
+            dispatch.stop_reason_file(req_omit),
+            {"request_sha": dispatch.request_sha(req_omit), "stop_reason": "max_tokens"},
+        )
+        assert dispatch.saved_stop_reason(req_omit) == "max_tokens"
         res_omit = dispatch.dispatch(req_omit, hdir=h_mt, tag="D", sleep=lambda _: None, strict_schema=True)
         assert res_omit.stop_reason == ""
         assert dispatch.saved_stop_reason(req_omit) == ""
+        assert not dispatch.stop_reason_file(req_omit).exists()
 
     # 4. hunt.py: stale request.retry.json from earlier initial request does not suppress retry for new empty answer
     h_rt = tmp_path / "h_rt"
@@ -3526,19 +3539,26 @@ def test_round24_coderabbit_fixes(tmp_path, monkeypatch):
         assert eval_bugs.cmd_fix(h_fx, {"targets": [{"dir": "pkg1"}]}, "A", tmp_path) == {
             "pkg1::TestHuntA_T": Verdict.FIX_NOT_RUN}
 
-    # 12. eval_bugs.py: cmd_fix_diff requires fresh base/fix records even with <no record> example
+    # 12. eval_bugs.py: cmd_fix_diff requires fresh base/fix records from all four executions even with <no record> example
     h_nr = tmp_path / "h_nr"
     write_json(h_nr / "diff_D.json", {"pkg::TestHuntD_X": Verdict.DIFF})
     write_json(h_nr / "diff_D.examples.json", {"pkg::TestHuntD_X": {"examples": [{"i": 3, "input": 3, "base": run.NO_RECORD, "head": 9}]}})
     write_json(h_nr / "D" / "response.json", {"files": [{"path": "pkg/hunt_d_test.go", "content": ""}]})
+    omit_stem: dict[str, str | None] = {"v": None}
     with monkeypatch.context() as mp:
         mp.setattr(run, "ensure_clean", lambda *_a: None)
         mp.setattr(run, "place", lambda *_a: [])
         mp.setattr(run, "unplace", lambda *_a: None)
-        mp.setattr(run, "_diff_unit_pass", lambda *_a, **_k: (
-            run.Outcome(results={"pkg::TestHuntD_X": Verdict.PASS}, packages={"pkg": Verdict.PASS}), {}, {}, {}, []))
-        assert eval_bugs.cmd_fix_diff(h_nr, {"wt_base": str(tmp_path), "targets": [{"dir": "pkg"}]}, tmp_path) == {
-            "pkg::TestHuntD_X": Verdict.FIX_NOT_RUN}
+        mp.setattr(run, "_diff_unit_pass", lambda _w, _s, _t, _u, _td, stem, **_k: (
+            run.Outcome(results={"pkg::TestHuntD_X": Verdict.PASS}, packages={"pkg": Verdict.PASS}),
+            {} if stem == omit_stem["v"] else {("pkg", "HuntD_X"): {0: {"input": 0, "output": "ok"}}},
+            {}, {}, [],
+        ))
+        st_nr = {"wt_base": str(tmp_path), "targets": [{"dir": "pkg"}]}
+        assert eval_bugs.cmd_fix_diff(h_nr, st_nr, tmp_path) == {"pkg::TestHuntD_X": Verdict.STRONG}
+        for bad_stem in ("fix", "fix2", "fixbase", "fixbase2"):
+            omit_stem["v"] = bad_stem
+            assert eval_bugs.cmd_fix_diff(h_nr, st_nr, tmp_path) == {"pkg::TestHuntD_X": Verdict.FIX_NOT_RUN}
 
     # 13. ledger.py & report.py: driver.json gap reasons appear in ledger gaps and once in audit.md
     h_dg = tmp_path / "h_dg"
@@ -3562,6 +3582,7 @@ def test_round24_coderabbit_fixes(tmp_path, monkeypatch):
         (side / "client_other").mkdir(parents=True)
         (side / "pkg").mkdir(parents=True)
         (side / "go.mod").write_text("module m\n\ngo 1.21\n")
+        (side / "client" / "v2" / "a_generate.go").write_text("//go:build ignore\n\npackage main\nfunc main() {}\n")
         (side / "client" / "v2" / "c.go").write_text("package client\nfunc Existing() {}\n")
         (side / "client_other" / "c.go").write_text("package client\nfunc NewOption() {}\n")
         (side / "pkg" / "p.go").write_text("package pkg\nconst (\n\tOld = 1\n)\n")
