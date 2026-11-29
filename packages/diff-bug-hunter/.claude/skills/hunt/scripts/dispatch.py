@@ -195,6 +195,21 @@ def sidecar(request: Path) -> Path:
     return request.with_name(request.name + ".dispatched")
 
 
+def stop_reason_file(request: Path) -> Path:
+    return request.with_name(request.name + ".stop_reason")
+
+
+def saved_stop_reason(request: Path) -> str:
+    try:
+        raw = load_json(stop_reason_file(request))
+        if isinstance(raw, dict) and raw.get("request_sha") == request_sha(request):
+            sr = raw.get("stop_reason")
+            return sr if isinstance(sr, str) else ""
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
 def response_path(request: Path) -> Path:
     data = load_json(request)
     if not isinstance(data, dict) or not isinstance(data.get("response_path"), str):
@@ -309,7 +324,14 @@ def dispatch(request: Path, *, cmd: str | None = None, hdir: Path | None = None,
     request = request.resolve()
     hdir = hdir or request.parent.parent
     tag = tag or request.parent.name
-    resp = response_path(request).resolve()
+    raw_bytes = request.read_bytes()
+    req_digest = hashlib.sha256(raw_bytes).hexdigest()
+    req_obj = loads_lossy(raw_bytes.decode("utf-8", errors="replace"))
+    if not isinstance(req_obj, dict):
+        raise InfraError(f"{request} is not a JSON object")
+    if not isinstance(req_obj.get("response_path"), str):
+        raise InfraError(f"{request} has no response_path")
+    resp = Path(req_obj["response_path"]).resolve()
     locks_dir = scratch() / "dispatch-locks"
     locks_dir.mkdir(parents=True, exist_ok=True)
     lock_path = locks_dir / f"{hashlib.sha256(str(resp).encode()).hexdigest()[:16]}.lock"
@@ -317,23 +339,26 @@ def dispatch(request: Path, *, cmd: str | None = None, hdir: Path | None = None,
         fcntl.flock(lock_fh, fcntl.LOCK_EX)
         try:
             return _dispatch_locked(
-                request, resp, hdir=hdir, tag=tag, cmd=cmd, sleep=sleep,
+                request, resp, req_digest=req_digest, req_obj=req_obj, hdir=hdir, tag=tag, cmd=cmd, sleep=sleep,
                 strict_schema=strict_schema, no_prompt_cache=no_prompt_cache, budget_check=budget_check,
             )
         finally:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
 
 
-def _dispatch_locked(request: Path, resp: Path, *, hdir: Path, tag: str, cmd: str | None,
+def _dispatch_locked(request: Path, resp: Path, *, req_digest: str, req_obj: dict[str, Any],
+                     hdir: Path, tag: str, cmd: str | None,
                      sleep: Callable[[float], None], strict_schema: bool, no_prompt_cache: bool | None,
                      budget_check: Callable[[], bool] | None) -> DispatchResult:
-    raw_bytes = request.read_bytes()
-    req_digest = hashlib.sha256(raw_bytes).hexdigest()
-    req_obj = loads_lossy(raw_bytes.decode("utf-8", errors="replace"))
-    if not isinstance(req_obj, dict):
-        raise InfraError(f"{request} is not a JSON object")
+    if request_sha(request) != req_digest:
+        raise DispatchError(f"request {request} changed before dispatch lock was acquired; leaving new request unanswered")
     schema = req_obj.get("schema")
-    if is_answered(request):
+    side = sidecar(request)
+    try:
+        side_ok = side.read_text().strip() == req_digest and resp.exists()
+    except OSError:
+        side_ok = False
+    if side_ok:
         if strict_schema and isinstance(schema, dict):
             try:
                 cached = load_json(resp)
@@ -342,7 +367,8 @@ def _dispatch_locked(request: Path, resp: Path, *, hdir: Path, tag: str, cmd: st
             else:
                 cached_errs = validate_schema(cached, schema)
             if cached_errs:
-                sidecar(request).unlink(missing_ok=True)
+                side.unlink(missing_ok=True)
+                stop_reason_file(request).unlink(missing_ok=True)
                 resp.unlink(missing_ok=True)
             else:
                 return DispatchResult(status="skipped")
@@ -380,8 +406,7 @@ def _dispatch_locked(request: Path, resp: Path, *, hdir: Path, tag: str, cmd: st
                     data, usage, cost = _usage(p.stdout)
                     result.add(usage, cost)
                     sr = _stop_reason(data)
-                    if sr:
-                        result.stop_reason = sr
+                    result.stop_reason = sr
                     failed = p.returncode != 0 or bool(data and data.get("is_error"))
                     text = p.stdout + p.stderr
                     will_retry = failed and bool(TRANSIENT.search(text)) and attempt < MAX_TRIES
@@ -441,12 +466,17 @@ def _dispatch_locked(request: Path, resp: Path, *, hdir: Path, tag: str, cmd: st
             )
         if request_sha(request) != req_digest:
             sidecar(request).unlink(missing_ok=True)
+            stop_reason_file(request).unlink(missing_ok=True)
             resp.unlink(missing_ok=True)
             raise DispatchError(
                 f"request {request} changed while model call ran; leaving new request unanswered",
                 stop_reason=result.stop_reason,
             )
         write_atomic(resp, parsed)  # re-written atomically: a reader never sees a half-written response
+        if result.stop_reason:
+            write_atomic(stop_reason_file(request), {"request_sha": req_digest, "stop_reason": result.stop_reason})
+        else:
+            stop_reason_file(request).unlink(missing_ok=True)
         sidecar(request).write_text(req_digest)
         result.secs = round(time.monotonic() - t0, 6)
         return result

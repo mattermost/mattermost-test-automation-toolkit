@@ -288,7 +288,11 @@ def deps(repo: Path, wt: Path, wt_base: Path, mb: str, head_ref: str) -> tuple[b
     changed = huntable_changed(repo, mb, head_ref)
     all_changed = (git(repo, "diff", "--name-only", "--no-renames", "--diff-filter=AM", mb, head_ref).splitlines()
                    if changed else [])
-    go_changed = any(f.startswith("server/") and f.endswith(".go") for f in changed)
+    go_tests = [
+        f for f in all_changed
+        if f.startswith("server/") and f.endswith("_test.go") and not Path(f).name.startswith("hunt_")
+    ]
+    go_changed = any(f.startswith("server/") and f.endswith(".go") for f in changed) or bool(go_tests)
     web_changed = any(f.startswith("webapp/") for f in changed) or any(
         f.startswith("webapp/") and re.search(r"\.test\.[jt]sx?$", f) and not Path(f).name.startswith("hunt_")
         for f in all_changed
@@ -296,7 +300,7 @@ def deps(repo: Path, wt: Path, wt_base: Path, mb: str, head_ref: str) -> tuple[b
     if go_changed:
         for w in (wt, wt_base):
             go_work(w)
-    if any(f.startswith(STATEFUL) or "/app/platform/" in f for f in changed):
+    if any(f.startswith(STATEFUL) or "/app/platform/" in f for f in [*changed, *go_tests]):
         services_up()
     if web_changed:
         webapp_deps(wt, wt_base, mb, git(repo, "rev-parse", head_ref))
