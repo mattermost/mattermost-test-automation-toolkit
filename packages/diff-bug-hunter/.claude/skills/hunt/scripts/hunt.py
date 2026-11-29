@@ -1308,10 +1308,10 @@ def vet_done(hdir: Path, modes: tuple[str, ...] = MODE_ORDER) -> bool:
 
 def cover_done(hdir: Path, modes: tuple[str, ...]) -> bool:
     """Mode A's changed lines are measured unless nothing needs it: Mode A not run, or a kept NEW_PR_BUG already decides
-    the tier as Bug Proven. Otherwise Clean would rest on lines the hunter tests never touched."""
+    the tier (Bug Proven or Regression, needs review). Otherwise Clean would rest on lines the hunter tests never touched."""
     if "A" not in modes or not (hdir / "run_A.json").exists() or (hdir / "run_A.coverage.json").exists():
         return True
-    return ledger.keep_tier(hdir, verdict.admissibility(hdir)["keep"]) == "Bug Proven"
+    return ledger.keep_tier(hdir, verdict.admissibility(hdir)["keep"]) in ("Bug Proven", "Regression, needs review")
 
 
 def stage_cover(target: str, hdir: Path) -> None:
