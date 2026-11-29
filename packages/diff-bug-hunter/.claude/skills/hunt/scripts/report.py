@@ -111,7 +111,7 @@ def _tier(hdir: Path, state: dict[str, Any], keep: list[dict[str, Any]], driver_
         tier, gaps = "Partial or Unverified Coverage", [*gaps, f"{held} candidate(s) HELD: unresolved, not reported"]
     if driver_gaps:
         tier = "Partial or Unverified Coverage"
-    return tier, list(gaps) + driver_gaps, reached, executable
+    return tier, list(dict.fromkeys([*gaps, *driver_gaps])), reached, executable
 
 
 def _telemetry_table(hdir: Path) -> tuple[list[str], float, str, float]:

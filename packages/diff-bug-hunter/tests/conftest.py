@@ -150,6 +150,14 @@ def _node_env(auth: str = "password") -> dict[str, str]:
     return env
 
 
+def _playwright_pkg_available() -> bool:
+    try:
+        p = subprocess.run(["node", "-e", "require('playwright')"], env=_node_env("none"), capture_output=True, check=False)
+    except FileNotFoundError:
+        return False
+    return p.returncode == 0
+
+
 def _playwright_available() -> bool:
     try:
         check = "const fs = require('fs'); process.exit(fs.existsSync(require('playwright').chromium.executablePath()) ? 0 : 1)"
@@ -167,6 +175,7 @@ def _node_available() -> bool:
 
 
 needs_node = pytest.mark.skipif(not REQUIRE_DEPS and not _node_available(), reason="node not on PATH")
+needs_playwright_pkg = pytest.mark.skipif(not REQUIRE_DEPS and not _playwright_pkg_available(), reason="run `make verify-deps` first")
 needs_playwright = pytest.mark.skipif(not REQUIRE_DEPS and not _playwright_available(), reason="run `make verify-deps` first")
 
 

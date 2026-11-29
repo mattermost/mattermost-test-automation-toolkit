@@ -327,7 +327,11 @@ def cmd_fix(hdir: Path, state: dict[str, Any], tag: str, wt_fix: Path) -> dict[s
                 msgs.update(o.messages)
                 for n in unit_vetted:
                     statuses[n].append(_fix_status(o, n))
-            out.update({n: fix_verdict(statuses[n], n in gone, msgs.get(n, "")) for n in unit_vetted})
+            for n in unit_vetted:
+                if unit_key in full_pkgs and gone and n not in gone:
+                    out[n] = Verdict.FIX_NOT_RUN
+                else:
+                    out[n] = fix_verdict(statuses[n], n in gone, msgs.get(n, ""))
         except run.CompileError:  # nothing of the unit builds on the fix
             out.update(dict.fromkeys(unit_vetted, Verdict.FIX_INCOMPATIBLE))
         finally:
@@ -398,10 +402,6 @@ def cmd_fix_diff(hdir: Path, state: dict[str, Any], wt_fix: Path) -> dict[str, s
         for ident in idents:
             rkey = (u_key, run.record_name(ident))
             orig_examples = (examples_doc.get(ident) or {}).get("examples", []) if isinstance(examples_doc.get(ident), dict) else []
-            has_absent_ex = any(
-                isinstance(ex, dict) and (ex.get("base") == run.NO_RECORD or ex.get("head") == run.NO_RECORD)
-                for ex in orig_examples
-            )
             if ident in fix_gone or u_key in fix_errors:
                 out[ident] = Verdict.FIX_INCOMPATIBLE
             elif (u_key in base_errors or ident in base_gone
@@ -409,12 +409,18 @@ def cmd_fix_diff(hdir: Path, state: dict[str, Any], wt_fix: Path) -> dict[str, s
                          or (getattr(o, "packages", None) or {}).get(u_key) == Verdict.FAIL
                          or o.results.get(f"{u_key}::{run.PACKAGE_FAILED}") == Verdict.FAIL
                          for o in (o_fix1, o_fix2, o_base1, o_base2))
-                  or (not has_absent_ex and (not fix_recs.get(rkey) or not base_recs.get(rkey)))):
+                  or not fix_recs.get(rkey) or not fix_recs2.get(rkey)
+                  or not base_recs.get(rkey) or not base_recs2.get(rkey)):
                 out[ident] = Verdict.FIX_NOT_RUN
             else:  # like cmd_diff: only records each side reproduces in two runs count
                 fix1, fix2 = fix_recs.get(rkey, {}), fix_recs2.get(rkey, {})
                 base1, base2 = base_recs.get(rkey, {}), base_recs2.get(rkey, {})
-                keep = run.stable_indices(fix1, fix2) & run.stable_indices(base1, base2)
+                fix_stable = run.stable_indices(fix1, fix2)
+                base_stable = run.stable_indices(base1, base2)
+                if not fix_stable or not base_stable:
+                    out[ident] = Verdict.FIX_NOT_RUN
+                    continue
+                keep = fix_stable & base_stable
 
                 def _rec_val(rec: dict[str, Any] | None) -> Any:
                     if rec is None:
@@ -553,7 +559,16 @@ def _batch_post_lesson(bdir: Path, *, archived: bool = False) -> tuple[bool, lis
     return True, keep, held
 
 
-def vet_signal(hdir: Path) -> dict[str, Any]:
+_SIGNAL_SOURCES: dict[str, frozenset[str]] = {
+    "hunters": frozenset({"A", "B"}),
+    "diff": frozenset({"D"}),
+    "review": frozenset({"R"}),
+    "old": frozenset({"old"}),
+    "pr": frozenset({"pr"}),
+}
+
+
+def vet_signal(hdir: Path, signals: tuple[str, ...] | None = None) -> dict[str, Any]:
     """What the author would see: post-lesson verdict over all evaluated batches (archived + active).
     A control with a keep row is an author-facing false positive. No vetted.json: nothing was vetted, no keeps."""
     try:
@@ -579,6 +594,9 @@ def vet_signal(hdir: Path) -> dict[str, Any]:
                 )
             keep = [item for kind, item in by_key.values() if kind == "keep"] + anon_keep
             held = [item for kind, item in by_key.values() if kind == "held"] + anon_held
+        if signals is not None:
+            allowed = set().union(*(_SIGNAL_SOURCES.get(s, frozenset()) for s in signals))
+            keep = [r for r in keep if str(r.get("source", "")) in allowed]
     except (OSError, ValueError, KeyError, TypeError, InfraError) as err:
         return {"hunter": "V", "admissibility": {}, "vet_error": str(err)[-400:]}
     return {"hunter": "V", "admissibility": {"vetted_present": vetted_present,
@@ -706,7 +724,7 @@ def hunt_entry(e: dict[str, Any], num: int, out: Path, dispatch_cmd: str | None,
     if ("hunters" in signals or "diff" in signals) and (
             (hdir / "vet.partial").is_file() or (hdir / "vetted.json").exists()
             or (hdir / "verdict.json").exists() or (hdir / "batches").is_dir()):
-        results.append(vet_signal(hdir))  # no vetted.json: nothing was vetted, so no row and no keeps
+        results.append(vet_signal(hdir, signals))  # no vetted.json: nothing was vetted, so no row and no keeps
     # whole-commit, model-free: once per entry, after every batch (each run leaves the worktrees clean)
     if "old" in signals:
         results.append(old_signal(hdir, state))
