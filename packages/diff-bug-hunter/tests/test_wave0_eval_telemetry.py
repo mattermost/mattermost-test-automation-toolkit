@@ -10,7 +10,8 @@ import telemetry
 
 
 def _card(fp: float) -> dict[str, Any]:
-    return {"metrics": {"vetted_recall": 0.5, "fp_rate": fp}, "rows": [{"kind": "case", "id": "c1"}], "errors": []}
+    return {"metrics": {"vetted_recall": 0.5, "vetted_recall_any": 0.5, "fp_rate": fp},
+            "rows": [{"kind": "case", "id": "c1", "caught": None}], "errors": []}
 
 
 def test_fp_gate_default_is_zero_and_has_no_baseline_tolerance():

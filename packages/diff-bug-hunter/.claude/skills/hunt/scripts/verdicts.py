@@ -120,8 +120,8 @@ MEANINGS: dict[Verdict, Meaning] = {
     Verdict.FAIL_3_OF_3: Meaning("RUN", "Test failed all 3 head runs. The only input to vetting."),
     Verdict.NOT_RUN: Meaning("RUN", "Package did not compile or ran no test. Carries no result."),
     Verdict.NOT_A_HEAD_FAILURE: Meaning("RUN", "Test did not fail on head. Nothing to vet."),
-    Verdict.NEW_PR_BUG: Meaning("BASE", "Fails 3/3 on head and passes on merge-base: the PR introduced the failure. "
-                                        "Candidate only until vetted."),
+    Verdict.NEW_PR_BUG: Meaning("BASE", "Fails 3/3 on head and passes 3/3 on merge-base: the PR introduced the "
+                                        "failure. Candidate only until vetted."),
     Verdict.PRE_EXISTING: Meaning("BASE", "Fails on head and on merge-base: not introduced by the PR."),
     Verdict.NEW_API: Meaning("BASE", "Fails on head and cannot compile or load on merge-base because the PR adds the "
                                      "API it calls. Not a bug by itself."),
@@ -131,8 +131,8 @@ MEANINGS: dict[Verdict, Meaning] = {
                                                     "diff."),
     Verdict.NOT_RUN_ON_BASE: Meaning("BASE", "Test or package did not run on merge-base. Decide from the diff."),
     Verdict.UNVETTED: Meaning("BASE", "Failing head test with no usable base result (missing or stale base file)."),
-    Verdict.OLD_TEST_BREAKS: Meaning("OLD", "Existing test fails 3/3 on head and passes on merge-base: the PR changed "
-                                            "behaviour."),
+    Verdict.OLD_TEST_BREAKS: Meaning("OLD", "Existing test fails 3/3 on head and passes 3/3 on merge-base: the PR "
+                                            "changed behaviour."),
     Verdict.OLD_TEST_SOMETIMES_BREAKS: Meaning("OLD", "Existing test fails some head runs and passes 3/3 on "
                                                       "merge-base."),
     Verdict.OLD_TEST_UNCOMPILABLE: Meaning("OLD", "Existing test no longer compiles against the head API. Listed, "

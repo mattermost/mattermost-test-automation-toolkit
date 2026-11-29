@@ -69,8 +69,10 @@ Two Claude Code skills that find bugs cheaply and only report what a determinist
 - **Large-diff guard & `--all-batches`:** lockfiles, generated code, snapshots, i18n and existing tests are skipped. The
   rest is ranked by risk and hunted in batches of at most 5 files / 800 diff lines (`--all-batches` hunts every batch
   sequentially, archiving prior batches under `batches/batch_<N>/`); `skipped.log` lists the rest.
-- **Confidence verdict:** reports end with `Bug Proven`, `Behaviour change, needs review` (a kept Mode D `DIFF` or Mode A/B
-  `NEW_API` with no merge-base `NEW_PR_BUG`), `Partial or Unverified Coverage` (listing every deferred batch, `EMPTY` hunter,
+- **Confidence verdict:** reports end with `Bug Proven` (a kept `NEW_PR_BUG` whose test also passes 3/3 on the fix commit:
+  mechanical, no skeptic vote; live PRs have no fix commit, so they never show it), `Regression, needs review` (a kept
+  `NEW_PR_BUG` without that fix, where the skeptic's KEEP stands behind it), `Behaviour change, needs review` (a kept Mode D
+  `DIFF` or Mode A/B `NEW_API` with no merge-base `NEW_PR_BUG`), `Partial or Unverified Coverage` (listing every deferred batch, `EMPTY` hunter,
   `NOT_RUN`, `UNPROVABLE_DYNAMICALLY` claim, race report or unmeasured changed lines), or `High-Confidence Clean`.
 - **Restart safety:** `prepare.py` will not wipe a hunt that already has results for the PR's current head (`ALREADY_HUNTED`,
   exit 4), so a restarted session resumes instead of paying for the hunters again. `--fresh` starts over.
@@ -85,7 +87,9 @@ Run from `packages/diff-bug-hunter/` (passing `--dispatch '<cmd>'` where `<cmd>`
   (plus `eval/revert_cases.json`) evaluates `/hunt` across reverts, `v12.x` RC
   hotfixes, pre-merge review regressions, and clean controls, tracking regression locks (`lock: true`).
 - `.claude/skills/hunt/scripts/eval_bugs.py diff <baseline_scorecard.json> <candidate_scorecard.json>` enforces a monotonic quality gate
-  before prompt/rule edits merge (`cand.vetted_recall >= base.vetted_recall`, bounded FP rate, 0 lock regressions).
+  before prompt/rule edits merge (matched `cand.vetted_recall >= base.vetted_recall`, every FP rate at or under `--max-fp`
+  (default 0), 0 lock regressions, no lower strong recall, no higher strictly-weak ratio; a baseline built before matched
+  recall must be rerun).
 - `.claude/skills/hunt/scripts/ledger.py record <pr>` appends compact telemetry to `$HUNT_SCRATCH/hunt_ledger.jsonl` and automatically
   exports verified false-negative bundles into `escapes/` whenever Mode R proves a bug that Modes A/B/D missed.
 - `eval/mine_rules.py <repo> [-n 30]` proposes candidate `RELIABILITY.md` rules from reverts without mutating rules.
