@@ -16,6 +16,7 @@ if not sys.pycache_prefix:
 
 import argparse
 import json
+import math
 import os
 import re
 from datetime import datetime, timezone
@@ -634,13 +635,14 @@ def _export_escapes(hdir: Path, state: dict[str, Any], pr_key: str,
     return exported
 
 
-def _collect_ledger_telemetry(hdir: Path) -> tuple[dict[str, Any], float]:
+def _collect_ledger_telemetry(hdir: Path) -> tuple[dict[str, Any], float | None]:
     """Collect unified telemetry usage, repair/retry counts, and test runtimes across batches and root."""
     summaries = [telemetry.summarize(bdir) for bdir in _batch_dirs(hdir) if (bdir / telemetry.LEDGER).is_file()]
     usage = telemetry.merge_summaries(summaries)
     repairs = 0
     retries = 0
     test_runtime_s = 0.0
+    rt_overflow = False
     for bdir in _batch_dirs(hdir):
         for p in bdir.iterdir():
             if not p.is_dir() or p.name == "batches":
@@ -653,9 +655,13 @@ def _collect_ledger_telemetry(hdir: Path) -> tuple[dict[str, Any], float]:
             rt_data = read_optional_dict(rt_path)
             for v in rt_data.values():
                 num = telemetry.valid_nonneg_num(v)
-                if num is not None:
-                    test_runtime_s += num
-    return {**usage, "repairs": repairs, "retries": retries}, round(test_runtime_s, 3)
+                if num is not None and not rt_overflow:
+                    total = test_runtime_s + num
+                    if math.isfinite(total):
+                        test_runtime_s = total
+                    else:
+                        rt_overflow = True
+    return {**usage, "repairs": repairs, "retries": retries}, (None if rt_overflow else round(test_runtime_s, 3))
 
 
 def record(pr: str, hdir: Path | None = None, out_path: Path | None = None) -> dict[str, Any]:
