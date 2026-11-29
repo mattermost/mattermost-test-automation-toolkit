@@ -445,10 +445,13 @@ def keep_tier(hdir: Path, keep: list[dict[str, Any]]) -> str:
 
 def _dismissed_mechanical(hdir: Path, row: dict[str, Any]) -> bool:
     """True when any batch's merge-base oracle for the row's test is the mechanical failure: NEW_PR_BUG, or a Mode D
-    DIFF. Any batch counts, so a newer batch that reuses the test name cannot clear an earlier failure."""
+    DIFF. Any batch and base table (including A2) counts, so a newer batch or earlier round cannot clear a failure."""
+    src, rid = str(row.get("source", "")), str(row.get("id", ""))
     for bdir in _batch_dirs(hdir):
+        if (src, rid) in _batch_raw_bugs(bdir):
+            return True
         mech = mechanical_verdict(bdir, row)
-        if mech == Verdict.NEW_PR_BUG or (row.get("source") == "D" and mech == Verdict.DIFF):
+        if mech == Verdict.NEW_PR_BUG or (src == "D" and mech == Verdict.DIFF):
             return True
     return False
 
@@ -550,6 +553,7 @@ def _tier_and_gaps(hdir: Path, counts: dict[str, int],
 
     driver_gaps = read_optional_dict(hdir / "driver.json").get("gaps")
     has_driver_gaps = isinstance(driver_gaps, dict) and bool(driver_gaps)
+    driver_gap_lines = sorted(f"{k}: {v}" for k, v in driver_gaps.items()) if isinstance(driver_gaps, dict) and driver_gaps else []
 
     gaps = (
         unvetted
@@ -571,7 +575,8 @@ def _tier_and_gaps(hdir: Path, counts: dict[str, int],
     if not gaps and not races and not dismissed_gap:
         return "High-Confidence Clean", []
     unmeasured = [line for bdir in _batch_dirs(hdir) for line in _unmeasured(bdir)]
-    return "Partial or Unverified Coverage", (["unvetted findings"] if unvetted else []) + unmeasured + races + dismissed_gap
+    return ("Partial or Unverified Coverage",
+            (["unvetted findings"] if unvetted else []) + driver_gap_lines + unmeasured + races + dismissed_gap)
 
 
 def _export_escapes(hdir: Path, state: dict[str, Any], pr_key: str,

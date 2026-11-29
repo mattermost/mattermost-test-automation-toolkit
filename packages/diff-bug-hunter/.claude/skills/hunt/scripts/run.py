@@ -157,12 +157,13 @@ _COMPARE_RE: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]],
     ), r"\1\2:<port>"),
     # 3. Go time.Time monotonic clock suffix
     (re.compile(r"\bm=[+-]\d+\.\d+\b"), "m=<mono>"),
-    # 4. UUIDs in diagnostic/keyed contexts (8-4-4-4-12 hex; preserves fixed UUID assertion expectations)
+    # 4. UUIDs in diagnostic/keyed contexts (8-4-4-4-12 hex; preserves explicit assertion operands)
     (re.compile(
-        r"(?i)\b((?:x[-_])?(?:request|req|trace|span|correlation|session|container|instance|job|run|build|node|worker|cluster|cid|tid|sid|uuid|guid)(?:[_-]?id)?)"
+        r"(?i)(?:(\b(?:got|want|expected|expect|actual)\b\s*[:=]?\s*[\"']?)|)"
+        r"\b((?:x[-_])?(?:request|req|trace|span|correlation|session|container|instance|job|run|build|node|worker|cluster|cid|tid|sid|uuid|guid)(?:[_-]?id)?)"
         r"([\"']?\s*[:=\s]\s*[\"']?)"
         r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
-    ), r"\1\2<uuid>"),
+    ), lambda m: m.group(0) if m.group(1) else f"{m.group(2)}{m.group(3)}<uuid>"),
     # 5. Mattermost storetest random DB names: db<NewId> / db<random> (before 26-char ID because 'db' has no \b)
     (re.compile(r"\bdb(?:[ybndrfg8ejkmcpqxot1uwisza345h769]{26}|(?=[a-z0-9]*\d)[a-z0-9]{20,})\b"), "<db>"),
     # 6. Mattermost 26-char zbase32 model.NewId() (digit+letter lookahead spares 26-letter English words & 'a'*26)
@@ -649,26 +650,37 @@ def undefined_names(msg: str) -> list[str]:
 
 def _uses_unshadowed_helper(code_body: str, hname: str) -> bool:
     esc = re.escape(hname)
-    word = re.compile(rf"(?<!\.)\b{esc}\b")
+    word = re.compile(rf"(?<!\.)\b{esc}\b(?!\s*:(?!=))")
     if not word.search(code_body):
         return False
     var_decl = re.compile(rf"^(?:var|const|type)\s+(?:\w+\s*,\s*)*{esc}\b")
     param_decl = re.compile(rf"\bfunc\b[^{{]*\([^)]*\b{esc}\b")
     block_hdr = re.compile(r"^\s*(?:else\s+if|if|for|switch|select)\b")
+    type_hdr = re.compile(r"\b(?:struct|interface)\s*$")
     depth = 0
     shadow_at: set[int] = set()
+    type_body_at: set[int] = set()
     pending_hdr = False
+    pending_type = False
     for tok in re.split(r"([{}])", code_body):
         if tok == "{":
             depth += 1
             if pending_hdr:
                 shadow_at.add(depth)
                 pending_hdr = False
+            if pending_type:
+                type_body_at.add(depth)
+                pending_type = False
             continue
         if tok == "}":
             shadow_at.discard(depth)
+            type_body_at.discard(depth)
             depth = max(0, depth - 1)
             pending_hdr = False
+            pending_type = False
+            continue
+        pending_type = bool(type_hdr.search(tok))
+        if type_body_at:
             continue
         if param_decl.search(tok):
             pending_hdr = True
@@ -862,8 +874,10 @@ def confirm_new_pr_bugs(wt: Path, state: dict[str, Any], tag: str, placed: list[
         if not left:
             break
         try:
-            o, _ = salvage_go(wt, state, tag, placed, failing=failing, go_timeouts=go_timeouts)
+            o, g = salvage_go(wt, state, tag, placed, failing=failing, go_timeouts=go_timeouts)
         except CompileError:
+            return set()
+        if failing is None and g:
             return set()
         left = {n for n in left if base_passes(o, n)}
     return left
@@ -902,6 +916,28 @@ def _strip_go_comments(src: str) -> str:
     return _GO_COMMENT_OR_STR.sub(lambda m: m.group(0) if m.group(0)[0] in ('"', '`') else "", src)
 
 
+def _declared_go_pkg(pkg_dir: Path) -> str | None:
+    try:
+        p = sh(["go", "list", "-find", "-e", "-f", "{{.Name}}", "."], pkg_dir, check=False, timeout=30)
+        if p.returncode == 0 and p.stdout.strip():
+            name = p.stdout.strip().splitlines()[0].strip()
+            if re.fullmatch(r"\w+", name):
+                return name
+    except InfraError:
+        pass
+    for p_file in sorted(pkg_dir.glob("*.go")):
+        if p_file.name.endswith("_test.go"):
+            continue
+        raw = p_file.read_text(errors="replace")
+        hdr = raw.split("package ", 1)[0]
+        if re.search(r"^\s*//(?:go:build|\s*\+build)\s+ignore\b", hdr, re.M):
+            continue
+        m = re.search(r"^\s*package\s+(\w+)\b", _strip_go_comments(raw), re.M)
+        if m:
+            return m.group(1)
+    return None
+
+
 def _go_import_dir(wt: Path, err_file: str, pkg_alias: str, source_texts: dict[str, str] | None = None) -> str | None:
     """Resolve a Go selector qualifier (`pkg_alias`) to a repo-relative directory under wt via imports + go.mod."""
     texts: list[str] = []
@@ -922,15 +958,17 @@ def _go_import_dir(wt: Path, err_file: str, pkg_alias: str, source_texts: dict[s
     for src in texts:
         for m in _GO_IMPORT_SPEC.finditer(_strip_go_comments(src)):
             alias, imp = m.group(1), m.group(2)
-            inferred = alias or imp.rsplit("/", 1)[-1]
+            if not (mod_name and (imp == mod_name or imp.startswith(mod_name + "/"))):
+                continue
+            sub = imp[len(mod_name):].lstrip("/")
+            cand = (root / sub) if sub else root
+            if not (cand.is_dir() and cand.is_relative_to(wt.resolve())):
+                continue
+            inferred = alias or _declared_go_pkg(cand) or imp.rsplit("/", 1)[-1]
             if inferred != pkg_alias:
                 continue
-            if mod_name and (imp == mod_name or imp.startswith(mod_name + "/")):
-                sub = imp[len(mod_name):].lstrip("/")
-                cand = (root / sub) if sub else root
-                if cand.is_dir() and cand.is_relative_to(wt.resolve()):
-                    rel = cand.relative_to(wt.resolve()).as_posix()
-                    return "" if rel == "." else rel
+            rel = cand.relative_to(wt.resolve()).as_posix()
+            return "" if rel == "." else rel
     return None
 
 
@@ -947,7 +985,7 @@ def _has_go_decl(src: str, name: str, recv: str | None = None) -> bool:
     sym = re.escape(name)
     block_kind: str | None = None
     depth = 0
-    member_re = re.compile(rf"^{sym}(?:\s*,\s*\w+)*(?:\s|\(|\[|=|$)")
+    member_re = re.compile(rf"^(?:\w+\s*,\s*)*{sym}(?:\s*,\s*\w+)*(?:\s|\(|\[|=|$)")
     for line in clean.splitlines():
         s = line.strip()
         if not s:
@@ -1155,10 +1193,16 @@ def cmd_base(hdir: Path, state: dict[str, Any], tag: str) -> dict[str, Any]:
             raw_errs: dict[str, str] = {}
             failing_arg = None if unit_key in full_pkgs else unit_failing
             o, gone = salvage_go(wt, state, tag, placed, failing=failing_arg, go_timeouts=go_timeouts, raw_errs=raw_errs)
-            out.update(base_table({n: head[n] for n in unit_failing}, head_msgs, o))
-            bugs = {n for n in unit_failing if out.get(n) == Verdict.NEW_PR_BUG}
-            confirmed = confirm_new_pr_bugs(wt, state, tag, placed, bugs, failing_arg, go_timeouts)
-            out.update(dict.fromkeys(bugs - confirmed, Verdict.FLAKY))
+            if unit_key in full_pkgs and gone:
+                evidence[unit_key] = "full-suite salvage removed companion test(s): " + ", ".join(sorted(gone))
+                for n in unit_failing:
+                    if n not in gone:
+                        out[n] = Verdict.NOT_RUN_ON_BASE
+            else:
+                out.update(base_table({n: head[n] for n in unit_failing}, head_msgs, o))
+                bugs = {n for n in unit_failing if out.get(n) == Verdict.NEW_PR_BUG}
+                confirmed = confirm_new_pr_bugs(wt, state, tag, placed, bugs, failing_arg, go_timeouts)
+                out.update(dict.fromkeys(bugs - confirmed, Verdict.FLAKY))
             for n, idents in gone.items():  # removed from the base copies: only confirmed PR-added APIs are NEW_API
                 if n in unit_failing:
                     err_txt = raw_errs.get(n) or "\n".join(f"{unit_key}/x_test.go:1:1: {m}" for m in idents)
@@ -1909,15 +1953,20 @@ def cmd_repro(hdir: Path, state: dict[str, Any], tag: str, only: str) -> int:
     wt = Path(state["wt"])
     ensure_clean(wt)
     files = load_json(hdir / tag / "response.json")["files"]
-    targets = {t["dir"] for t in state["targets"]}
+    targets = target_dirs_for(hdir, state, tag)
     only_unit, _, only_name = only.partition("::")
     by_unit = {k: v for k, v in group_by_unit(files).items() if k == only_unit}
     if not by_unit:
         raise InfraError(f"no {tag} test unit found for {only!r} in {hdir / tag / 'response.json'}")
+    full_pkgs_path = hdir / f"run_{tag}.full_pkgs.json"
+    full_pkgs = set(load_json(full_pkgs_path)) if full_pkgs_path.exists() else set()
     placed_units = _place_units(wt, by_unit, targets)
     placed = [p for _, ps in placed_units for p in ps]
     try:
-        suite = _filter_base_suite(suite_for(tag, state, placed, wt), {only}, {})
+        full_suite = suite_for(tag, state, placed, wt)
+        suite = _filter_base_suite(full_suite, {only}, {})
+        if only_unit in full_pkgs and only_unit in full_suite.go_patterns:
+            suite.go_patterns[only_unit] = full_suite.go_patterns[only_unit]
         o = run_suite(wt, suite, race=True)
     finally:
         unplace(placed)
@@ -2007,7 +2056,8 @@ def main(argv: list[str]) -> int:
                     extra = v["killers"] or v.get("detail", "")[:160]
                     print(f"{v['id']}{' (held back)' if v['held_back'] else ''}: {v['verdict']} {extra}")
         except CompileError as e:
-            (hdir / f"compile_{tag}.log").write_text(str(e))  # input for `build_requests.py <pr> repair <tag>`
+            if only is None:
+                (hdir / f"compile_{tag}.log").write_text(str(e))  # input for `build_requests.py <pr> repair <tag>`
             print(f"COMPILE_ERROR {e}")
             return 3
         return 0
