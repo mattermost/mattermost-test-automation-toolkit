@@ -9,7 +9,8 @@ findings.json is a JSON array; each item matches finding.schema.json. It is buil
 every item already passed verdict.admissibility(). Kept rows are grouped by root cause before they reach the author:
 rows that name the exact same file_line are one bug. The group's most severe row is the item; the others go in its
 `related` list. Rows on different lines are never merged, so a duplicate can remain but a distinct bug is never
-hidden. The skeptic's `reason` is the impact sentence; NOT_CHECKED lists what the driver does not verify.
+hidden. The skeptic's `reason` is the impact sentence, except on a row admitted by its STRONG fix over the skeptic's
+decision, whose impact is the mechanical result; NOT_CHECKED lists what the driver does not verify.
 audit.md keeps everything else: the confidence tier with its gaps, HELD rows with reasons, coverage floor, and the
 telemetry summary (wall seconds, tokens and cost per stage and in total).
 """
@@ -36,6 +37,12 @@ NOT_CHECKED = ["actor roles: the role matrix is not run by the driver",
                "PR text: no check of the description or commit message (contradicts is null)"]
 
 
+def _impact(row: dict[str, Any]) -> str:
+    if row.get("decision") == Verdict.KEEP.value:
+        return str(row.get("reason", ""))
+    return f"{row.get('id')}: fails 3/3 on head, passes 3/3 on the merge-base and 3/3 on the fix commit (STRONG)"
+
+
 def finding(row: dict[str, Any]) -> dict[str, Any]:
     """One author-facing item from a KEEP row. Mode D rows compare outputs (DIFF); test rows fail 3 of 3 on head."""
     is_diff = row.get("source") == "D"
@@ -46,7 +53,7 @@ def finding(row: dict[str, Any]) -> dict[str, Any]:
     if row.get("fix_check"):
         checked.append(f"fix check: {row['fix_check']}")
     return {
-        "impact": row["reason"],
+        "impact": _impact(row),
         "severity": row["severity"],
         "actor_roles": [],
         "entry_point": row["entry_point"],
@@ -80,7 +87,7 @@ def grouped_findings(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         item["root_cause"] = str(g[0].get("file_line", "")).strip() or str(g[0].get("id", "unknown"))
         if len(g) > 1:
             item["related"] = [{"id": str(r.get("id", "")), "file_line": str(r.get("file_line", "")),
-                                "repro_cmd": str(r.get("repro_cmd", "")), "impact": str(r.get("reason", ""))}
+                                "repro_cmd": str(r.get("repro_cmd", "")), "impact": _impact(r)}
                                for r in g[1:]]
         out.append(item)
     return out
@@ -97,12 +104,12 @@ def _tier(hdir: Path, state: dict[str, Any], keep: list[dict[str, Any]], driver_
                                        verdicts if isinstance(verdicts, dict) else {},
                                        require_verdict_json=True)
     if keep:
-        return ledger.keep_tier(hdir, keep), driver_gaps, reached, executable
-    if tier in ("Bug Proven", "Behaviour change, needs review"):  # the ledger saw a vetted row the lesson filter held
+        return ledger.keep_tier(hdir, keep), [*driver_gaps, *ledger.keep_gaps(hdir, keep)], reached, executable
+    if tier in ("Bug Proven", "Regression, needs review", "Behaviour change, needs review"):  # a vetted row the lesson filter held
         tier, gaps = "Partial or Unverified Coverage", ["findings held by a false-positive lesson"]
     if held:  # an unresolved candidate is neither a finding nor evidence of a clean PR
         tier, gaps = "Partial or Unverified Coverage", [*gaps, f"{held} candidate(s) HELD: unresolved, not reported"]
-    if tier != "Bug Proven" and driver_gaps:
+    if driver_gaps:
         tier = "Partial or Unverified Coverage"
     return tier, list(gaps) + driver_gaps, reached, executable
 

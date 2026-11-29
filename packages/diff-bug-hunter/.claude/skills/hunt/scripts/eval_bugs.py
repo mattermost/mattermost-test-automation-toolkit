@@ -7,9 +7,10 @@ usage: eval_bugs.py <manifest.json> [--repo <git dir>] [--out <dir>] [--dispatch
                     [--signals hunters,diff,old,pr,review] [--controls <extra_controls.json>]
                     [--skip-missing] [--validate-only]
        eval_bugs.py diff <baseline_scorecard.json> <candidate_scorecard.json> [--max-fp 0.0]
-         (fails on lower vetted recall, any FP rate (vetted, D DIFF, R PROVEN, PR-CI, admissibility) above --max-fp
+         (fails on lower matched recall, any FP rate (vetted, D DIFF, R PROVEN, PR-CI, admissibility) above --max-fp
           (default 0: zero false positives), a lost lock, lower strong recall or strong_recall_fix_forward, or a higher
-          strictly_weak_ratio_<hunter>, when both scorecards have them)
+          strictly_weak_ratio_<hunter>, when both scorecards have them; and on a baseline built before matched recall,
+          which must be rerun)
 
 Manifest (paths are relative to the manifest file):
   {"repo": "<local clone>",            (--repo overrides it; a case may name its own "repo")
@@ -41,7 +42,7 @@ missing pr_tests module is recorded as "signal not available"). --signals picks 
 all). --controls appends the controls mined by mine_controls.py (ids must stay unique).
 
 Signals, per entry:
-  hunters_vetted    a NEW_PR_BUG verdict (fails 3/3 on head, passes on base)
+  hunters_vetted    a NEW_PR_BUG verdict (fails 3/3 on head, passes 3/3 on base)
   hunters_new_api   a NEW_API verdict (fails on head, cannot compile on base: it calls an API the commit adds)
   old               an OLD_TEST_BREAKS verdict
   old_sometimes     an OLD_TEST_SOMETIMES_BREAKS verdict
@@ -50,7 +51,14 @@ Signals, per entry:
 
 Scorecard (deterministic for the same responses):
   raw recall          cases with any test failing 3/3 on head / cases
-  post-vetting recall cases with a NEW_PR_BUG verdict / cases
+  matched recall      vetted_recall, the gate: matched cases where the same test is NEW_PR_BUG on the case commit and
+                      STRONG on its fix_sha / matched cases. A case without a fix_sha, or whose fix_sha does not
+                      descend from bug_sha (fix_not_run on the entry), is listed under unmatched_cases in the summary
+                      and is neither caught nor missed. A per-test FIX_NOT_RUN, FIX_FLAKY or FIX_INCOMPATIBLE is a
+                      matched miss. No matched case gives 0. A Mode A/B fix check or a fix worktree setup that
+                      failed with an InfraError makes the scorecard ERROR; a Mode D unit whose fix check fails with
+                      an InfraError is recorded as FIX_NOT_RUN for its tests (a matched miss).
+  any recall          vetted_recall_any: cases with any NEW_PR_BUG on the case, matched or not / cases
   false-positive rate controls with a NEW_PR_BUG verdict / controls
   <signal> recall/FP  cases / controls where that signal fired, per signal above (new_api, old, old_sometimes, pr_ci, pr_fails)
   combined recall/FP  cases / controls where a finding signal fired: hunters_vetted, old, old_sometimes or pr_ci.
@@ -61,9 +69,10 @@ Scorecard (deterministic for the same responses):
                       for a person to read. One that cannot run on the fix is FIX_INCOMPATIBLE. A revert removes the
                       whole commit, intended changes too, so strong_recall_fix_forward (non-revert cases) is the sharper
                       number; strictly_weak_ratio_<hunter> = STRICTLY_WEAK / (STRONG + STRICTLY_WEAK).
-The thresholds apply to the hunter metrics (raw, post-vetting, false-positive rate) only. Seconds per entry go to
+The thresholds apply to the hunter metrics (raw, matched, false-positive rate) only. Seconds per entry go to
 timings.json, outside the scorecard.
-Exit 0 PASS (every threshold met, no entry errored), 1 FAIL, 2 invalid manifest or an entry that could not run.
+Exit 0 PASS (every threshold met, no entry errored), 1 FAIL, 2 invalid manifest, or an entry or a fix check that could
+not run.
 """
 from __future__ import annotations
 
@@ -635,6 +644,7 @@ def hunt_entry(e: dict[str, Any], num: int, out: Path, dispatch_cmd: str | None,
     go_changed, web_changed = prepare.deps(repo, wt, wt_base, mb, head)
     wt_fix: Path | None = None
     fix_not_run: str | None = None
+    fix_error: str | None = None
     if e.get("fix_sha") and ("hunters" in signals or "review" in signals or "diff" in signals):
         # the commit that fixed the bug: a vetted test that passes there catches exactly what the fix removed
         try:
@@ -651,7 +661,7 @@ def hunt_entry(e: dict[str, Any], num: int, out: Path, dispatch_cmd: str | None,
                     prepare.webapp_deps(wt, candidate_wt_fix, head, fix)
                 wt_fix = candidate_wt_fix
         except InfraError as err:
-            fix_not_run = f"fix setup failed: {str(err)[-240:]}"
+            fix_not_run = fix_error = f"fix setup failed: {str(err)[-240:]}"
             wt_fix = None
     prep = {"repo": str(repo), "wt": str(wt), "wt_base": str(wt_base), "merge_base": mb, "head": head,
             "hunt_dir": str(hdir)}
@@ -719,6 +729,7 @@ def hunt_entry(e: dict[str, Any], num: int, out: Path, dispatch_cmd: str | None,
     if "pr" in signals:
         results.append(pr_signal(hdir, state))
     out_entry: dict[str, Any] = {"results": results}
+    out_entry.update({k: v for k, v in {"fix_not_run": fix_not_run, "fix_error": fix_error}.items() if v})
     if (hdir / telemetry.LEDGER).is_file():
         out_entry["usage"] = telemetry.summarize(hdir)
     return out_entry
@@ -780,6 +791,25 @@ def _aggregate_entry_usage(entries: list[dict[str, Any]]) -> dict[str, Any]:
     return {**telemetry.merge_summaries(usages), "repairs": repairs, "retries": retries}
 
 
+def _caught(entry: dict[str, Any], has_fix: bool) -> bool | None:
+    """The known bug is caught when one test is NEW_PR_BUG on the case commit and passes every run on its fix (STRONG).
+    None without a fix commit, or when the fix check did not run or failed: nothing names the bug, so the case is
+    unmatched rather than missed."""
+    results = entry.get("results", [])
+    if not has_fix or entry.get("fix_not_run") or any(r.get("fix_error") for r in results):
+        return None
+    return any(
+        v == Verdict.STRONG and (r.get("base") or {}).get(t) == Verdict.NEW_PR_BUG
+        for r in results for t, v in (r.get("fix") or {}).items()
+    )
+
+
+def lock_caught(r: dict[str, Any]) -> bool:
+    if r.get("caught") is None:
+        return bool(r.get("vetted") or r.get("hunters_new_api") or r.get("review_proven"))
+    return r["caught"] is True
+
+
 def scorecard(manifest: dict[str, Any], hunted: dict[str, dict[str, Any]],
               signals: tuple[str, ...] = SIGNALS) -> dict[str, Any]:
     rows = []
@@ -790,6 +820,7 @@ def scorecard(manifest: dict[str, Any], hunted: dict[str, dict[str, Any]],
             f = flags(h, signals)
             tag_errors = [f"{r['hunter']}: {r['error']}" for r in h.get("results", []) if r.get("error")]
             tag_errors += [f"{r['hunter']} fix: {r['fix_error']}" for r in h.get("results", []) if r.get("fix_error")]
+            tag_errors += [h["fix_error"]] if h.get("fix_error") else []
             tag_errors += [f"{r['hunter']} vet: {r['vet_error']}" for r in h.get("results", []) if r.get("vet_error")]
             fixes = fix_counts(h)
             vet_error = _first(h, "vet_error")
@@ -799,7 +830,9 @@ def scorecard(manifest: dict[str, Any], hunted: dict[str, dict[str, Any]],
             rows.append({"kind": kind, "id": e["id"], "area": e["area"], "lock": bool(e.get("lock")),
                          "raw": raw and "hunters" in signals,
                          "vetted": f["hunters_vetted"], **f, "admitted": admitted, "any": any(f[k] for k in FINDINGS),
-                         "error": h.get("error"), "vet_error": vet_error,
+                         "caught": _caught(h, kind == "case" and bool(e.get("fix_sha"))),
+                         "error": h.get("error"), "fix_error": h.get("fix_error") or _first(h, "fix_error"),
+                         "vet_error": vet_error,
                          "old_error": _first(h, "old_error"), "pr_error": _first(h, "pr_error"),
                          "hunter_errors": tag_errors,
                          "has_fix": kind == "case" and bool(e.get("fix_sha")),
@@ -830,7 +863,8 @@ def scorecard(manifest: dict[str, Any], hunted: dict[str, dict[str, Any]],
 
     metrics = {
         "raw_recall": ratio(sum(r["raw"] for r in cases), len(cases)),
-        "vetted_recall": ratio(sum(r["vetted"] for r in cases), len(cases)),
+        "vetted_recall": ratio(sum(r["caught"] is True for r in cases), sum(r["caught"] is not None for r in cases)),
+        "vetted_recall_any": ratio(sum(r["vetted"] for r in cases), len(cases)),
         "fp_rate": ratio(sum(r["vetted"] for r in controls), len(controls)),
         "raw_fp_rate": ratio(sum(r["raw"] for r in controls), len(controls)),
         "combined_recall": ratio(sum(r["any"] for r in cases), len(cases)),
@@ -867,16 +901,17 @@ def scorecard(manifest: dict[str, Any], hunted: dict[str, dict[str, Any]],
         if key in metrics and (group in signals or (group == "hunters" and "diff" in signals))
     }
     vet_gated = "hunters" in signals or "diff" in signals
-    errors = [r["id"] for r in rows if r["error"] or (vet_gated and r.get("vet_error"))]
+    errors = [r["id"] for r in rows if r["error"] or r["fix_error"] or (vet_gated and r.get("vet_error"))]
     verdict = Verdict.ERROR if errors else (Verdict.PASS if all(checks.values()) and all(fp_checks.values()) else Verdict.FAIL)
     locked = [r for r in cases if r["lock"]]
-    locks_missed = [r["id"] for r in locked if not (r["vetted"] or r["hunters_new_api"] or r.get("review_proven"))]
+    locks_missed = [r["id"] for r in locked if not lock_caught(r)]
     summary = {
         "vetted_plus_new_api_recall": ratio(sum(r["vetted"] or r["hunters_new_api"] for r in cases), len(cases)),
         "hunter_only_fp_rate": ratio(sum(r["vetted"] for r in controls), len(controls)),
         "locks_total": len(locked),
         "locks_passed": len(locked) - len(locks_missed),
         "locks_missed": locks_missed,
+        "unmatched_cases": [r["id"] for r in cases if r["caught"] is None],
         "cases_with_fix": len(with_fix),
         "cases_fix_forward": len(forward),
         "skipped_missing": manifest.get("skipped_missing", []),
@@ -920,8 +955,11 @@ def render(card: dict[str, Any]) -> str:
     fpc = card.get("fp_checks", {})
     lines.append(f"raw recall          {m['raw_recall']:.2f} (min {t['raw_recall_min']:.2f}) "
                  f"{'ok' if c['raw_recall'] else 'BELOW'}")
-    lines.append(f"post-vetting recall {m['vetted_recall']:.2f} (min {t['vetted_recall_min']:.2f}) "
-                 f"{'ok' if c['vetted_recall'] else 'BELOW'}")
+    unmatched = card.get("summary", {}).get("unmatched_cases", [])
+    lines.append(f"matched recall      {m['vetted_recall']:.2f} (min {t['vetted_recall_min']:.2f}) "
+                 f"{'ok' if c['vetted_recall'] else 'BELOW'}   ({card['cases'] - len(unmatched)} of {card['cases']} "
+                 f"cases matched; unmatched: {', '.join(unmatched) or 'none'})")
+    lines.append(f"any NEW_PR_BUG      {m['vetted_recall_any']:.2f} (matched or not)")
     lines.append(f"false-positive rate {m['fp_rate']:.2f} (max {t['fp_rate_max']:.2f}) "
                  f"{'ok' if c['fp_rate'] else 'ABOVE'}   (raw, before vetting: {m['raw_fp_rate']:.2f})")
     for key in FP_GATE_METRICS:
@@ -943,7 +981,7 @@ def render(card: dict[str, Any]) -> str:
         if group is not None and group not in signals:
             lines.append(f"{label:18} off")
         else:
-            rec = m["vetted_recall" if name == "vetted" else f"{name}_recall"]
+            rec = m["vetted_recall_any" if name == "vetted" else f"{name}_recall"]
             fp = m["fp_rate" if name == "vetted" else f"{name}_fp_rate"]
             lines.append(f"{label:18} {rec:<8.2f} {fp:.2f}")
     s = card.get("summary", {})
@@ -991,13 +1029,10 @@ def diff_scorecards(base: dict[str, Any], cand: dict[str, Any], max_fp: float = 
     c_ctrls = {r["id"] for r in cand.get("rows", []) if r.get("kind") == "control"}
     population_ok = (set(b_rows) == set(c_rows)) and (b_ctrls == c_ctrls)
 
-    def caught(r: dict[str, Any]) -> bool:
-        return bool(r.get("vetted") or r.get("hunters_new_api") or r.get("review_proven"))
-
     lock_regressions = sorted(
         cid for cid, br in b_rows.items()
-        if (br.get("lock") or c_rows.get(cid, {}).get("lock")) and caught(br)
-        and (cid not in c_rows or not caught(c_rows[cid]))
+        if (br.get("lock") or c_rows.get(cid, {}).get("lock")) and lock_caught(br)
+        and (cid not in c_rows or not lock_caught(c_rows[cid]))
     )
     ctrl_rows = [r for r in cand.get("rows", []) if isinstance(r, dict) and r.get("kind") == "control"]
 
@@ -1028,6 +1063,8 @@ def diff_scorecards(base: dict[str, Any], cand: dict[str, Any], max_fp: float = 
             return (weak / (strong + weak)) if (strong + weak) else 0.0
         return _num(card["metrics"], key)
 
+    base_legacy = "vetted_recall_any" not in bm or any("caught" not in r for r in b_rows.values())
+    cand_legacy = "vetted_recall_any" not in cm or any("caught" not in r for r in c_rows.values())
     base_recall, cand_recall = _num(bm, "vetted_recall"), _num(cm, "vetted_recall")
     base_fp, cand_fp = _num(bm, "fp_rate"), _num(cm, "fp_rate")
     cand_ok = not cand.get("errors") and cand.get("verdict") != Verdict.ERROR
@@ -1098,12 +1135,14 @@ def diff_scorecards(base: dict[str, Any], cand: dict[str, Any], max_fp: float = 
             "base_retries": bu["retries"], "cand_retries": cu["retries"],
         }
 
-    passed = (cand_ok and base_ok and population_ok and signals_ok and recall_ok and fp_ok and strong_ok and fwd_ok
-              and not weak_regressions and not gate_fp_failures and not lock_regressions)
+    passed = (cand_ok and base_ok and not base_legacy and not cand_legacy and population_ok and signals_ok and recall_ok
+              and fp_ok and strong_ok and fwd_ok and not weak_regressions and not gate_fp_failures and not lock_regressions)
     return {
         "verdict": Verdict.PASS if passed else Verdict.FAIL,
         "cand_ok": cand_ok,
         "base_ok": base_ok,
+        "base_legacy": base_legacy,
+        "cand_legacy": cand_legacy,
         "population_ok": population_ok,
         "signals_ok": signals_ok,
         "missing_signals": missing_signals,
@@ -1163,6 +1202,10 @@ def _cmd_diff(args: list[str]) -> int:
               f"repairs {ud['base_repairs']} -> {ud['cand_repairs']}")
     if not res["base_ok"]:
         print("baseline scorecard has errors: rerun the baseline before gating on it")
+    for side, legacy in (("baseline", res["base_legacy"]), ("candidate", res["cand_legacy"])):
+        if legacy:
+            print(f"{side} scorecard was built by code without matched recall (no vetted_recall_any or row caught): "
+                  "build it with this code before gating on it")
     print(f"VERDICT: {res['verdict']}")
     return 0 if res["verdict"] == Verdict.PASS else 1
 

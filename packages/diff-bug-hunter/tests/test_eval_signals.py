@@ -57,7 +57,9 @@ def test_scorecard_reports_recall_and_fp_for_each_signal_and_combined():
     card = eval_bugs.scorecard(_manifest(), hunted)
     m = card["metrics"]
     third = round(1 / 3, 4)
-    assert (m["raw_recall"], m["vetted_recall"], m["fp_rate"], m["raw_fp_rate"]) == (round(2 / 3, 4), third, 0.0, 0.5)
+    assert (m["raw_recall"], m["vetted_recall"], m["fp_rate"], m["raw_fp_rate"]) == (round(2 / 3, 4), 0.0, 0.0, 0.5)
+    assert m["vetted_recall_any"] == third  # any NEW_PR_BUG on the case: no case has a fix_sha, so none is matched
+    assert card["summary"]["unmatched_cases"] == ["c1", "c2", "c3"]
     assert (m["new_api_recall"], m["new_api_fp_rate"]) == (third, 0.0)
     assert (m["old_recall"], m["old_fp_rate"]) == (third, 0.0)
     assert (m["old_sometimes_recall"], m["old_sometimes_fp_rate"]) == (third, 0.0)
@@ -477,11 +479,18 @@ def _fix_card(tmp: Path, monkeypatch, capsys, calc_go: str | None) -> tuple[dict
     return _card(tmp), capsys.readouterr().out
 
 
+def _why(tmp: Path, row: dict[str, Any]) -> dict[str, Any]:
+    entry = next((tmp / "out").glob(f"entry_*_{row['id']}.json"), None)
+    return {"error": row["error"], "hunter_errors": row["hunter_errors"],
+            "results": json.loads(entry.read_text()).get("results") if entry else None}
+
+
 def test_fix_oracle_a_vetted_test_that_passes_on_the_revert_is_strong(tmp_path, monkeypatch, capsys):
     card, out = _fix_card(tmp_path, monkeypatch, capsys, None)  # the fixture's fix is `git revert` of the bug
     rows = {r["id"]: r for r in card["rows"]}
-    assert rows["clamp"]["vetted"] and rows["clamp"]["strong"] and rows["clamp"]["fix_oracle"] == "revert"
-    assert rows["clamp"]["fix_verdicts"] == {"A": {"STRONG": 1}} and rows["clamp"]["strictly_weak"] == []
+    row = rows["clamp"]
+    assert row["vetted"] and row["strong"] and row["fix_oracle"] == "revert", _why(tmp_path, row)
+    assert row["fix_verdicts"] == {"A": {"STRONG": 1}} and row["strictly_weak"] == [], _why(tmp_path, row)
     assert not rows["percent"]["has_fix"] and rows["percent"]["fix_verdicts"] == {}  # controls have no fix commit
     m = card["metrics"]
     assert (m["strong_recall"], m["strong_recall_fix_forward"], m["strictly_weak_ratio_A"]) == (1.0, 0.0, 0.0)
@@ -492,8 +501,8 @@ def test_fix_oracle_a_vetted_test_that_still_fails_on_the_fix_is_strictly_weak(t
     # The "fix" changes something else and keeps the off-by-one: the hunter test asserts what the fix did not remove.
     card, out = _fix_card(tmp_path, monkeypatch, capsys, CLAMP_BUGGY.replace("limits v", "limits the value v"))
     row = next(r for r in card["rows"] if r["id"] == "clamp")
-    assert row["vetted"] and not row["strong"] and row["fix_oracle"] == "fix_forward"
-    assert row["strictly_weak"] == ["A:calc::TestHuntA_ClampRangeAndIdentity"]
+    assert row["vetted"] and not row["strong"] and row["fix_oracle"] == "fix_forward", _why(tmp_path, row)
+    assert row["strictly_weak"] == ["A:calc::TestHuntA_ClampRangeAndIdentity"], _why(tmp_path, row)
     assert (card["metrics"]["strong_recall_fix_forward"], card["metrics"]["strictly_weak_ratio_A"]) == (0.0, 1.0)
     assert "read clamp: A:calc::TestHuntA_ClampRangeAndIdentity" in out
 
@@ -501,7 +510,8 @@ def test_fix_oracle_a_vetted_test_that_still_fails_on_the_fix_is_strictly_weak(t
 def test_fix_oracle_a_test_of_an_api_the_fix_renamed_is_fix_incompatible(tmp_path, monkeypatch, capsys):
     card, _ = _fix_card(tmp_path, monkeypatch, capsys, CLAMP_FIXED.replace("func Clamp(", "func ClampInt("))
     row = next(r for r in card["rows"] if r["id"] == "clamp")
-    assert row["vetted"] and not row["strong"] and row["fix_verdicts"] == {"A": {"FIX_INCOMPATIBLE": 1}}
+    assert row["vetted"] and not row["strong"] and row["fix_verdicts"] == {"A": {"FIX_INCOMPATIBLE": 1}}, \
+        _why(tmp_path, row)
     assert card["metrics"]["strictly_weak_ratio_A"] == 0.0  # unknown is neither strong nor strictly weak
 
 
@@ -516,13 +526,129 @@ def test_fix_verdict_needs_every_run_to_agree():
 
 def test_diff_gate_fails_when_strong_recall_drops_and_skips_it_for_old_scorecards():
     def card(vetted: float, strong: float | None) -> dict[str, Any]:
-        metrics: dict[str, Any] = {"vetted_recall": vetted, "fp_rate": 0.0}
+        metrics: dict[str, Any] = {"vetted_recall": vetted, "vetted_recall_any": vetted, "fp_rate": 0.0}
         if strong is not None:
             metrics["strong_recall"] = strong
-        return {"metrics": metrics, "rows": [{"kind": "case", "id": "c1"}], "errors": [], "verdict": "PASS"}
+        return {"metrics": metrics, "rows": [{"kind": "case", "id": "c1", "caught": None}], "errors": [], "verdict": "PASS"}
 
     dropped = eval_bugs.diff_scorecards(card(0.5, 0.5), card(0.5, 0.25))
     assert dropped["verdict"] == "FAIL" and not dropped["strong_ok"]
     assert eval_bugs.diff_scorecards(card(0.5, 0.25), card(0.5, 0.5))["verdict"] == "PASS"
     old = eval_bugs.diff_scorecards(card(0.5, None), card(0.5, 0.0))  # a baseline from before the fix oracle
     assert old["verdict"] == "PASS" and old["base_strong_recall"] is None
+
+
+def _fix_entry(base: dict[str, str], fix: dict[str, str]) -> dict[str, Any]:
+    return {"results": [{"batch": 1, "hunter": "A", "run": dict.fromkeys(base, "FAIL_3_OF_3"), "base": base, "fix": fix}]}
+
+
+def test_caught_needs_the_known_bug_to_pass_on_its_fix():
+    manifest = {**_manifest(), "cases": [{"id": "c1", "area": "a", "fix_sha": "f1"}, {"id": "c2", "area": "a"}],
+                "controls": []}
+    hunted = {
+        "c1": _fix_entry({"t": "NEW_PR_BUG", "u": "PASS"}, {"u": "STRONG"}),  # the bug test fails on the fix; u passes
+        "c2": _entry(run={"t": "FAIL_3_OF_3"}, base={"t": "NEW_PR_BUG"}),
+    }
+    rows = {r["id"]: r for r in eval_bugs.scorecard(manifest, hunted)["rows"]}
+    assert rows["c1"].get("caught") is False
+    assert rows["c2"].get("caught") is None  # no fix commit: unmatched, not caught
+    matched = {"c1": _fix_entry({"t": "NEW_PR_BUG"}, {"t": "STRONG"})}
+    assert {r["id"]: r for r in eval_bugs.scorecard(manifest, {**hunted, **matched})["rows"]}["c1"].get("caught") is True
+
+
+def test_an_old_test_break_alone_is_not_caught():
+    manifest = {**_manifest(), "cases": [{"id": "c1", "area": "a", "fix_sha": "f1"}], "controls": []}
+    hunted = {"c1": _entry(old={"o": "OLD_TEST_BREAKS"})}
+    rows = {r["id"]: r for r in eval_bugs.scorecard(manifest, hunted)["rows"]}
+    assert rows["c1"].get("caught") is False
+
+
+def test_gate_recall_ignores_a_new_pr_bug_on_an_unrelated_test():
+    manifest = {**_manifest(), "cases": [{"id": "c1", "area": "a", "fix_sha": "f1"}], "controls": []}
+    hunted = {"c1": _fix_entry({"t": "NEW_PR_BUG", "u": "PASS"}, {"u": "STRONG"})}
+    m = eval_bugs.scorecard(manifest, hunted)["metrics"]
+    assert m["vetted_recall"] == 0.0 and m["vetted_recall_any"] == 1.0
+
+
+def _rows(card: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {r["id"]: r for r in card["rows"]}
+
+
+def test_gate_recall_counts_only_the_matched_cases():
+    manifest = {**_manifest(), "cases": [{"id": "c1", "area": "a", "fix_sha": "f1"}, {"id": "c2", "area": "a"}],
+                "controls": []}
+    hunted = {"c1": _fix_entry({"t": "NEW_PR_BUG"}, {"t": "STRONG"}), "c2": _entry(run={"t": "FAIL_3_OF_3"}, base={"t": "PASS"})}
+    card = eval_bugs.scorecard(manifest, hunted)
+    assert card["metrics"]["vetted_recall"] == 1.0 and card["summary"]["unmatched_cases"] == ["c2"]
+
+
+def test_gate_recall_with_no_matched_case_is_zero_and_fails_the_gate():
+    manifest = {**_manifest(), "cases": [{"id": "c1", "area": "a"}], "controls": [],
+                "thresholds": {**eval_bugs.DEFAULT_THRESHOLDS, "vetted_recall_min": 0.3}}
+    card = eval_bugs.scorecard(manifest, {"c1": _entry(run={"t": "FAIL_3_OF_3"}, base={"t": "NEW_PR_BUG"})})
+    assert card["metrics"]["vetted_recall"] == 0.0 and card["checks"]["vetted_recall"] is False
+
+
+def test_a_fix_that_could_not_run_is_unmatched_not_a_miss():
+    manifest = {**_manifest(), "cases": [{"id": "c1", "area": "a", "fix_sha": "f1"}, {"id": "c2", "area": "a", "fix_sha": "f2"}],
+                "controls": []}
+    reason = "fix_sha f1 does not descend from bug_sha b1"
+    vetted = _fix_entry({"t": "NEW_PR_BUG"}, {"t": "FIX_NOT_RUN"})
+    vetted["results"][0]["fix_reason"] = reason
+    uncompiled = {"results": [{"batch": 1, "hunter": "A", "compile_error": "undefined: Clamp"}]}
+    card = eval_bugs.scorecard(manifest, {"c1": {**vetted, "fix_not_run": reason}, "c2": {**uncompiled, "fix_not_run": reason}})
+    assert card["summary"]["unmatched_cases"] == ["c1", "c2"]
+
+
+def test_a_fix_check_infra_error_is_a_scorecard_error_not_a_miss():
+    manifest = {**_manifest(), "cases": [{"id": "c1", "area": "a", "fix_sha": "f1"}], "controls": []}
+    entry = _entry(run={"t": "FAIL_3_OF_3"}, base={"t": "NEW_PR_BUG"})
+    entry["results"][0]["fix_error"] = "no space left on device"
+    card = eval_bugs.scorecard(manifest, {"c1": entry})
+    assert card["verdict"] == "ERROR" and card["errors"] == ["c1"] and _rows(card)["c1"]["caught"] is None
+
+
+def test_render_names_the_gate_recall_the_any_count_and_the_unmatched_cases():
+    manifest = {**_manifest(), "cases": [{"id": "c1", "area": "a", "fix_sha": "f1"}, {"id": "c2", "area": "a"}],
+                "controls": []}
+    hunted = {"c1": _fix_entry({"t": "NEW_PR_BUG"}, {"t": "STRONG"}), "c2": _entry(run={"t": "FAIL_3_OF_3"}, base={"t": "PASS"})}
+    text = eval_bugs.render(eval_bugs.scorecard(manifest, hunted))
+    assert "matched recall      1.00 (min 0.00) ok   (1 of 2 cases matched; unmatched: c2)" in text
+    assert "any NEW_PR_BUG      0.50 (matched or not)" in text
+
+
+def test_an_unmatched_lock_that_fired_is_kept_and_losing_it_is_a_lock_regression():
+    manifest = {**_manifest(), "cases": [{"id": "c1", "area": "a", "lock": True}], "controls": []}
+    fired = eval_bugs.scorecard(manifest, {"c1": _entry(run={"t": "FAIL_3_OF_3"}, base={"t": "NEW_PR_BUG"})})
+    lost = eval_bugs.scorecard(manifest, {"c1": _entry(run={"t": "FAIL_3_OF_3"}, base={"t": "PRE_EXISTING"})})
+    assert fired["summary"]["locks_missed"] == [] and lost["summary"]["locks_missed"] == ["c1"]
+    assert eval_bugs.diff_scorecards(fired, lost)["lock_regressions"] == ["c1"]
+
+
+def test_the_gate_refuses_a_baseline_from_before_matched_recall(tmp_path, capsys):
+    manifest = {**_manifest(), "cases": [{"id": "c1", "area": "a", "lock": True}], "controls": []}
+    card = eval_bugs.scorecard(manifest, {"c1": _entry(run={"t": "FAIL_3_OF_3"}, base={"t": "NEW_PR_BUG"})})
+    legacy = {**card, "metrics": {k: v for k, v in card["metrics"].items() if k != "vetted_recall_any"},
+              "rows": [{k: v for k, v in r.items() if k != "caught"} for r in card["rows"]]}
+    assert eval_bugs.diff_scorecards(card, card)["verdict"] == "PASS"
+    res = eval_bugs.diff_scorecards(legacy, card)
+    assert res["verdict"] == "FAIL" and res["base_legacy"] is True
+    bp, cp = tmp_path / "base.json", tmp_path / "cand.json"
+    bp.write_text(json.dumps(legacy))
+    cp.write_text(json.dumps(card))
+    assert eval_bugs.main(["eval_bugs.py", "diff", str(bp), str(cp)]) == 1
+    assert "baseline scorecard was built by code without matched recall" in capsys.readouterr().out
+
+
+def test_the_gate_refuses_a_candidate_from_before_matched_recall(tmp_path, capsys):
+    manifest = {**_manifest(), "cases": [{"id": "c1", "area": "a", "lock": True}], "controls": []}
+    card = eval_bugs.scorecard(manifest, {"c1": _entry(run={"t": "FAIL_3_OF_3"}, base={"t": "NEW_PR_BUG"})})
+    legacy = {**card, "metrics": {k: v for k, v in card["metrics"].items() if k != "vetted_recall_any"},
+              "rows": [{k: v for k, v in r.items() if k != "caught"} for r in card["rows"]]}
+    res = eval_bugs.diff_scorecards(card, legacy)
+    assert res["verdict"] == "FAIL" and res["cand_legacy"] is True
+    bp, cp = tmp_path / "base.json", tmp_path / "cand.json"
+    bp.write_text(json.dumps(card))
+    cp.write_text(json.dumps(legacy))
+    assert eval_bugs.main(["eval_bugs.py", "diff", str(bp), str(cp)]) == 1
+    assert "candidate scorecard was built by code without matched recall" in capsys.readouterr().out

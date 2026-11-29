@@ -149,8 +149,10 @@ def test_eval_bugs_scorecard_render_and_diff_scorecards_usage(tmp_path: Path, ca
     assert "usage: calls=2 repairs=1 retries=0 tokens_in=200 tokens_out=50 cost=$0.0300 duration=1.5s" in eval_bugs.render(card)
 
     # Legacy scorecards without usage compare cleanly and leave usage_delta as None (unknown, not zero)
-    old_base = {"metrics": {"vetted_recall": 0.5, "fp_rate": 0.0}, "rows": [{"kind": "case", "id": "c1", "vetted": True}]}
-    old_cand = {"metrics": {"vetted_recall": 0.5, "fp_rate": 0.0}, "rows": [{"kind": "case", "id": "c1", "vetted": True}]}
+    old_base = {"metrics": {"vetted_recall": 0.5, "vetted_recall_any": 0.5, "fp_rate": 0.0},
+                "rows": [{"kind": "case", "id": "c1", "vetted": True, "caught": None}]}
+    old_cand = {"metrics": {"vetted_recall": 0.5, "vetted_recall_any": 0.5, "fp_rate": 0.0},
+                "rows": [{"kind": "case", "id": "c1", "vetted": True, "caught": None}]}
     compat = eval_bugs.diff_scorecards(old_base, old_cand)
     assert compat["verdict"] == "PASS" and compat["usage_delta"] is None
 

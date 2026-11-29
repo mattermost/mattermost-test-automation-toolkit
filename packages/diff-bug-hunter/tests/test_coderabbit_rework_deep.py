@@ -486,6 +486,9 @@ def test_eval_bugs_rework_gates(tmp_path, monkeypatch):
     entry = {"id": "case1", "repo": str(repo), "head": bug_sha, "fix_sha": bug_sha, "area": "a", "responses": str(resp_dir)}
     res = eval_bugs.hunt_entry(entry, 1, out_dir, None, signals=("hunters",))
     assert res["results"] and "fix setup failed" in (res["results"][0].get("fix_reason") or "")
+    card = eval_bugs.scorecard({"cases": [entry], "controls": [], "thresholds": dict(eval_bugs.DEFAULT_THRESHOLDS)},
+                               {"case1": res}, ("hunters",))
+    assert card["verdict"] == Verdict.ERROR and card["errors"] == ["case1"]
 
 
 # ------------------------------------------------------------------ #20: Log miss probes and failure_regex holds
@@ -1701,7 +1704,7 @@ def test_round11_run_repair_decl_base_full_pkgs_and_empty_diff(tmp_path, monkeyp
     seen_failing: list[object] = []
     monkeypatch.setattr(run, "salvage_go", lambda *a, **kw: (seen_failing.append(kw.get("failing")) or (run.Outcome(results={"pkg::TestX": run.Verdict.PASS}), {})))
     verdicts = run.cmd_base(hdir, state, "A")
-    assert seen_failing == [None]
+    assert seen_failing == [None, None, None]
     assert verdicts["pkg::TestX"] == run.Verdict.NEW_PR_BUG
 
     # cmd_diff: empty files still clears stale downstream adjudication
