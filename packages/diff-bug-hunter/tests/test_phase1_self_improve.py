@@ -71,7 +71,7 @@ def test_ledger_records_telemetry_and_exports_only_mode_r_escapes(tmp_path):
         "evidence_path": "review_verdicts.json", "severity": "minor", "fix_check": None,
     }]}))
     row = ledger.record("40299", hdir=hdir, out_path=out_ledger)
-    assert row["confidence_tier"] == "Bug Proven"
+    assert row["confidence_tier"] == "Regression, needs review"
     assert row["modes"]["mode_a_empty"] == 1
     assert row["deferred_count"] == 1
     assert row["mode_r_summary"] == {"proven": 1, "disproven": 0, "unprovable": 1, "unprovable_high_severity": 1}
@@ -196,35 +196,35 @@ def test_eval_bugs_kinds_skip_missing_locks_and_diff_gate(tmp_path, capsys):
     base_card = tmp_path / "base.json"
     cand_card = tmp_path / "cand.json"
     base_card.write_text(json.dumps({
-        "metrics": {"vetted_recall": 0.5, "fp_rate": 0.0},
-        "rows": [{"kind": "case", "id": "hotfix-1", "lock": True, "vetted": True, "hunters_new_api": False}],
+        "metrics": {"vetted_recall": 0.5, "vetted_recall_any": 0.5, "fp_rate": 0.0},
+        "rows": [{"kind": "case", "id": "hotfix-1", "lock": True, "vetted": True, "caught": True, "hunters_new_api": False}],
     }))
     cand_card.write_text(json.dumps({
-        "metrics": {"vetted_recall": 0.5, "fp_rate": 0.0},
-        "rows": [{"kind": "case", "id": "hotfix-1", "lock": True, "vetted": True, "hunters_new_api": False}],
+        "metrics": {"vetted_recall": 0.5, "vetted_recall_any": 0.5, "fp_rate": 0.0},
+        "rows": [{"kind": "case", "id": "hotfix-1", "lock": True, "vetted": True, "caught": True, "hunters_new_api": False}],
     }))
     assert eval_bugs.main(["eval_bugs.py", "diff", str(base_card), str(cand_card)]) == 0
     capsys.readouterr()
     assert eval_bugs.diff_scorecards(
         json.loads(base_card.read_text()),
-        {"metrics": {"vetted_recall": 0.5, "fp_rate": 0.0},
-         "rows": [{"kind": "case", "id": "hotfix-1", "lock": True, "vetted": False, "hunters_new_api": False}]},
+        {"metrics": {"vetted_recall": 0.5, "vetted_recall_any": 0.5, "fp_rate": 0.0},
+         "rows": [{"kind": "case", "id": "hotfix-1", "lock": True, "vetted": False, "caught": False, "hunters_new_api": False}]},
     )["verdict"] == "FAIL"
     cand_bad_fp = tmp_path / "cand_fp.json"
     cand_bad_fp.write_text(json.dumps({
-        "metrics": {"vetted_recall": 1.0, "fp_rate": 0.10},
-        "rows": [{"kind": "case", "id": "hotfix-1", "lock": True, "vetted": True, "hunters_new_api": False}],
+        "metrics": {"vetted_recall": 1.0, "vetted_recall_any": 1.0, "fp_rate": 0.10},
+        "rows": [{"kind": "case", "id": "hotfix-1", "lock": True, "vetted": True, "caught": True, "hunters_new_api": False}],
     }))
     assert eval_bugs.main(["eval_bugs.py", "diff", str(base_card), str(cand_bad_fp)]) == 1
     assert eval_bugs.diff_scorecards(
         json.loads(base_card.read_text()),
-        {"metrics": {"vetted_recall": 1.0, "fp_rate": 0.0},
-         "rows": [{"kind": "case", "id": "hotfix-1", "lock": True, "vetted": True, "hunters_new_api": False}],
+        {"metrics": {"vetted_recall": 1.0, "vetted_recall_any": 1.0, "fp_rate": 0.0},
+         "rows": [{"kind": "case", "id": "hotfix-1", "lock": True, "vetted": True, "caught": True, "hunters_new_api": False}],
          "errors": ["c1"]},
     )["verdict"] == "FAIL"
     assert eval_bugs.diff_scorecards(
         json.loads(base_card.read_text()),
-        {"metrics": {"vetted_recall": 1.0, "fp_rate": 0.0}, "rows": []},
+        {"metrics": {"vetted_recall": 1.0, "vetted_recall_any": 1.0, "fp_rate": 0.0}, "rows": []},
     )["lock_regressions"] == ["hotfix-1"]
 
 

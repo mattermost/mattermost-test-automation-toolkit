@@ -149,7 +149,7 @@ def test_mode_a_empty_response_prints_nudge_and_retry_builds_request(tmp_path, m
 
 def test_skill_and_mode_d_cover_normalization_blind_spot_and_three_tier_verdict():
     skill_md = (SKILL / "SKILL.md").read_text()
-    for phrase in ("Bug Proven", "Partial or Unverified Coverage", "High-Confidence Clean",
+    for phrase in ("Bug Proven", "Regression, needs review", "Partial or Unverified Coverage", "High-Confidence Clean",
                    "normalization-equivalent", "--all-batches", "build_requests.py <pr> review",
                    "review_threads.py verdicts", 'base_verdict == "PRE_EXISTING"'):
         assert phrase in skill_md, f"missing {phrase!r} in SKILL.md"

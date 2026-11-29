@@ -52,7 +52,7 @@
               "DROP",
               "HELD"
             ],
-            "description": "Model decision. KEEP is necessary but not sufficient for the author."
+            "description": "Model decision. KEEP is necessary but not sufficient for the author, except for a NEW_PR_BUG whose fix verdict is STRONG: that row is admitted regardless of the skeptic decision."
           },
           "reason": {
             "type": "string",
