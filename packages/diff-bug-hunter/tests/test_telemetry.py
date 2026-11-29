@@ -227,3 +227,29 @@ def test_telemetry_path_isolation_nested_nan_and_finite_accumulation(tmp_path: P
     assert math.isfinite(s["total_secs"]) and math.isfinite(s["total_cost_usd"])
     merged = telemetry.merge_summaries([s, s])
     assert math.isfinite(merged["total_secs"]) and math.isfinite(merged["total_cost_usd"])
+
+
+def test_overflow_cost_delta_pct_and_runtime_total_normalize_to_none(tmp_path: Path):
+    base_card = {
+        "verdict": "PASS",
+        "metrics": {"raw_recall": 1.0, "vetted_recall": 1.0, "vetted_recall_any": 1.0, "fp_rate": 0.0},
+        "rows": [{"id": "c1", "caught": True, "vetted": True, "has_fix": True, "fix_oracle": "revert", "strong": True}],
+        "fp_checks": {},
+        "usage": {"total_cost_usd": 1e-308, "total_secs": 1.0},
+    }
+    cand_card = {**base_card, "usage": {"total_cost_usd": 1.0, "total_secs": 2.0}}
+    diff = eval_bugs.diff_scorecards(base_card, cand_card)
+    assert diff["usage_delta"]["cost_delta_pct"] is None
+    json.dumps(diff, allow_nan=False)
+
+    zero_card = {**base_card, "usage": {"total_cost_usd": 0.0, "total_secs": 1.0}}
+    assert eval_bugs.diff_scorecards(zero_card, cand_card)["usage_delta"]["cost_delta_pct"] is None
+
+    hdir = tmp_path / "hunt_rt_ov"
+    hdir.mkdir()
+    (hdir / "state.json").write_text(json.dumps({"pr": "43", "head": "h", "merge_base": "b", "batches": 1}))
+    (hdir / "run_A.runtimes.json").write_text(json.dumps({"pkg1": 1e308, "pkg2": 1e308}))
+    out_ledger = tmp_path / "ledger_ov.jsonl"
+    row = ledger.record("43", hdir=hdir, out_path=out_ledger)
+    assert row["test_runtime_s"] is None
+    assert json.loads(out_ledger.read_text().splitlines()[0])["test_runtime_s"] is None
