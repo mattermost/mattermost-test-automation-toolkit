@@ -1141,7 +1141,13 @@ def diff_scorecards(base: dict[str, Any], cand: dict[str, Any], max_fp: float = 
     cu = _validate_usage(cand.get("usage"), "cand")
     usage_delta: dict[str, Any] | None = None
     if bu is not None and cu is not None:
-        cost_pct = round(((cu["total_cost_usd"] - bu["total_cost_usd"]) / bu["total_cost_usd"]) * 100.0, 2) if bu["total_cost_usd"] > 0 else None
+        cost_pct: float | None = None
+        if bu["total_cost_usd"] > 0:
+            raw_pct = ((cu["total_cost_usd"] - bu["total_cost_usd"]) / bu["total_cost_usd"]) * 100.0
+            if math.isfinite(raw_pct):
+                rounded_pct = round(raw_pct, 2)
+                if math.isfinite(rounded_pct):
+                    cost_pct = rounded_pct
         usage_delta = {
             "base_calls": bu["calls"], "cand_calls": cu["calls"],
             "base_tokens_in": bu["tokens_in"], "cand_tokens_in": cu["tokens_in"],
