@@ -539,6 +539,7 @@ def escalate_tag(hdir: Path, tag: str, reason: str, *, no_prompt_cache: bool | N
         opus_req.unlink(missing_ok=True)
         opus_req.with_suffix(".md").unlink(missing_ok=True)
         dispatch.sidecar(opus_req).unlink(missing_ok=True)
+        dispatch.stop_reason_file(opus_req).unlink(missing_ok=True)
         opus_resp.unlink(missing_ok=True)
         set_gap(hdir, f"dispatch:{tag}", None)
     return ok, res, err
@@ -548,8 +549,12 @@ def _escalation_reason(hdir: Path, tag: str, req_path: Path, res: dispatch.Dispa
                        err: dispatch.DispatchError | None) -> str | None:
     if err is not None and err.schema_errors:
         return "schema_validation_failed"
-    if (res is not None and res.stop_reason in MAX_TOKENS_REASONS) or (
-            err is not None and err.stop_reason in MAX_TOKENS_REASONS):
+    stop_reason = (
+        (res.stop_reason if res is not None and res.stop_reason else "")
+        or (err.stop_reason if err is not None and err.stop_reason else "")
+        or dispatch.saved_stop_reason(req_path)
+    )
+    if stop_reason in MAX_TOKENS_REASONS:
         return "max_tokens"
     resp_path = hdir / tag / "response.json"
     if resp_path.exists():
@@ -715,6 +720,29 @@ def _run_committed(hdir: Path, tag: str) -> bool:
     return not files or (hdir / f"run_{tag}.messages.json").is_file()
 
 
+def _retry_state(hdir: Path, tag: str, retry_req: Path, retry_meta: Path,
+                 init_req_sha: str, cur_resp_sha: str) -> str:
+    """Return 'done' if retry already answered for this initial request/answer, 'built' if pending, else 'stale'."""
+    if not retry_req.is_file() or not retry_meta.is_file():
+        return "stale"
+    try:
+        rsha = dispatch.request_sha(retry_req)
+    except OSError:
+        return "stale"
+    meta = read_dict(retry_meta)
+    if meta.get("initial_request_sha") != init_req_sha or meta.get("retry_request_sha") != rsha:
+        return "stale"
+    if dispatch.is_answered(retry_req, strict_schema=True):
+        acc = read_dict(hdir / tag / "response.accepted.json")
+        acc_match = (acc.get("request") == retry_req.name and acc.get("request_sha") == rsha
+                     and acc.get("response_sha") == cur_resp_sha)
+        if meta.get("retry_response_sha") == cur_resp_sha or acc_match:
+            return "done"
+    if meta.get("initial_response_sha") == cur_resp_sha:
+        return "built"
+    return "stale"
+
+
 def run_tag(target: str, hdir: Path, tag: str, *, retry_empty: bool = False,
             no_prompt_cache: bool | None = None) -> None:
     retry_marker = hdir / tag / "retry.done"
@@ -734,17 +762,40 @@ def run_tag(target: str, hdir: Path, tag: str, *, retry_empty: bool = False,
             return
         p_stdout = p.stdout
     retry_req = hdir / tag / "request.retry.json"
+    retry_meta = hdir / tag / "retry.meta.json"
     retry_unanswered = False
     if retry_empty and "EMPTY_RESPONSE" in p_stdout:
-        if not retry_req.exists():
-            expect_ok(script("build_requests.py", target, "retry", tag), f"build_requests retry {tag}")
-        if not dispatch.is_answered(retry_req, strict_schema=True):
+        resp_path = hdir / tag / "response.json"
+        eff_req = effective_request(hdir, tag)
+        init_req_sha = dispatch.request_sha(eff_req) if eff_req.is_file() else ""
+        cur_resp_sha = hashlib.sha256(resp_path.read_bytes()).hexdigest() if resp_path.is_file() else ""
+        rstate = _retry_state(hdir, tag, retry_req, retry_meta, init_req_sha, cur_resp_sha)
+        if rstate == "done":
+            ok = False
+        else:
+            if rstate == "stale":
+                retry_req.unlink(missing_ok=True)
+                dispatch.sidecar(retry_req).unlink(missing_ok=True)
+                dispatch.stop_reason_file(retry_req).unlink(missing_ok=True)
+                retry_meta.unlink(missing_ok=True)
+                expect_ok(script("build_requests.py", target, "retry", tag), f"build_requests retry {tag}")
+                write_atomic(retry_meta, {
+                    "initial_request_sha": init_req_sha,
+                    "initial_response_sha": cur_resp_sha,
+                    "retry_request_sha": dispatch.request_sha(retry_req) if retry_req.is_file() else "",
+                })
+            elif dispatch.is_answered(retry_req, strict_schema=True):
+                dispatch.sidecar(retry_req).unlink(missing_ok=True)
+                dispatch.stop_reason_file(retry_req).unlink(missing_ok=True)
             ok, _, _ = _call_dispatch(hdir, f"{tag}:retry", retry_req,
                                       strict_schema=True, no_prompt_cache=no_prompt_cache)
-            if not ok and not dispatch.is_answered(retry_req, strict_schema=True):
+            if ok:
+                meta = read_dict(retry_meta)
+                if resp_path.is_file():
+                    meta["retry_response_sha"] = hashlib.sha256(resp_path.read_bytes()).hexdigest()
+                write_atomic(retry_meta, meta)
+            elif not dispatch.is_answered(retry_req, strict_schema=True):
                 retry_unanswered = True
-        else:
-            ok = False
         if ok:
             (hdir / f"run_{tag}.json").unlink(missing_ok=True)
             (hdir / f"run_{tag}.response.sha256").unlink(missing_ok=True)
@@ -1233,6 +1284,7 @@ def stage_vet(hdir: Path, modes: tuple[str, ...] = MODE_ORDER, *, no_prompt_cach
         chunk_rows = data.get("rows")
         if not isinstance(chunk_rows, list):
             dispatch.sidecar(req).unlink(missing_ok=True)
+            dispatch.stop_reason_file(req).unlink(missing_ok=True)
             set_gap(hdir, "vet", "skeptic response has no rows array")
             partial = True
             break
