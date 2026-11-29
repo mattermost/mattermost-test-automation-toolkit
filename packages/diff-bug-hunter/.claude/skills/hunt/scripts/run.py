@@ -4,7 +4,7 @@
 """Steps 4-5: run hunter tests, vet on the merge-base, score mutants. Go and Jest adapters.
 
 usage: run.py run <pr> <A|B|A2|R|V>    1 run on unmodified PR head, failures rerun up to 3 in all (Go with -race; full-suite confirmation runs when a filtered rerun passes are additional); writes run_<tag>.json
-       run.py base <pr> <A|B|A2|R|V>   the same tests once on the merge-base worktree; writes base_<tag>.json
+       run.py base <pr> <A|B|A2|R|V>   the same tests on the merge-base worktree, a NEW_PR_BUG 3 times; writes base_<tag>.json
        run.py diff <pr> D              differential recorders (build_requests.py <pr> diff): run on the PR head twice (records
                                        that differ are dropped; too few stable = NONDETERMINISTIC) and on the merge-base (a
                                        second time only for a DIFF), then diff the stable records per (test, input). SAME | DIFF | NONDETERMINISTIC | BASE_UNCOMPILABLE |
@@ -1037,6 +1037,32 @@ def base_verdict(name: str, base_status: str, head: dict[str, str], head_msgs: d
     return Verdict.BASE_FAILS_DIFFERENTLY  # decide from the diff, as for BASE_UNCOMPILABLE
 
 
+BASE_RUNS = 3
+
+
+def base_passes(o: Outcome, name: str) -> bool:
+    if name.endswith(f"::{PACKAGE_FAILED}"):
+        return o.packages.get(name.split("::", 1)[0]) == Verdict.PASS
+    return o.results.get(name) == Verdict.PASS
+
+
+def confirm_new_pr_bugs(wt: Path, state: dict[str, Any], tag: str, placed: list[Path], names: set[str],
+                        failing: set[str] | None, go_timeouts: dict[str, int] | None) -> set[str]:
+    """A base PASS once is not enough to call a head 3/3 failure new: base must PASS on all BASE_RUNS runs of the
+    unit's first base suite (`failing` as that run had it). Returns the names that did; any other result on a rerun
+    makes a name FLAKY, which is not a bug verdict. The reruns stop once no name is left."""
+    left = set(names)
+    for _ in range(BASE_RUNS - 1):
+        if not left:
+            break
+        try:
+            o, _ = salvage_go(wt, state, tag, placed, failing=failing, go_timeouts=go_timeouts)
+        except CompileError:
+            return set()
+        left = {n for n in left if base_passes(o, n)}
+    return left
+
+
 def base_table(head: dict[str, str], head_msgs: dict[str, str], o: Outcome) -> dict[str, str]:
     """One verdict per test the base run reported, plus one for every head failure it did not report."""
     out = {n: base_verdict(n, s, head, head_msgs, o.messages.get(n, "")) for n, s in o.results.items()}
@@ -1282,7 +1308,7 @@ def _failing_base_units(
 
 
 def cmd_base(hdir: Path, state: dict[str, Any], tag: str) -> dict[str, Any]:
-    """NEW_PR_BUG: failed 3/3 on head, passes on base. PRE_EXISTING: fails with the same normalized failure on base.
+    """NEW_PR_BUG: failed 3/3 on head, passes on base in all BASE_RUNS runs (FLAKY when a rerun does not). PRE_EXISTING: fails with the same normalized failure on base.
     NEW_API: failed 3/3 on head and cannot run on base because it uses an API the PR adds (a Go test the base compiler
     rejects is cut from the placed copy and the rest is vetted; a Jest test that fails as "not a function"); the
     undefined names are in the "new_api" key. It is not a bug by itself: root-cause it. BASE_UNCOMPILABLE ("*": nothing
@@ -1324,6 +1350,9 @@ def cmd_base(hdir: Path, state: dict[str, Any], tag: str) -> dict[str, Any]:
             failing_arg = None if unit_key in full_pkgs else unit_failing
             o, gone = salvage_go(wt, state, tag, placed, failing=failing_arg, go_timeouts=go_timeouts, raw_errs=raw_errs)
             out.update(base_table({n: head[n] for n in unit_failing}, head_msgs, o))
+            bugs = {n for n in unit_failing if out.get(n) == Verdict.NEW_PR_BUG}
+            confirmed = confirm_new_pr_bugs(wt, state, tag, placed, bugs, failing_arg, go_timeouts)
+            out.update(dict.fromkeys(bugs - confirmed, Verdict.FLAKY))
             for n, idents in gone.items():  # removed from the base copies: only confirmed PR-added APIs are NEW_API
                 if n in unit_failing:
                     err_txt = raw_errs.get(n) or "\n".join(f"{unit_key}/x_test.go:1:1: {m}" for m in idents)
@@ -1705,12 +1734,7 @@ def all_mutants(hdir: Path) -> list[dict[str, Any]]:
 
 
 def is_kill(name: str, status: str, base: Outcome) -> bool:
-    if status != Verdict.FAIL:
-        return False
-    if name.endswith(f"::{PACKAGE_FAILED}"):
-        # A package-level failure kills only if the baseline run of that package was observed to exit cleanly.
-        return base.packages.get(name.split("::", 1)[0]) == Verdict.PASS
-    return base.results.get(name) == Verdict.PASS
+    return status == Verdict.FAIL and base_passes(base, name)
 
 
 def _covering_units(hdir: Path, tag: str) -> dict[str, set[str]]:
