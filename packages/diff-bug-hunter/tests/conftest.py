@@ -150,6 +150,24 @@ def _node_env(auth: str = "password") -> dict[str, str]:
     return env
 
 
+def _playwright_pkg_available() -> bool:
+    code = (
+        "const {createRequire} = require('module'), path = require('path');\n"
+        "const locs = [path.join(process.cwd(), 'noop.js'), process.env.VERIFY_UI_PATH];\n"
+        "const ok = locs.some((f) => { try { createRequire(f)('playwright'); return true; } catch { return false; } });\n"
+        "process.exit(ok ? 0 : 1);\n"
+    )
+    try:
+        p = subprocess.run(
+            ["node", "-e", code],
+            env={**_node_env("none"), "VERIFY_UI_PATH": str(VERIFY_UI)},
+            capture_output=True, check=False,
+        )
+    except FileNotFoundError:
+        return False
+    return p.returncode == 0
+
+
 def _playwright_available() -> bool:
     try:
         check = "const fs = require('fs'); process.exit(fs.existsSync(require('playwright').chromium.executablePath()) ? 0 : 1)"
@@ -167,6 +185,7 @@ def _node_available() -> bool:
 
 
 needs_node = pytest.mark.skipif(not REQUIRE_DEPS and not _node_available(), reason="node not on PATH")
+needs_playwright_pkg = pytest.mark.skipif(not REQUIRE_DEPS and not _playwright_pkg_available(), reason="run `make verify-deps` first")
 needs_playwright = pytest.mark.skipif(not REQUIRE_DEPS and not _playwright_available(), reason="run `make verify-deps` first")
 
 
