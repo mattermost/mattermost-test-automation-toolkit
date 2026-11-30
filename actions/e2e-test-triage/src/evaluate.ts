@@ -5,10 +5,10 @@ import { identityKey, missingReports } from "../../shared/src/tsio.ts";
 import type { CompositeIdentity, RunResult } from "../../shared/src/tsio.ts";
 import { BORDERLINE, causedByPR, changeTouchesFailure, classify, classifyNotRun, errorSignature, holdFailedEverywhere, infraVerdict, isShardPlaceholder, isSpecNotRun, isSpecStopped, isProductChange, JUDGED, markEarlierFailures, sameFailure } from "./classify.ts";
 import { DEFAULTS, historyLane, repoPath } from "./config.ts";
-import { commonSenseClear } from "./common-sense.ts";
+import { commonSenseClear, isPlatformFile } from "./common-sense.ts";
 import { sameTestOnOtherReports } from "./enrich.ts";
 import { evidenceFor } from "./evidence.ts";
-import { buildPack, namesChangedFile, releasePack } from "./pack.ts";
+import { buildPack, changeCategory, namesChangedFile, releasePack } from "./pack.ts";
 import type { OtherFailure, ReleaseRef } from "./pack.ts";
 import { judge } from "./decision.ts";
 import type { OutOfDateResult } from "./history.ts";
@@ -55,6 +55,7 @@ export interface EvaluateParams {
   log?: (message: string) => void;
   evidence?: Evidence[];
   enrich?: ((findings: Finding[]) => Promise<void>) | null;
+  skimRuntimeEvidence?: ((findings: Finding[]) => Promise<void>) | null;
   /** The same test on the run's sibling groups (see siblingPlatforms). Asked of every failing run, model or not. */
   otherPlatforms?: ((findings: Finding[]) => Promise<void>) | null;
   outOfDate?: ((findings: Finding[]) => Promise<OutOfDateResult>) | null;
@@ -89,6 +90,7 @@ export async function evaluateRun({
   log = () => {},
   evidence = [],
   enrich = null,
+  skimRuntimeEvidence = null,
   otherPlatforms = null,
   outOfDate = null,
   fixedOnTrunk = null,
@@ -99,7 +101,8 @@ export async function evaluateRun({
   // A shard placeholder (no test name, a desktop shard stub, a mobile spec that did not run) has no history to read and
   // nothing to show the model. The run is red for it: it is counted, and not classified, asked or flagged.
   const tests = run.failing.filter((t) => !isShardPlaceholder(t));
-  const result: EvaluatedRun = { verdict: "SUCCESS", findings: [], infra: infraVerdict(tests, cfg), counts: run.counts, ai: newLedger(), missing: null };
+  const executed = Math.max(0, run.counts.total - run.counts.skipped);
+  const result: EvaluatedRun = { verdict: "SUCCESS", findings: [], infra: infraVerdict(tests, cfg, executed || undefined), counts: run.counts, ai: newLedger(), missing: null };
   // A shard that sent nothing ran none of its specs: they stay placeholders and the shard is re-run. A spec its shard's
   // Jest process stopped before (the shard ran) is judged by its own history (see classifyNotRun), never re-run for.
   // Like OWNED_BY_PR: a spec this change edits has to run; unknown when the change list or the test root is.
@@ -135,8 +138,13 @@ export async function evaluateRun({
       });
     });
     // A PR that breaks its own server fails every test on the environment, so on a flagged run only the judge clears
-    // an environment error.
-    if (result.infra) {
+    // an environment error. A trunk run (no PR, not a release branch) has no judge, and a PR touching only docs or
+    // repo metadata cannot break a remote test environment.
+    const nonProductOnly = Boolean(prNumber) && diff.ok && files.length > 0 && files.every((f) => {
+      const cat = changeCategory(f.filename, changeContext);
+      return cat === "docs" || cat === "other";
+    });
+    if (result.infra && (!isTrunkRun || Boolean(branchBase)) && !nonProductOnly) {
       const why = /infrastructure errors/.test(result.infra) ? "most of this run failed on its environment" : "many tests failed in this run";
       for (const f of result.findings)
         if (f.class === "INFRA_ERROR" && !f.blocking)
@@ -170,6 +178,16 @@ export async function evaluateRun({
       result.ownershipUnknown = !diff.ok;
       for (const f of result.findings)
         if (f.class !== "OWNED_BY_PR") Object.assign(f, { blocking: true, decision: "evidence_incomplete", reason: `${f.reason} ${blind}, so this could not be confirmed.` });
+    } else if (history.reportUnknownFor?.size) {
+      for (const f of result.findings) {
+        if (f.class !== "OWNED_BY_PR" && history.reportUnknownFor.has(identityKey(f))) {
+          Object.assign(f, {
+            blocking: true,
+            decision: "evidence_incomplete",
+            reason: `${f.reason} History does not identify which report a past run came from, so another platform's history cannot be ruled out, so this could not be confirmed.`,
+          });
+        }
+      }
     }
     // The same test on the run's other platforms: this run's own reports (no call), then its sibling groups. The summary
     // and the pack read it, and a failure that failed every try here and on another platform is held.
@@ -235,13 +253,19 @@ export async function evaluateRun({
     }
     if (!blind && prNumber) {
       // More facts for the failures the rules couldn't settle; a lookup that fails only leaves a fact out.
-      if (enrich) {
-        try {
-          await enrich(result.findings.filter((f) => JUDGED.has(f.class) && f.blocking && !f.identity_unresolved && !f.out_of_date));
-        } catch (e) {
-          log(`extra evidence unavailable: ${String(e).slice(0, 200)}`);
-        }
-      }
+      const eligible = result.findings.filter((f) => JUDGED.has(f.class) && f.blocking && !f.identity_unresolved && !f.out_of_date && f.decision !== "evidence_incomplete");
+      await Promise.all([
+        enrich
+          ? enrich(eligible).catch((e: unknown) => {
+              log(`extra evidence unavailable: ${String(e).slice(0, 200)}`);
+            })
+          : Promise.resolve(),
+        skimRuntimeEvidence
+          ? skimRuntimeEvidence(eligible).catch((e: unknown) => {
+              log(`runtime evidence unavailable: ${String(e).slice(0, 200)}`);
+            })
+          : Promise.resolve(),
+      ]);
       markEarlierFailures(result.findings);
       const others: OtherFailure[] = result.findings.map((f) => ({ class: f.class, title: (f.full_title || f.title).slice(0, 200), file: f.file, signature: errorSignature(f.error) }));
       const pr: PrRef = { number: prNumber, repository: id.repository, title: prTitle, lane };
@@ -257,13 +281,18 @@ export async function evaluateRun({
       // A release branch's run: what kind of failure each held one is (see SYSTEM_RELEASE and decideRelease).
       for (const f of result.findings) f.release = true;
       const held = result.findings.filter((f) => f.blocking && f.class !== "OWNED_BY_PR" && !f.identity_unresolved && f.decision !== "evidence_incomplete");
-      if (enrich) {
-        try {
-          await enrich(held);
-        } catch (e) {
-          log(`extra evidence unavailable: ${String(e).slice(0, 200)}`);
-        }
-      }
+      await Promise.all([
+        enrich
+          ? enrich(held).catch((e: unknown) => {
+              log(`extra evidence unavailable: ${String(e).slice(0, 200)}`);
+            })
+          : Promise.resolve(),
+        skimRuntimeEvidence
+          ? skimRuntimeEvidence(held).catch((e: unknown) => {
+              log(`runtime evidence unavailable: ${String(e).slice(0, 200)}`);
+            })
+          : Promise.resolve(),
+      ]);
       markEarlierFailures(result.findings);
       const others: OtherFailure[] = result.findings.map((f) => ({ class: f.class, title: (f.full_title || f.title).slice(0, 200), file: f.file, signature: errorSignature(f.error) }));
       const release: ReleaseRef = { repository: id.repository, name: id.name ?? "", branch: branchName || "this branch", base: branchBase, historyBranch: trunkBranch || branchBase, lane };
@@ -346,7 +375,10 @@ export function settlePR(findings: Finding[], changed: string[], ownershipKnown:
     // records only the platform's result, not its error, so it may be another failure altogether.
     const elsewhere = f.failed_everywhere?.length ? f.failed_everywhere : null;
     const trunkClean = Boolean(t && t.runs >= minTrunkRuns && (t.lane_runs ?? t.runs) >= minTrunkRuns && t.fails === 0 && t.flaky === 0 && t.latest === "passed");
-    if (!unused && f.class !== "INFRA_ERROR" && everyTry && trunkClean && !f.cross_pr?.prs.length) {
+    const passedElsewhere = Boolean(f.other_lanes?.length) && f.other_lanes!.some((l) => l.result === "passed") && !f.other_lanes!.some((l) => l.result !== "passed" && l.result !== "skipped");
+    const platformChange = changed.some(isPlatformFile);
+    const judgeClearsEnv = !elsewhere && Boolean(f.judge && f.judge.cause === "flaky_environment" && f.judge.confidence >= 0.7 && !f.judge.cited_evidence.some((c) => c.startsWith("hunk_")));
+    if (!unused && f.class !== "INFRA_ERROR" && everyTry && trunkClean && !f.cross_pr?.prs.length && !(passedElsewhere && !platformChange) && !judgeClearsEnv) {
       Object.assign(f, {
         untouched: true,
         decision: "reproducible_regression",
