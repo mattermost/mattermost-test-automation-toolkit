@@ -22,6 +22,9 @@ Each action is a folder here with its own `action.yml` and README. They share th
 - [`logs`](logs/README.md): collects the logs of every server still up in a run's batch, with every known secret taken
   out, and uploads them as one artifact. Uses:
   `mattermost/mattermost-test-automation-toolkit/actions/e2e-test-stack/logs@main`.
+- [`cache`](cache/README.md): a shared S3 build cache for compiled app builds, in four modes: `lookup`, `save`,
+  `download` and `unpack`. Assumes the caller's cache role through GitHub OIDC, except `unpack`, which needs no
+  credentials. Uses: `mattermost/mattermost-test-automation-toolkit/actions/e2e-test-stack/cache@main`.
 
 ## Keys, aliases and sealed secrets
 

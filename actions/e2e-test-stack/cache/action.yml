@@ -1,0 +1,141 @@
+---
+name: E2E test stack cache
+description: >-
+  A shared S3 build cache for compiled app builds: look a build up by its fingerprint, save one, download a hit, and
+  unpack it. lookup, save and download assume the caller's cache role through GitHub OIDC: the job needs
+  id-token: write, and Node 26 set up first. unpack calls no AWS service and needs no credentials.
+author: Mattermost
+inputs:
+  mode:
+    description: lookup, save, download or unpack
+    required: true
+  caller-key:
+    description: The repository's key (e.g. mobile); the first part of every key it writes
+    required: true
+  build:
+    description: ios-simulator-build, android-debug-build or android-release-build
+    required: true
+  fingerprint:
+    description: The build's fingerprint, 64 lowercase hex characters. Needed by lookup, save and download
+    default: ""
+  bucket:
+    description: The cache bucket's name. Needed by lookup, save and download
+    default: ""
+  role-arn:
+    description: >-
+      The caller's cache role, arn:aws:iam::<account id>:role/e2e-test-stack-cache-<caller-key>, assumed with the job's
+      GitHub OIDC token. Its account is the bucket's account. Needed by lookup, save and download
+    default: ""
+  region:
+    description: The bucket's region; us-east-1 is the default
+    default: us-east-1
+  manifest:
+    description: >-
+      Path of a JSON file in the caller's checkout, {"<build>": ["<member path or pattern>", ...]}: the files each build
+      holds. A * stands for one or more characters of a file name and each pattern must match exactly one file. Needed
+      by save and unpack
+    default: ""
+  files-dir:
+    description: >-
+      save: the directory holding the built files, laid out exactly as the manifest's member paths, and nothing else
+    default: ""
+  read-main-from:
+    description: >-
+      lookup and download: comma-separated caller keys whose shared main scope is read, in order; empty is the caller's
+      own only
+    default: ""
+  built-repo:
+    description: "lookup and save: owner/name of the repository whose source was built; empty is this repository"
+    default: ""
+  sha:
+    description: "lookup and save: the built commit, 40 lowercase hex characters"
+    default: ""
+  pr:
+    description: >-
+      lookup and save: the pull request number the build is for, if any. The scope is derived from the run and verified
+      with GitHub, never taken from an input
+    default: ""
+  github-token:
+    description: The token for api.github.com, used only for read calls that verify the commit
+    default: ${{ github.token }}
+  size-limit-mb:
+    description: The most the files, the archive and the unpacked archive may be, in MiB; 500 is the default
+    default: "500"
+  key:
+    description: "download: the key lookup returned"
+    default: ""
+  etag:
+    description: "download: the ETag lookup returned"
+    default: ""
+  size:
+    description: "download: the size lookup returned"
+    default: ""
+  archive-path:
+    description: >-
+      download: where to write the archive; unpack: the archive to read. An absolute path outside the workspace
+    default: ""
+  dest:
+    description: "unpack: where to extract. An absolute path outside the workspace, empty or not yet existing"
+    default: ""
+outputs:
+  hit:
+    description: lookup, true or false
+    value: ${{ steps.cache.outputs.hit }}
+  key:
+    description: lookup and download, the key found; save, the key written or that already exists. Empty on a miss
+    value: ${{ steps.cache.outputs.key }}
+  caller:
+    description: lookup, the caller whose scope held the hit
+    value: ${{ steps.cache.outputs.caller }}
+  scope:
+    description: lookup, the scope of the hit; save, the scope written under. main, pr-<n> or branch-<name>
+    value: ${{ steps.cache.outputs.scope }}
+  size:
+    description: lookup and download, the object's size in bytes; save, the archive's
+    value: ${{ steps.cache.outputs.size }}
+  etag:
+    description: lookup, the object's ETag, to pass to download
+    value: ${{ steps.cache.outputs.etag }}
+  saved:
+    description: save, true when this run wrote the object, false otherwise
+    value: ${{ steps.cache.outputs.saved }}
+  reason:
+    description: save, why nothing was written (exists, fork, no-scope, manifest or an error), empty when saved
+    value: ${{ steps.cache.outputs.reason }}
+  archive-path:
+    description: download, the archive written
+    value: ${{ steps.cache.outputs.archive_path }}
+  path:
+    description: unpack, the directory the files were extracted to
+    value: ${{ steps.cache.outputs.path }}
+  files:
+    description: unpack, JSON array of the absolute paths of the extracted files
+    value: ${{ steps.cache.outputs.files }}
+runs:
+  using: composite
+  steps:
+    - id: cache
+      shell: bash
+      env:
+        STACK_MODE: ${{ inputs.mode }}
+        STACK_CALLER_KEY: ${{ inputs.caller-key }}
+        STACK_BUILD: ${{ inputs.build }}
+        STACK_FINGERPRINT: ${{ inputs.fingerprint }}
+        STACK_BUCKET: ${{ inputs.bucket }}
+        STACK_ROLE_ARN: ${{ inputs.role-arn }}
+        STACK_REGION: ${{ inputs.region }}
+        STACK_MANIFEST: ${{ inputs.manifest }}
+        STACK_FILES_DIR: ${{ inputs.files-dir }}
+        STACK_READ_MAIN_FROM: ${{ inputs.read-main-from }}
+        STACK_BUILT_REPO: ${{ inputs.built-repo }}
+        STACK_SHA: ${{ inputs.sha }}
+        STACK_PR: ${{ inputs.pr }}
+        # Not passed to unpack, which never reads it.
+        STACK_GITHUB_TOKEN: ${{ inputs.mode != 'unpack' && inputs.github-token || '' }}
+        STACK_SIZE_LIMIT_MB: ${{ inputs.size-limit-mb }}
+        STACK_KEY: ${{ inputs.key }}
+        STACK_ETAG: ${{ inputs.etag }}
+        STACK_SIZE: ${{ inputs.size }}
+        STACK_ARCHIVE_PATH: ${{ inputs.archive-path }}
+        STACK_DEST: ${{ inputs.dest }}
+      run: bash "${{ github.action_path }}/../run.sh" cache
