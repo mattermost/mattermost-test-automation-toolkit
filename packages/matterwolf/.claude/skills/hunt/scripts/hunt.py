@@ -28,7 +28,7 @@ Stages. A stage whose output exists is skipped, so running again resumes at the 
 
 Every stage runs inside telemetry.stage (telemetry.jsonl); dispatch rows carry tokens and cost. Gaps (a hunter that
 wrote no response, a COMPILE_ERROR after its repair round) are kept in driver.json and degrade the confidence tier.
-Circuit breaker: once the hunt's model calls have cost $HUNT_BUDGET_USD (default 8), no further call is made;
+Circuit breaker: once the hunt's model calls have cost $HUNT_BUDGET_USD (default 1.5), no further call is made;
 the hunt finishes on what it has, as Partial with a `budget` gap.
 Exit codes: 0 done, 1 usage, 2 INFRA_ERROR, 5 SCHEMA_MISMATCH. A second driver on the same target stops with
 INFRA_ERROR. The base-branch trust gate (_base_trusted_check) runs first.
@@ -88,14 +88,14 @@ from hunt_common import (
 SCRIPTS = Path(__file__).resolve().parent
 HUNTER_TAGS = ("A", "B", "R")
 BASE_TAGS = ("A", "B", "R")
-DEFAULT_MODES = ("A", "B", "R")
+DEFAULT_MODES = ("A",)  # cheap default: one Sonnet hunter; B/R only via explicit --modes
 MODE_ORDER = ("A", "B", "R")
 VALID_MODES = frozenset(MODE_ORDER)
 MAX_TOKENS_REASONS = ("max_tokens", "error_max_tokens")
 MAX_PAYLOAD_CHARS = 20000  # per request: a candidate's test source and failure text, capped so a request stays readable
 _CITED_LINE_RE = re.compile(r"(?<![A-Za-z0-9_./:-])([A-Za-z0-9_./-]+\.(?:go|tsx?|jsx?|sql)):(\d+)\b")
 
-DEFAULT_BUDGET_USD = 8.0
+DEFAULT_BUDGET_USD = 1.5
 
 
 def llm_enabled(*, breakers_only: bool = False) -> bool:
@@ -103,6 +103,27 @@ def llm_enabled(*, breakers_only: bool = False) -> bool:
     if breakers_only:
         return False
     return os.environ.get("HUNT_LLM", "1").strip() not in ("0", "false", "False", "no", "NO")
+
+
+def stage0_has_candidate(hdir: Path) -> bool:
+    """True when Stage0 found a mechanical candidate worth one LLM hunter.
+
+    Promises alone do not qualify: nearly every PR body yields bullets, and paying a
+    hunter to re-derive them is the cost this gate exists to cut. An emitted reliability
+    probe or a sibling differential is a concrete, checkable lead.
+    """
+    doc = read_dict(hdir / "breakers" / "stage0.json")
+    rel = doc.get("reliability")
+    if isinstance(rel, list) and any(isinstance(r, dict) and r.get("status") == "emitted" for r in rel):
+        return True
+    return bool(doc.get("sibling_differential"))
+
+
+def llm_allowed(hdir: Path, *, modes_explicit: bool = False) -> bool:
+    """Cheap-default gate: LLM only after a Stage0 candidate, unless explicitly forced."""
+    if modes_explicit or os.environ.get("HUNT_LLM_FORCE", "").strip() == "1":
+        return True
+    return stage0_has_candidate(hdir)
 
 
 class Stop(RuntimeError):
@@ -247,6 +268,10 @@ def read_escalations(hdir: Path) -> list[dict[str, Any]]:
 
 
 def can_escalate(hdir: Path) -> bool:
+    # Cheap default: no Opus escalation (it duplicated the full hunter context at Opus
+    # prices). Opt in per hunt with HUNT_ALLOW_OPUS=1.
+    if os.environ.get("HUNT_ALLOW_OPUS", "").strip() != "1":
+        return False
     return len(read_escalations(hdir)) < 1
 
 
@@ -1188,7 +1213,7 @@ def stage_vet(hdir: Path, modes: tuple[str, ...] = MODE_ORDER, *, no_prompt_cach
             force_fresh = votes > 1 or no_prompt_cache
             req = build_requests.write_request(hdir / sub / "request.json", system,
                                                {**context, "candidates": chunk}, schema,
-                                               hdir / sub / "response.json", tier="opus")
+                                               hdir / sub / "response.json", tier="sonnet")
             use_cached = (votes == 1) and (dispatch_one is _ORIG_DISPATCH_ONE) and dispatch.is_answered(req)
             if not use_cached:
                 ok, _, _ = _call_dispatch(hdir, sub, req, strict_schema=False, no_prompt_cache=force_fresh,
@@ -1636,7 +1661,7 @@ def _stage0_and_model_free(target: str, hdir: Path) -> None:
 
 def drive(target: str, fresh: bool = False, *, force: bool = False, modes: tuple[str, ...] = DEFAULT_MODES,
           no_prompt_cache: bool | None = None, first_batch: bool = False,
-          breakers_only: bool = False) -> int:
+          breakers_only: bool = False, modes_explicit: bool = False) -> int:
     hdir = hunt_dir(target)
     use_llm = llm_enabled(breakers_only=breakers_only)
     with driver_lock(hdir, target):
@@ -1683,6 +1708,13 @@ def drive(target: str, fresh: bool = False, *, force: bool = False, modes: tuple
         _stage0_and_model_free(target, hdir)
         if not use_llm:
             print("[hunt] Stage1 skipped (breakers-only / HUNT_LLM=0)")
+            report.write(hdir, target)
+            ledger.record(target, hdir=hdir)
+            return 0
+        if not llm_allowed(hdir, modes_explicit=modes_explicit):
+            print("[hunt] Stage1 skipped: no Stage0 candidate (cheap default; "
+                  "HUNT_LLM_FORCE=1 or --modes to force)")
+            set_gap(hdir, "llm_gate", "no Stage0 candidate: LLM hunter not run (cheap default)")
             report.write(hdir, target)
             ledger.record(target, hdir=hdir)
             return 0
@@ -1945,6 +1977,7 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 0
     fresh = force = first_batch = breakers_only = False
+    modes_explicit = False
     no_prompt_cache: bool | None = None
     modes: tuple[str, ...] = DEFAULT_MODES
     target: str | None = None
@@ -1970,6 +2003,7 @@ def main(argv: list[str]) -> int:
                 print(__doc__)
                 return 1
             modes = parsed
+            modes_explicit = True
         elif a.startswith("-") or target is not None:
             print(__doc__)
             return 1
@@ -1983,7 +2017,7 @@ def main(argv: list[str]) -> int:
         signal.signal(sig, terminate_handler)
     try:
         return drive(target, fresh=fresh, force=force, modes=modes, no_prompt_cache=no_prompt_cache,
-                     first_batch=first_batch, breakers_only=breakers_only)
+                     first_batch=first_batch, breakers_only=breakers_only, modes_explicit=modes_explicit)
     except InfraError as e:
         print(f"INFRA_ERROR {e}")
         return 2

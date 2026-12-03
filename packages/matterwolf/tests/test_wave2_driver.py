@@ -365,7 +365,7 @@ def _run_driver(monkeypatch, tmp: Path, target: str, responses: Path, log: Path,
     monkeypatch.setenv("HUNT_DISPATCH_CMD", cmd)
     monkeypatch.setenv("FAKE_RESPONSES", str(responses))
     monkeypatch.setenv("FAKE_LOG", str(log))
-    return hunt.main(["hunt.py", target])
+    return hunt.main(["hunt.py", target, "--modes", "A,B,R"])
 
 
 def test_end_to_end_go_bug_driver_writes_findings_audit_and_telemetry_and_resumes(tmp_path, monkeypatch):

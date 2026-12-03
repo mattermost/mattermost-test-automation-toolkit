@@ -30,7 +30,7 @@ What `hunt.py` executes deterministically:
    - **Mode A** (caller invariants + `RELIABILITY.md` rules + Go fuzzing + changed-line coverage + one empty retry).
    - **Mode B** (PR/release-promise falsifier + caller contract checks).
    - **Mode R** (CodeRabbit review-claim verifier; skipped automatically for range targets or 0 qualifying threads; runs passing tests 3x so flaky claims stay `UNPROVABLE_DYNAMICALLY`).
-   - Dispatches run through `dispatch.py` (`HUNT_DISPATCH_CMD` override — see `scripts/adapters/` for Claude/OpenAI/stub — or `claude -p --tools ''`, `DISABLE_PROMPT_CACHING=1` / `--no-prompt-cache`, `$HUNT_BUDGET_USD` default 8 cap), with one `COMPILE_ERROR` repair round per tag.
+   - Dispatches run through `dispatch.py` (`HUNT_DISPATCH_CMD` override — see `scripts/adapters/` for Claude/OpenAI/stub — or `claude -p --tools ''`, `DISABLE_PROMPT_CACHING=1` / `--no-prompt-cache`, `$HUNT_BUDGET_USD` default 1.5 cap), with one `COMPILE_ERROR` repair round per tag.
 5. **Merge-base vetting, skeptic, and dual-lane report:** vets `FAIL_3_OF_3` head failures on the merge-base (`NEW_PR_BUG`, `PRE_EXISTING`, `NEW_API`, …), runs the skeptic (`KEEP` / `DROP` / `HELD`; `$HUNT_JUDGE_VOTES`), writes **post-lane** `findings.json` (`NEW_PR_BUG` only for sticky comments) and **triage-lane** `triage.json` (promises, `OLD_TEST_*`, `NEW_API`, HELD, Stage0 gaps). Preview triage with `report.py comment --triage <target>` (never sticky by default). Sticky posts at most 3 post-lane findings; skipped when `HUNT_SHADOW_ONLY=1` or `$HUNT_SCRATCH/POSTING_DISABLED` exists.
 
 Exit codes: `0` done/skipped, `1` usage, `2` `INFRA_ERROR` (fix environment and rerun; never report as clean), `5` `SCHEMA_MISMATCH` (pass `--fresh`).

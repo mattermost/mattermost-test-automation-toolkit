@@ -377,6 +377,7 @@ def test_mode_a_retry_persistent_compile_error_records_gap_instead_of_crashing(t
 
 
 def test_mode_a_escalation_unlinks_run_json_when_interrupted_before_run(tmp_path, monkeypatch):
+    monkeypatch.setenv("HUNT_ALLOW_OPUS", "1")
     hdir = tmp_path / "hunt"
     write_json(hdir / "state.json", {"pr": "1", "batches": 1, "changed": []})
     req_a1 = build_requests.write(hdir, "A", "sys", {"x": 1}, build_requests.HUNTER_SCHEMA)

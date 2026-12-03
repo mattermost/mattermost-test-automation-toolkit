@@ -11,7 +11,6 @@ from pathlib import Path
 
 import hunt
 import orchestrate
-import pytest
 import report
 from breakers import promises, reliability_emit, sibling_emit, stage0
 from breakers.scorecard import score_hunt_dir
@@ -19,6 +18,32 @@ from hunt_common import write_json
 from verdicts import Verdict
 
 SCRIPTS = Path(__file__).resolve().parents[1] / ".claude" / "skills" / "hunt" / "scripts"
+
+
+def test_cheap_defaults_single_sonnet_no_opus_low_budget(tmp_path, monkeypatch):
+    monkeypatch.delenv("HUNT_ALLOW_OPUS", raising=False)
+    assert hunt.DEFAULT_MODES == ("A",)
+    assert hunt.DEFAULT_BUDGET_USD == 1.5
+    assert hunt.can_escalate(tmp_path) is False
+    monkeypatch.setenv("HUNT_ALLOW_OPUS", "1")
+    assert hunt.can_escalate(tmp_path) is True
+
+
+def test_stage0_gate_promises_alone_do_not_unlock_llm(tmp_path, monkeypatch):
+    monkeypatch.delenv("HUNT_LLM_FORCE", raising=False)
+    hdir = tmp_path / "h"
+    (hdir / "breakers").mkdir(parents=True)
+    write_json(hdir / "breakers" / "stage0.json", {
+        "promises": [{"id": "p1", "text": "claim"}], "reliability": [], "sibling_differential": [], "gaps": []})
+    assert hunt.stage0_has_candidate(hdir) is False
+    assert hunt.llm_allowed(hdir) is False
+    assert hunt.llm_allowed(hdir, modes_explicit=True) is True
+    write_json(hdir / "breakers" / "stage0.json", {
+        "promises": [], "reliability": [{"id": "R03", "status": "emitted"}], "sibling_differential": [], "gaps": []})
+    assert hunt.llm_allowed(hdir) is True
+    write_json(hdir / "breakers" / "stage0.json", {
+        "promises": [], "reliability": [], "sibling_differential": [{"strategy": "S3"}], "gaps": []})
+    assert hunt.llm_allowed(hdir) is True
 
 
 def test_llm_enabled_respects_breakers_only_and_env(monkeypatch):
@@ -181,7 +206,7 @@ def test_orchestrate_ensure_worker_mm_uses_reference(tmp_path):
                    env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
                         "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
-    # Local path as URL via file:// 
+    # Local path as URL via file://
     dest = tmp_path / "mm_w"
     # clone from ref itself without network
     p = subprocess.run(

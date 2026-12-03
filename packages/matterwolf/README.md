@@ -163,7 +163,7 @@ the `--network=none` sandbox, or via `scripts/start_pg.sh` / local services when
 | `HUNT_FUZZ` | on | `0` disables Go fuzzing in `run.py run <pr> A` |
 | `HUNT_FUZZ_TIME` | `60s` | `-fuzztime` per fuzz target |
 | `HUNT_PR_TEST_PARALLEL` | `2` | `-parallel` cap for `pr_tests.py` (min `2`) |
-| `HUNT_BUDGET_USD` | `8` | max model spend per hunt |
+| `HUNT_BUDGET_USD` | `1.5` | max model spend per hunt |
 
 ## /verify
 
