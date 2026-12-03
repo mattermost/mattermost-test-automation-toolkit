@@ -57,7 +57,7 @@ class Verdict(str, Enum):
     PR_TEST_FAILS_UNDER_CI = "PR_TEST_FAILS_UNDER_CI"
     PR_TEST_FAILS = "PR_TEST_FAILS"
 
-    # Mode D differential recorders (run.py diff) and /verify compare (UI)
+    # Mode D differential recorders (eval/diff_mode.py run) and /verify compare (UI)
     SAME = "SAME"
     DIFF = "DIFF"
     NONDETERMINISTIC = "NONDETERMINISTIC"
@@ -72,7 +72,7 @@ class Verdict(str, Enum):
     DISPROVEN = "DISPROVEN"
     UNPROVABLE_DYNAMICALLY = "UNPROVABLE_DYNAMICALLY"
 
-    # mutation gate (run.py mutants)
+    # mutation gate (eval/mutants.py score)
     KILLED = "KILLED"
     SURVIVED = "SURVIVED"
     NEEDS_REGENERATION = "NEEDS_REGENERATION"
@@ -178,7 +178,7 @@ MEANINGS: dict[Verdict, Meaning] = {
 
 # Mode names: the letters are the scripts' internal tags; the descriptive names are the output names the design brief
 # proposes (M2). Output still uses the letters until SKILL.md is changed in its own lane.
-MODE_NAMES: dict[str, str] = {"A": "invariants", "B": "claims", "D": "differential", "R": "review-claims"}
+MODE_NAMES: dict[str, str] = {"A": "invariants", "B": "claims", "R": "review-claims"}
 
 
 def render_glossary() -> str:

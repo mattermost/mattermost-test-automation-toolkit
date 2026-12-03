@@ -40,11 +40,10 @@
               "B",
               "D",
               "R",
-              "V",
               "old",
               "verify"
             ],
-            "description": "Mode that produced the candidate. old = existing test on new code. verify = /verify UI or API compare. V and verify are both accepted; neither has a mechanical verdict yet, so such rows are always held."
+            "description": "Mode that produced the candidate. old = existing test on new code. verify = /verify UI or API compare (no mechanical verdict yet, so verify rows are always held)."
           },
           "decision": {
             "enum": [
@@ -121,7 +120,15 @@
           "evidence_quote": {
             "type": "string",
             "maxLength": 500,
-            "description": "Verbatim text backing the decision: from the PR description, diff or pr_tests_diff (INTENDED), the diff or a caller (UNREACHABLE), or the candidate's test source (WRONG_ASSERTION)."
+            "description": "Verbatim text backing the decision: from diff_production_code or pr_tests_diff (INTENDED, never PR title/description), the diff or a caller (UNREACHABLE), or the candidate's test source (WRONG_ASSERTION)."
+          },
+          "disposition": {
+            "enum": [
+              "defect",
+              "environment",
+              "test"
+            ],
+            "description": "Classification of the candidate: defect = product bug, environment = infra/DB/config/flaky setup, test = wrong test assertion or fixture."
           }
         }
       }

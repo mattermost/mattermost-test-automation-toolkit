@@ -48,7 +48,7 @@ def test_default_budget_is_8_dollars_in_hunt_and_skill():
     assert hunt.DEFAULT_BUDGET_USD == 8.0
     assert hunt.budget_usd() == 8.0
     skill = (SKILL_DIR / "SKILL.md").read_text()
-    assert "$8" in skill and "$25" not in skill
+    assert "$HUNT_BUDGET_USD` default 8 cap" in skill and "$25" not in skill
 
 
 def test_prompt_version_is_deterministic_and_sensitive_to_prompt_edits(tmp_path):
@@ -89,12 +89,6 @@ def test_completed_hunt_skips_unless_force_or_prompt_version_changes(tmp_path, m
     assert "skip: already hunted" in capsys.readouterr().out
     assert log.read_text().splitlines() == calls_first
 
-    # Adding Mode D reuses A/B/R and runs D (vet reuses identical request sha).
-    assert hunt.main(["hunt.py", "master..feature", "--modes", "A,B,D"]) == 0
-    calls_after_d = log.read_text().splitlines()
-    assert calls_after_d[len(calls_first):] == ["D"]
-    assert json.loads((hdir / "hunt_done.json").read_text())["modes"] == ["A", "B", "D"]
-
     # Prompt version change invalidates completed-hunt skip & prepare cache.
     for p in (hdir / "prepare.json", hdir / "hunt_done.json"):
         doc = json.loads(p.read_text())
@@ -102,7 +96,7 @@ def test_completed_hunt_skips_unless_force_or_prompt_version_changes(tmp_path, m
         p.write_text(json.dumps(doc))
     assert hunt.main(["hunt.py", "master..feature"]) == 0
     calls_after_pv = log.read_text().splitlines()
-    assert len(calls_after_pv) > len(calls_after_d)
+    assert len(calls_after_pv) > len(calls_first)
 
     # --force re-runs a completed hunt even when prompt_version matches.
     assert hunt.main(["hunt.py", "master..feature", "--force"]) == 0
@@ -139,7 +133,8 @@ def test_docs_and_webapp_test_only_diffs_skip_npm_ci_and_exit_zero(tmp_path, mon
 
 
 def test_parse_modes_rejects_invalid_and_cli_returns_1():
-    assert hunt.parse_modes("d,a") == ("A", "D")
+    assert hunt.parse_modes("b,a") == ("A", "B")
+    assert hunt.parse_modes("D") is None
     assert hunt.parse_modes("Z") is None
     assert hunt.parse_modes("") is None
     assert hunt.main(["hunt.py", "master..feature", "--modes", "Z"]) == 1
@@ -163,10 +158,8 @@ def test_request_tiers_default_sonnet_skeptic_opus_and_retry_repair_preserve(tmp
     monkeypatch.setattr(build_requests, "hunt_dir", lambda pr: hdir)
 
     build_requests.main("1", "hunters")
-    build_requests.main("1", "diff")
     assert json.loads((hdir / "A" / "request.json").read_text())["tier"] == "sonnet"
     assert json.loads((hdir / "B" / "request.json").read_text())["tier"] == "sonnet"
-    assert json.loads((hdir / "D" / "request.json").read_text())["tier"] == "sonnet"
 
     # Retry preserves sonnet by default, or opus if escalated.
     write_json(hdir / "A" / "response.json", {"files": [], "tests": []})
@@ -320,7 +313,7 @@ def test_escalation_triggers_max_tokens_uncited_line_and_risky_empty(tmp_path, m
     assert hunt._batch_has_risky_file(h_risk) is True
 
 
-def test_escalation_mode_a_empty_after_retry_and_mode_v(tmp_path, monkeypatch):
+def test_escalation_mode_a_empty_after_retry(tmp_path, monkeypatch):
     hdir = tmp_path / "hunt"
     write_json(hdir / "state.json", {"pr": "1", "batches": 1, "changed": []})
     req_a = build_requests.write(hdir, "A", "sys", {"x": 1}, build_requests.HUNTER_SCHEMA)
@@ -354,36 +347,13 @@ def test_escalation_mode_a_empty_after_retry_and_mode_v(tmp_path, monkeypatch):
     assert "empty:A" not in drv["gaps"]
 
 
-def test_escalation_mode_v_schema_failure_to_opus(tmp_path, monkeypatch):
-    # Mode V schema failure escalates to Opus.
-    h_v = tmp_path / "hv"
-    write_json(h_v / "state.json", {"pr": "1", "wt": str(tmp_path), "batches": 1})
-    write_json(h_v / "base_A.json", {"calc::TestA": "NEW_PR_BUG"})
-    write_json(h_v / "A" / "response.json", {"files": [{"path": "calc/a_test.go", "content": "func TestA() {}"}]})
-
-    def fake_v_run(argv, **kw):
-        model = argv[argv.index("--model") + 1]
-        if model == "sonnet":
-            return subprocess.CompletedProcess(argv, 0, stdout=_inline_cli_json({"bad": 1}), stderr="")
-        return subprocess.CompletedProcess(argv, 0, stdout=_inline_cli_json({"files": [], "tests": []}), stderr="")
-
-    monkeypatch.delenv("HUNT_DISPATCH_CMD", raising=False)
-    monkeypatch.setattr(dispatch.subprocess, "run", fake_v_run)
-    monkeypatch.setattr(hunt, "script", lambda *a: subprocess.CompletedProcess([], 0, stdout="", stderr=""))
-    hunt.stage_v("1", h_v)
-    assert json.loads((h_v / "driver.json").read_text())["escalations"][0] == {
-        "tag": "V", "reason": "schema_validation_failed", "from_tier": "sonnet", "to_tier": "opus",
-    }
-
-
 # ------------------------------------------------------------------ Step 5 & Skeptic Eval 9/9
 
 def test_step5_schemas_enforce_caps_and_prompts_drop_checks():
     assert "checks" not in json.dumps(build_requests.HUNTER_SCHEMA)
     assert "checks" not in json.dumps(build_requests.REVIEW_SCHEMA)
-    for p in ("prompts/common.md", "prompts/mode_r.md", "prompts/mode_a.md", "prompts/mode_d.md"):
+    for p in ("prompts/common.md", "prompts/mode_r.md", "prompts/mode_a.md", "prompts/mode_b.md"):
         assert "checks" not in (SKILL_DIR / p).read_text(), p
-    assert "checks" not in build_requests.V_SYSTEM
 
     # Caps reject oversized arrays/strings
     assert dispatch.validate_schema({"files": [{"path": "a", "content": "b"}] * 9}, build_requests.HUNTER_SCHEMA)
@@ -423,13 +393,13 @@ def test_skeptic_eval_uses_opus_and_scores_9_of_9(tmp_path, monkeypatch):
         for c in user["candidates"]:
             cid = c["id"]
             dec = "DROP" if cid in drop_ids else "KEEP"
-            desc = str(user.get("pr", {}).get("description", ""))
+            quote = " ".join(str(user.get("diff_production_code", "")).split())[:200]
             row = {
                 "id": cid, "source": c["source"], "decision": dec, "reason": "ok",
                 "file_line": "a.go:1", "caller": "c", "entry_point": "e", "repro_cmd": c["repro_cmd"],
                 "evidence_path": "run_A.json", "severity": "major", "fix_check": None,
                 "reason_code": "INTENDED" if dec == "DROP" else "BUG",
-                "evidence_quote": desc[:200] if dec == "DROP" else "",
+                "evidence_quote": quote if dec == "DROP" else "",
             }
             rows.append(row)
         assert dispatch.validate_schema({"rows": rows}, req["schema"]) == []
@@ -466,25 +436,3 @@ def test_escalate_tag_does_not_burn_cap_when_over_budget(tmp_path, monkeypatch):
     assert (ok, res, err) == (False, None, None)
     assert not (hdir / "A" / "request.opus.json").exists()
     assert hunt.can_escalate(hdir)
-
-
-def test_stage_v_resume_honors_existing_request_opus_json(tmp_path, monkeypatch):
-    hdir = tmp_path / "h"
-    write_json(hdir / "state.json", {"pr": "1", "wt": str(tmp_path), "batches": 1})
-    write_json(hdir / "base_A.json", {"calc::TestA": "NEW_PR_BUG"})
-    write_json(hdir / "A" / "response.json", {"files": [{"path": "calc/a_test.go", "content": "func TestA() {}"}]})
-    opus_req = build_requests.write_request(
-        hdir / "V" / "request.opus.json", hunt.V_SYSTEM, {"candidates": []},
-        build_requests.HUNTER_SCHEMA, hdir / "V" / "response.json", tier="opus")
-
-    seen_reqs: list[Path] = []
-
-    def fake_dispatch(_hdir, _tag, req, *, strict_schema=False, no_prompt_cache=None):
-        seen_reqs.append(req)
-        return True, dispatch.DispatchResult(status="ok", model="opus"), None
-
-    monkeypatch.setattr(hunt, "dispatch_with_result", fake_dispatch)
-    monkeypatch.setattr(hunt, "script", lambda *a: subprocess.CompletedProcess([], 0, stdout="", stderr=""))
-    hunt.stage_v("1", hdir)
-    assert seen_reqs == [opus_req]
-    assert not (hdir / "V" / "request.json").exists()

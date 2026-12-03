@@ -41,6 +41,11 @@ def _no_user_git_config(monkeypatch, tmp_path):
     monkeypatch.setenv("HUNT_SCRATCH", str(tmp_path / "scratch"))
 
 
+@pytest.fixture(autouse=True)
+def _allow_unsandboxed_host_tests(monkeypatch):
+    monkeypatch.setenv("HUNT_ALLOW_UNSANDBOXED", "1")
+
+
 _GIT_BASE_ENV = {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",

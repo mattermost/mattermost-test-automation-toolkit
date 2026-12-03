@@ -102,6 +102,14 @@
       "minLength": 1,
       "description": "Group key: the root-cause file_line. Kept tests that name the exact same file_line are one root cause; findings.json carries one item per group."
     },
+    "disposition": {
+      "enum": [
+        "defect",
+        "environment",
+        "test"
+      ],
+      "description": "Classification of the finding: defect, environment, or test."
+    },
     "related": {
       "type": "array",
       "items": {

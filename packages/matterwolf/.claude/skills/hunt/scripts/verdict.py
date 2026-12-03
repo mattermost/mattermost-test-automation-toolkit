@@ -40,9 +40,10 @@ if not sys.pycache_prefix:
 from hunt_common import read_optional_json
 from verdicts import Verdict
 
-SOURCES = frozenset({"A", "B", "D", "R", "V", "old", "verify"})
+SOURCES = frozenset({"A", "B", "D", "R", "old", "verify"})
 SEVERITIES = frozenset({"critical", "major", "minor"})
 DECISIONS = frozenset({Verdict.KEEP.value, Verdict.DROP.value, Verdict.HELD.value})
+DISPOSITIONS = frozenset({"defect", "environment", "test"})
 FIX_CHECKS = frozenset({Verdict.STRONG.value, Verdict.STRICTLY_WEAK.value})
 MIN_QUOTE_CHARS = 8
 ROW_KEYS = ("id", "source", "decision", "reason", "file_line", "caller", "entry_point", "repro_cmd",
@@ -92,6 +93,8 @@ def row_errors(row: dict[str, Any]) -> list[str]:
             errs.append(f"{k} must be a string")
     if row["entry_point"] is not None and not isinstance(row["entry_point"], str):
         errs.append("entry_point must be a string or null")
+    if "disposition" in row and row["disposition"] is not None and not _in(row["disposition"], DISPOSITIONS):
+        errs.append(f"disposition {row['disposition']!r} not in defect|environment|test")
     return errs
 
 
@@ -134,8 +137,7 @@ def mechanical_verdict(hdir: Path, row: dict[str, Any]) -> str | None:
 
     A/B/A2: base_<tag>.json (NEW_PR_BUG, PRE_EXISTING, ...). R: review_verdicts.json, where a PROVEN thread reports
     its base_verdict. D: diff_D.json. old: old_tests.json "tests".
-    verify (no mechanical oracle) and V (diagnostic-only Mode V runs attached to A/B candidates, never standalone
-    candidates) intentionally return None so any standalone verify/V row stays in the HELD queue.
+    verify (no mechanical oracle) intentionally returns None so any standalone verify row stays in the HELD queue.
     """
     return _mechanical_verdict_and_tag(hdir, row)[0]
 
@@ -254,19 +256,77 @@ def apply_lessons(adm: dict[str, Any], hits: list[dict[str, str]]) -> tuple[list
     return keep, held, list(dict.fromkeys(applied))
 
 
+_ENV_REASON_RE = re.compile(
+    r"\b(?:NOT_RUN_ON_BASE|BASE_UNCOMPILABLE|BASE_FAILS_DIFFERENTLY|FLAKY|SKIP|UNVETTED|"
+    r"NOT_RUN|RECORDER_FAILED|BASE_FAILED|NONDETERMINISTIC|FIX_NOT_RUN|FIX_FLAKY|"
+    r"INFRA_ERROR|UNPROVABLE_DYNAMICALLY)\b"
+)
+_TEST_REASON_SNIPPETS = ("entry_point missing", "repro_cmd missing", "no mechanical verdict", "fix_check=STRICTLY_WEAK")
+
+
+_PRE_EXISTING_RE = re.compile(rf"\bmechanical={Verdict.PRE_EXISTING.value}\b")
+
+
+def disposition_for(row: dict[str, Any], reasons: list[str] | None = None) -> str:
+    """Deterministic defect | environment | test classification for a kept, dropped, or held row. First match wins:
+    1. a kept row without held reasons: defect;  2. the row's own valid `disposition`;
+    3. a WRONG_ASSERTION drop or a STRICTLY_WEAK fix check: test;
+    4. a PRE_EXISTING failure (fails on the merge-base too) the skeptic did not drop: defect, older than the PR;
+    5. a malformed hunter row (no entry point, repro or mechanical verdict): test;
+    6. an infrastructure / flaky / not-run reason: environment;
+    7. a skeptic HELD (needs input): environment, since the evidence was insufficient, not shown wrong;
+    8. anything else (a skeptic DROP, a verdict that is not a bug): test."""
+    fix_check = str(row.get("fix_check") or "").upper()
+    decision = str(row.get("decision") or "").upper()
+    if not reasons and fix_check != Verdict.STRICTLY_WEAK.value and decision != Verdict.DROP.value and (
+        decision == Verdict.KEEP.value or "mechanical_verdict" in row
+    ):
+        return "defect"
+    explicit = row.get("disposition")
+    if _in(explicit, DISPOSITIONS):
+        return str(explicit)
+    reason_code = str(row.get("reason_code") or "").upper()
+    joined_reasons = " ".join(str(r) for r in (reasons or ()))
+    if (decision == Verdict.DROP.value and reason_code == "WRONG_ASSERTION") or fix_check == Verdict.STRICTLY_WEAK.value:
+        return "test"
+    if decision != Verdict.DROP.value and (
+            row.get("mechanical_verdict") == Verdict.PRE_EXISTING.value or _PRE_EXISTING_RE.search(joined_reasons)):
+        return "defect"
+    if any(tok in joined_reasons for tok in _TEST_REASON_SNIPPETS):
+        return "test"
+    if _ENV_REASON_RE.search(joined_reasons) or decision == Verdict.HELD.value:
+        return "environment"
+    return "test"
+
+
+def disposition_counts(keep: list[Any], not_kept: list[Any], driver_gaps: Any) -> dict[str, int]:
+    """defect | environment | test totals for audit.md and the ledger: kept rows, held and dropped rows, and one
+    environment per non-empty driver gap."""
+    counts = {"defect": 0, "environment": 0, "test": 0}
+    for r in keep:
+        if isinstance(r, dict):
+            counts[disposition_for(r)] += 1
+    for h in not_kept:
+        row = h.get("row") if isinstance(h, dict) else None
+        if isinstance(row, dict):
+            reasons = h.get("reasons")
+            counts[disposition_for(row, [str(x) for x in reasons] if isinstance(reasons, list) else None)] += 1
+    if isinstance(driver_gaps, dict):
+        counts["environment"] += sum(1 for v in driver_gaps.values() if v)
+    return counts
+
+
 def _norm(text: str) -> str:
     return " ".join(text.split())
 
 
 def drop_corpus(context: dict[str, Any], test_source: str) -> dict[str, str]:
     """Where each DROP reason code may quote from, built from the skeptic's own request."""
-    pr: dict[str, Any] = context["pr"] if isinstance(context.get("pr"), dict) else {}
     callers = "\n".join(str(c.get("source", "")) + " " + str(c.get("permission_checks", ""))
                         for c in context.get("callers", []) if isinstance(c, dict))
     diff = str(context.get("diff_production_code", ""))
     return {
-        "INTENDED": "\n".join([str(pr.get("title", "")), str(pr.get("description", "")), diff,
-                               str(context.get("pr_tests_diff", ""))]),
+        "INTENDED": "\n".join([diff, str(context.get("pr_tests_diff", ""))]),
         "UNREACHABLE": diff + "\n" + callers,
         "WRONG_ASSERTION": test_source,
     }

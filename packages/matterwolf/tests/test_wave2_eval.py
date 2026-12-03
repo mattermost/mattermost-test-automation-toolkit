@@ -94,10 +94,10 @@ def test_fix_descends_requires_bug_in_fix_history(tmp_path):
 
 
 def test_unreachable_fix_marks_vetted_tests_fix_not_run(tmp_path, monkeypatch):
-    def fake_attempt(hdir: Path, state: dict[str, Any], tag: str, row: dict[str, Any]) -> None:
-        row["run"] = {"t1": "FAIL_3_OF_3", "t2": "FAIL_3_OF_3"}
-        row["base"] = {"t1": "NEW_PR_BUG", "t2": "PRE_EXISTING"}
-    monkeypatch.setattr(eval_bugs, "_attempt", fake_attempt)
+    def fake_pipeline(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"tag_results": {"A": {"run": {"t1": "FAIL_3_OF_3", "t2": "FAIL_3_OF_3"},
+                                      "base": {"t1": "NEW_PR_BUG", "t2": "PRE_EXISTING"}}}}
+    monkeypatch.setattr(eval_bugs.hunt, "run_entry_pipeline", fake_pipeline)
     row = eval_bugs.hunt_tag(1, tmp_path, {}, "A", 1, None, None, "fix_sha abc does not descend from bug_sha def")
     assert row["fix"] == {"t1": Verdict.FIX_NOT_RUN} and "does not descend" in row["fix_reason"]
     card = eval_bugs.scorecard(
@@ -110,13 +110,13 @@ def test_unreachable_fix_marks_vetted_tests_fix_not_run(tmp_path, monkeypatch):
 
 
 def test_hunt_diff_marks_diff_tests_fix_not_run_when_fix_unreachable(tmp_path, monkeypatch):
-    monkeypatch.setattr(eval_bugs.run, "cmd_diff", lambda h, s, t="D": {"t1": "DIFF", "t2": "SAME"})
+    monkeypatch.setattr(eval_bugs.diff_mode, "cmd_diff", lambda h, s, t="D": {"t1": "DIFF", "t2": "SAME"})
     row = eval_bugs.hunt_diff(1, tmp_path, {}, 1, None, None, "unreachable")
     assert row["fix"] == {"t1": Verdict.FIX_NOT_RUN} and row["fix_reason"] == "unreachable"
 
 
 def test_hunt_diff_runs_the_fix_check_on_mode_d_records(tmp_path, monkeypatch):
-    monkeypatch.setattr(eval_bugs.run, "cmd_diff", lambda h, s, t="D": {"t1": "DIFF"})
+    monkeypatch.setattr(eval_bugs.diff_mode, "cmd_diff", lambda h, s, t="D": {"t1": "DIFF"})
     seen: list[Path] = []
 
     def fake_fix(hdir: Path, state: dict[str, Any], wt_fix: Path) -> dict[str, str]:

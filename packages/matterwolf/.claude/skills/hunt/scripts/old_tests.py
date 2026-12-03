@@ -41,9 +41,11 @@ sys.dont_write_bytecode = True
 if not sys.pycache_prefix:
     sys.pycache_prefix = "/dev/null/hunt-pyc"
 
+import os
 import re
 import subprocess
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -320,6 +322,8 @@ def _run_unit(wt: Path, wt_base: Path, unit: dict[str, Any], swap: Swap,
             try:
                 if go and RUNS > 1 and go_run is _REAL_GO_RUN and (wt / unit["dir"]).is_dir():
                     with tempfile.TemporaryDirectory() as td:
+                        with suppress(OSError):
+                            os.chmod(td, 0o777)
                         bins = {unit["dir"]: go_compile_binary(wt, unit["dir"], False, Path(td) / "old.test")}
                         heads = [run_once(wt, tests, bins=bins) for _ in range(RUNS)]
                 else:

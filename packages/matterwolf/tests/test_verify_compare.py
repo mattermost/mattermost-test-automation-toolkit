@@ -38,6 +38,8 @@ class _Server(JsonHandler):
                            "last_password_update_at": time.time_ns() // 1000, "created": "2024-05-06T07:08:09.123Z",
                            "avatar": f"{origin}/api/v4/users/{_id()}/image"}],
             }))
+        elif self.path == "/api/v4/broken":
+            self._send(500 if o.get("broken") else 200, json.dumps({"ok": not o.get("broken")}))
         elif self.path == "/api/v4/flag":
             self._send(200, json.dumps({"on": o.get("flag", True)}))
         elif self.path == "/api/v4/text":
@@ -127,6 +129,27 @@ def test_compare_regression_when_an_expect_passes_on_base_and_fails_on_head(tmp_
     # both fail: the plan's expectation holds on neither server, so it shows nothing about the change
     code, out = compare(tmp_path, plan, head, head)
     assert code == 1 and verdict(out) == "VERDICT: BOTH_FAIL", out
+
+
+@needs_playwright
+def test_compare_both_fail_outranks_a_diff(tmp_path, servers):
+    # the expect fails on both servers AND a capture differs: BOTH_FAIL must win, a DIFF verdict would read as "the PR changed it"
+    base, head = servers({"flag": False, "calls": True}, {"flag": False, "calls": SECRET})
+    plan = {**CONFIG_PLAN, "expect": [{"api": {"path": "/api/v4/flag", "json_has": {"on": True}}}]}
+    code, out = compare(tmp_path, plan, base, head)
+    assert code == 1 and verdict(out) == "VERDICT: BOTH_FAIL", out
+
+
+@needs_playwright
+def test_compare_an_explicit_capture_returning_5xx_fails_the_run(tmp_path, servers):
+    # compare mode records passive problems, but a captured 5xx on head is a broken run, never a DIFF or SAME
+    base, head = servers({}, {"broken": True})
+    code, out = compare(tmp_path, {"steps": [{"capture": {"api": "/api/v4/broken"}}], "expect": CONFIG_PLAN["expect"]}, base, head)
+    assert code == 1 and verdict(out).startswith("VERDICT: FAIL"), out
+    # 5xx on both sides is still a failure, not SAME
+    base, head = servers({"broken": True}, {"broken": True})
+    code, out = compare(tmp_path, {"steps": [{"capture": {"api": "/api/v4/broken"}}], "expect": CONFIG_PLAN["expect"]}, base, head)
+    assert code == 1 and verdict(out).startswith("VERDICT: FAIL"), out
 
 
 @needs_playwright

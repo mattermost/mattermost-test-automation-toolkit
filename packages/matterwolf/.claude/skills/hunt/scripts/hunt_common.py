@@ -12,12 +12,15 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
+import uuid
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
@@ -92,7 +95,7 @@ class InfraError(RuntimeError):
 def hunt_lock(hdir: Path, pr: str | int, scope: str = "all", *, tag: str = "") -> Iterator[None]:
     """Coordinate concurrent hunt steps per PR.
 
-    - 'all': exclusive lock on .lock (prepare.py, ctx.py, old_tests.py, run.py diff).
+    - 'all': exclusive lock on .lock (prepare.py, ctx.py, old_tests.py).
     - 'wt' / 'wt_base': shared lock on .lock plus exclusive lock on .lock.<scope> so head and base can run together.
       With `tag`, also an exclusive .lock.tag.<tag>: head and base of one tag share its artifacts, so they serialize.
     """
@@ -149,12 +152,299 @@ def maybe_pg_pool_lock(pkg_dir: str) -> AbstractContextManager[None]:
     return pg_pool_lock()
 
 
+_HOST_CREDENTIAL_EXACT = frozenset({
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+})
+_HOST_CREDENTIAL_PREFIXES = ("SSH_", "AWS_")
+_SENSITIVE_ENV_TOKENS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL", "AUTH", "COOKIE", "LICENSE")
+_SAFE_ENV_EXACT = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "TERM",
+    "TZ",
+    "LANG",
+    "GOPATH",
+    "GOMODCACHE",
+    "GOCACHE",
+    "GOROOT",
+    "GOENV",
+    "GOFLAGS",
+    "GOMAXPROCS",
+    "CI",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+})
+# MM_: Mattermost test config (MM_SQLSETTINGS_*, MM_SERVER_PATH...); names holding TOKEN/SECRET/KEY are still stripped.
+_SAFE_ENV_PREFIXES = ("LC_", "HUNT_", "NODE_", "PLAYWRIGHT_", "UV_", "MM_")
+_EXEC_PASSTHROUGH_EXACT = frozenset({
+    "ENABLE_FULLY_PARALLEL_TESTS",
+    "MM_SQLSETTINGS_DATASOURCE",
+    "MM_TEST_DB_NAME",
+    "TEST_DATABASE_POSTGRESQL_DSN",
+})
+_DOCKER_CLIENT_VARS = frozenset({"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"})
+_CONTAINER_BLOCKED_HOST_ENV = frozenset({
+    "PATH",
+    "GOROOT",
+    "GOENV",
+    "GOPATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "GOCACHE",
+    "GOMODCACHE",
+})
+# Built on first use from this file (in a repository checkout; the plugin does not ship it).
+SANDBOX_DOCKERFILE = SKILL_DIR.parents[2] / "Dockerfile.sandbox"
+_GO_DIRECTIVE = re.compile(r"^go\s+(\d+\.\d+(?:\.\d+)?(?:(?:rc|beta)\d+)?)\s*$", re.M)
+_DEFAULT_SOCKET_DATASOURCE = "postgres://mmuser:mostest@/mattermost_test?host=/var/run/hunt&sslmode=disable"
+_UNTRUSTED_TAG_RE = re.compile(r"</?untrusted_pr_content", re.IGNORECASE)
+
+
+def _is_host_credential(name: str) -> bool:
+    ku = name.upper()
+    return ku in _HOST_CREDENTIAL_EXACT or ku.startswith(_HOST_CREDENTIAL_PREFIXES)
+
+
+def _is_sensitive_env_name(name: str) -> bool:
+    ku = name.upper()
+    return _is_host_credential(ku) or any(tok in ku for tok in _SENSITIVE_ENV_TOKENS)
+
+
+def sanitized_env(extra: dict[str, str] | None = None, *, include_docker_client: bool = False) -> dict[str, str]:
+    """Return a stripped allowlisted environment without host tokens or credentials."""
+    env: dict[str, str] = {}
+    raw_allow = os.environ.get("HUNT_EXEC_ALLOW_ENV", "")
+    exec_allow = {item.strip() for item in raw_allow.split(",") if item.strip()}
+    for k, v in os.environ.items():
+        if _is_host_credential(k):
+            continue
+        if include_docker_client and k in _DOCKER_CLIENT_VARS:
+            env[k] = v
+            continue
+        if k in _EXEC_PASSTHROUGH_EXACT or k in exec_allow:
+            env[k] = v
+            continue
+        if _is_sensitive_env_name(k):
+            continue
+        if k in _SAFE_ENV_EXACT or k.upper().startswith(_SAFE_ENV_PREFIXES):
+            env[k] = v
+    if extra:
+        env.update(extra)
+    return env
+
+
 def node_env() -> dict[str, str]:
-    env = dict(os.environ)
+    env = sanitized_env()
     node_bin = os.environ.get("HUNT_NODE_BIN")
     if node_bin:
-        env["PATH"] = f"{node_bin}{os.pathsep}{env.get('PATH', '')}"
+        env["PATH"] = f"{node_bin}{os.pathsep}{env['PATH']}" if env.get("PATH") else node_bin
     return env
+
+
+def go_env() -> dict[str, str]:
+    return sanitized_env()
+
+
+def sandbox_socket_dir() -> Path:
+    return scratch() / "socks"
+
+
+def _repo_root(p: Path) -> Path | None:
+    return next((d for d in (p, *p.parents) if (d / ".git").exists()), None)
+
+
+def sandbox_image(cwd: Path, env: dict[str, str]) -> str:
+    """HUNT_SANDBOX_IMAGE as is, else matterwolf-sandbox:go<v> for the `go` line of cwd's checkout's server/go.mod,
+    built from SANDBOX_DOCKERFILE when missing. The sandbox runs GOTOOLCHAIN=local without network, so its Go must
+    satisfy go.mod; head and base get their own image when their go lines differ. go.mod is PR text: the regex guards
+    the tag and build arg."""
+    image = os.environ.get("HUNT_SANDBOX_IMAGE", "").strip()
+    build_arg: list[str] = []
+    if not image:
+        root = _repo_root(cwd)
+        gomod = root / "server" / "go.mod" if root else None
+        m = _GO_DIRECTIVE.search(gomod.read_text(errors="replace")) if gomod and gomod.is_file() else None
+        image = f"matterwolf-sandbox:go{m.group(1)}" if m else "matterwolf-sandbox:local"
+        build_arg = ["--build-arg", f"GO_VERSION={m.group(1)}"] if m else []
+    if sh(["docker", "image", "inspect", image], Path("."), check=False, env=env).returncode == 0:
+        return image
+    if image != os.environ.get("HUNT_SANDBOX_IMAGE", "").strip() and SANDBOX_DOCKERFILE.is_file():
+        with tempfile.TemporaryDirectory() as ctx:  # the Dockerfile COPYs nothing: an empty build context
+            sh(["docker", "build", *build_arg, "-f", str(SANDBOX_DOCKERFILE), "-t", image, ctx], Path("."),
+               timeout=1800, env=env)
+        return image
+    raise InfraError(f"sandbox image {image!r} is missing locally; build it with: docker build "
+                     f"{' '.join(build_arg)} -f packages/matterwolf/Dockerfile.sandbox -t {image} <empty dir>")
+
+
+def docker_usable() -> bool:
+    if not shutil.which("docker"):
+        return False
+    return sh(["docker", "info", "--format", "{{.ServerVersion}}"], Path("."), check=False,
+              env=sanitized_env(include_docker_client=True)).returncode == 0
+
+
+def _translate_path_arg(value: str, replacements: list[tuple[str, str]]) -> str:
+    for raw, real in replacements:
+        if raw and raw != real:
+            value = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(raw)}(?=/|$|[\s\"',:])", real, value)
+    return value
+
+
+def sandbox_run(
+    args: list[str],
+    cwd: Path,
+    *,
+    check: bool = True,
+    timeout: int = 1800,
+    env: dict[str, str] | None = None,
+    rw_paths: tuple[Path, ...] | list[Path] = (),
+    ro_paths: tuple[Path, ...] | list[Path] = (),
+    fetch_modules: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Execute untrusted PR code inside an isolated --network=none container (or explicit opt-out).
+
+    fetch_modules=True is only for prepare.py's `go mod download`: that one container gets the network and a writable
+    module cache, and runs no PR code. Every other run sees the module cache read-only and GOPROXY=off."""
+    if os.environ.get("HUNT_ISOLATED_SANDBOX") == "1" or os.environ.get("HUNT_ALLOW_UNSANDBOXED") == "1":
+        return sh(args, cwd, check=check, timeout=timeout, env=sanitized_env(env))
+    test_cmd = os.environ.get("HUNT_TEST_SANDBOX_CMD", "").strip()
+    if test_cmd:
+        try:
+            prefix = shlex.split(test_cmd)
+        except ValueError as e:
+            raise InfraError(f"invalid HUNT_TEST_SANDBOX_CMD: {e}") from e
+        return sh([*prefix, *args], cwd, check=check, timeout=timeout, env=sanitized_env(env))
+
+    docker_env = sanitized_env(include_docker_client=True)
+    if not docker_usable():
+        raise InfraError(
+            "Docker is required to run untrusted PR tests inside a --network=none sandbox "
+            "(set HUNT_ALLOW_UNSANDBOXED=1 only for trusted local development)"
+        )
+    real_cwd = Path(os.path.realpath(cwd))
+    image = sandbox_image(real_cwd, docker_env)
+    replacements: list[tuple[str, str]] = []
+    for p in (cwd, *rw_paths, *ro_paths):
+        abs_p = os.path.abspath(p)
+        real_p = os.path.realpath(p)
+        if abs_p != real_p:
+            replacements.append((abs_p, real_p))
+    replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+    mount_modes: dict[Path, str] = {}
+    ro_roots: list[Path] = []
+    rw_roots: list[Path] = []
+    for p in ro_paths:
+        rp = Path(os.path.realpath(p))
+        ro_roots.append(rp)
+        mount_modes.setdefault(rp, "ro")
+    for p in rw_paths:
+        rp = Path(os.path.realpath(p))
+        rw_roots.append(rp)
+        mount_modes[rp] = "rw"
+    if not any(real_cwd.is_relative_to(r) for r in (*rw_roots, *ro_roots)):
+        mount_modes[real_cwd] = "rw"
+    # Host git later runs in these checkouts (status, clean, grep, reset): a .git the PR code could rewrite (a gitdir
+    # with core.fsmonitor or hooks) would run on the host with its secrets. The bind is nested, so it wins.
+    for mp in [m for m, mode in mount_modes.items() if mode == "rw"]:
+        if (mp / ".git").exists():
+            mount_modes[mp / ".git"] = "ro"
+
+    mount_flags: list[str] = []
+    for mp in sorted(mount_modes, key=lambda p: (len(p.parts), str(p))):
+        mount_flags.extend(["-v", f"{mp}:{mp}:{mount_modes[mp]}"])
+
+    # GOCACHE per checkout: a head run must not plant build results that a base run (or another PR) then trusts.
+    go_cache = scratch() / "sandbox-gocache" / (_repo_root(real_cwd) or real_cwd).name
+    go_modcache = scratch() / "sandbox-gomodcache"
+    for cache_dir in (go_cache, go_modcache):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            os.chmod(cache_dir, 0o777)
+    mount_flags.extend(["-v", f"{os.path.realpath(go_cache)}:/go/cache:rw",
+                        "-v", f"{os.path.realpath(go_modcache)}:/go/pkg/mod:{'rw' if fetch_modules else 'ro'}"])
+
+    container_env: dict[str, str] = {}
+    for k, v in sanitized_env(env).items():
+        if k in _CONTAINER_BLOCKED_HOST_ENV or k.upper().startswith("DOCKER_"):
+            continue
+        container_env[k] = _translate_path_arg(v, replacements)
+    container_env["GOCACHE"] = "/go/cache"
+    container_env["GOMODCACHE"] = "/go/pkg/mod"
+    container_env["GOTOOLCHAIN"] = "local"
+    container_env["HUNT_ISOLATED_SANDBOX"] = "1"
+    if not fetch_modules:
+        container_env["GOPROXY"] = "off"
+
+    sock_dir = sandbox_socket_dir()
+    if sock_dir.is_dir() and not fetch_modules:
+        real_sock = os.path.realpath(sock_dir)
+        mount_flags.extend(["-v", f"{real_sock}:/var/run/hunt:rw"])
+        container_env["PGHOST"] = "/var/run/hunt"
+        container_env["REDIS_SOCKET"] = "/var/run/hunt/redis.sock"
+        # Override, not setdefault: a host DSN (localhost:5432) is unreachable under --network=none. Mattermost tests
+        # read TEST_DATABASE_POSTGRESQL_DSN (storetest/settings.go); testlib unsets MM_SQLSETTINGS_DATASOURCE.
+        container_env["MM_SQLSETTINGS_DATASOURCE"] = _DEFAULT_SOCKET_DATASOURCE
+        container_env["TEST_DATABASE_POSTGRESQL_DSN"] = _DEFAULT_SOCKET_DATASOURCE
+
+    user_flags: list[str] = []
+    if sys.platform.startswith("linux") and os.getuid() != 0:
+        user_flags = ["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
+
+    env_flags: list[str] = []
+    for k, v in sorted(container_env.items()):
+        env_flags.extend(["-e", f"{k}={v}"])
+
+    translated_args = [_translate_path_arg(a, replacements) for a in args]
+    name = f"matterwolf-sbx-{uuid.uuid4().hex[:12]}"
+    docker_cmd = [
+        "docker", "run", "--rm", "--name", name,
+        *([] if fetch_modules else ["--network=none"]),
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        f"--memory={os.environ.get('HUNT_SANDBOX_MEMORY', '').strip() or '8g'}",
+        "--pids-limit=4096",
+        *user_flags,
+        *mount_flags,
+        "-w", str(real_cwd),
+        *env_flags,
+        image,
+        *translated_args,
+    ]
+    try:
+        return sh(docker_cmd, real_cwd, check=check, timeout=timeout, env=docker_env)
+    except BaseException:  # a timeout (or SIGTERM) kills only the docker CLI: the container would keep running
+        sh(["docker", "rm", "-f", name], Path("."), check=False, env=docker_env)
+        raise
+
+
+def wrap_untrusted(text: str, source: str = "pr_text") -> str:
+    """Neutralize embedded delimiter tags and wrap untrusted PR text in explicit delimiters."""
+    cleaned = _UNTRUSTED_TAG_RE.sub("[escaped-untrusted-tag]", text or "")
+    safe_source = re.sub(r"[^A-Za-z0-9_.:-]", "_", source or "pr_text")
+    body = f"{cleaned}\n" if cleaned else ""
+    return f'<untrusted_pr_content source="{safe_source}">\n{body}</untrusted_pr_content>'
 
 
 # Variables that point git at a different repository than `cwd`. An inherited GIT_DIR / GIT_WORK_TREE (from a hook or
@@ -193,8 +483,10 @@ def git(repo: Path, *args: str, check: bool = True) -> str:
 
 def git_cmd(*args: str) -> list[str]:
     """git argv whose output does not depend on the user's config: non-ASCII paths verbatim (core.quotePath would
-    octal-escape them), no colour codes, standard a/ b/ diff prefixes."""
-    return ["git", "-c", "core.quotePath=false", "-c", "color.ui=never", "-c", "diff.noprefix=false", *args]
+    octal-escape them), no colour codes, standard a/ b/ diff prefixes. No fsmonitor and no hooks: git runs on the host
+    in checkouts whose files sandboxed PR code wrote."""
+    return ["git", "-c", "core.quotePath=false", "-c", "color.ui=never", "-c", "diff.noprefix=false",
+            "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args]
 
 
 def terminate_handler(signum: int, _frame: Any) -> None:

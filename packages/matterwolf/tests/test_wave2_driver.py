@@ -262,9 +262,13 @@ def test_services_use_docker_containers_on_fixed_ports_when_docker_is_usable(mon
     monkeypatch.setattr(prepare, "docker_usable", lambda: True)
     monkeypatch.setattr(prepare, "sh", fake_sh)
     prepare.services_up()
+    sock = os.path.realpath(prepare.sandbox_socket_dir())
     assert ["docker", "run", "-d", "--name", "hunt-pg", "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
-            "-p", "127.0.0.1:5432:5432", "postgres:18.3", "-c", "max_connections=400"] in calls
-    assert ["docker", "run", "-d", "--name", "hunt-redis", "-p", "127.0.0.1:6379:6379", "redis:7"] in calls
+            "-p", "127.0.0.1:5432:5432", "-v", f"{sock}:/var/run/hunt:rw", "postgres:18.3",
+            "-c", "max_connections=400", "-c", "unix_socket_directories=/var/run/hunt"] in calls
+    assert ["docker", "run", "-d", "--name", "hunt-redis", "-p", "127.0.0.1:6379:6379",
+            "-v", f"{sock}:/var/run/hunt:rw", "redis:7", "--unixsocket", "/var/run/hunt/redis.sock",
+            "--unixsocketperm", "777"] in calls
     assert not any(c[:1] == ["pg_isready"] for c in calls)  # the host tools were not needed
 
 
@@ -386,21 +390,6 @@ def test_end_to_end_go_bug_driver_writes_findings_audit_and_telemetry_and_resume
     assert json.loads((hdir / "findings.json").read_text()) == findings
 
 
-def test_end_to_end_go_bug_driver_runs_mode_d_when_opted_in(tmp_path, monkeypatch):
-    _e2e_repo(tmp_path, "go_bug", monkeypatch)
-    responses, log = _canned(tmp_path, "go_bug", "calc::TestHuntA_ClampRangeAndIdentity", "A")
-    cmd = _fake(tmp_path, "fake_dispatch.py", FAKE_DISPATCH)
-    monkeypatch.setenv("HUNT_DISPATCH_CMD", cmd)
-    monkeypatch.setenv("FAKE_RESPONSES", str(responses))
-    monkeypatch.setenv("FAKE_LOG", str(log))
-    assert hunt.main(["hunt.py", "master..feature", "--modes", "A,B,D"]) == 0
-    calls = log.read_text().splitlines()
-    assert {"A", "B", "D", "vet"} <= set(calls)
-    hdir = hunt_dir("master..feature")
-    assert json.loads((hdir / "driver.json").read_text())["modes"] == ["A", "B", "D"]
-    assert json.loads((hdir / "state.json").read_text())["modes"] == ["A", "B", "D"]
-
-
 @needs_jest
 def test_end_to_end_react_bug_driver_finds_the_react_regression(tmp_path, monkeypatch):
     _e2e_repo(tmp_path, "react_bug", monkeypatch)
@@ -447,29 +436,6 @@ def test_resolve_ref_takes_a_local_sha_and_fetches_branches_without_fetch_head(t
     assert prepare.resolve_ref(clone, head[:10]) == head
     assert prepare.resolve_ref(clone, "master") == master
     assert prepare.resolve_ref(clone, "feature") == head
-
-
-def test_a_mode_v_compile_error_is_a_gap_and_the_hunt_still_vets_and_reports(tmp_path, monkeypatch):
-    """PR 40163: the Mode V test titles did not start with HuntV_, run.py run V exited 3 (COMPILE_ERROR), and the
-    driver stopped with INFRA_ERROR before vetting the A/B candidates it already had."""
-    _e2e_repo(tmp_path, "go_bug", monkeypatch)
-    responses, log = _canned(tmp_path, "go_bug", "calc::TestHuntA_ClampRangeAndIdentity", "A")
-    (responses / "V").mkdir()
-    (responses / "V" / "response.json").write_text(json.dumps({"files": [{
-        "path": "calc/hunt_huntv_test.go",
-        "content": "package calc\n\nimport \"testing\"\n\nfunc TestWrongName(t *testing.T) {}\n"}], "tests": []}))
-    cmd = _fake(tmp_path, "fake_dispatch.py", FAKE_DISPATCH)
-    assert _run_driver(monkeypatch, tmp_path, "master..feature", responses, log, cmd) == 0
-    hdir = hunt_dir("master..feature")
-    assert "vet" in log.read_text().splitlines()
-    assert "Mode V COMPILE_ERROR" in json.loads((hdir / "driver.json").read_text())["gaps"]["vet_v"]
-    audit = (hdir / "audit.md").read_text()
-    assert "vet_v: Mode V COMPILE_ERROR" in audit
-    assert len(json.loads((hdir / "findings.json").read_text())) == 1
-
-
-def test_mode_v_prompt_names_jest_tests_with_the_prefix_run_py_requires():
-    assert "'HuntV_<name>'" in hunt.V_SYSTEM
 
 
 # ------------------------------------------------------------------ skeptic input (live runs: every candidate HELD)
@@ -527,7 +493,9 @@ def test_the_skeptic_gets_intent_diff_entry_point_callers_test_source_and_a_mech
     monkeypatch.setattr(hunt, "dispatch_one", fake_dispatch)
     hunt.stage_vet(hdir)
     user = seen["user"]
-    assert user["pr"]["description"] == "Writes need a readable channel."
+    desc = user["pr"]["description"]
+    assert desc.startswith('<untrusted_pr_content source="pr_description">') and "Writes need a readable channel." in desc
+    assert desc.endswith("</untrusted_pr_content>")
     assert user["diff_production_code"] == "+func Evaluate() {}"
     assert user["callers"][0]["entry_point"] is True  # entry points first
     cand = user["candidates"][0]
@@ -584,10 +552,11 @@ def test_a_drop_stands_only_when_its_quote_is_in_the_request():
     def row(code, quote):
         return {"id": "x", "decision": "DROP", "reason": "r", "reason_code": code, "evidence_quote": quote}
 
-    for ok in (row("INTENDED", "Writes need a   readable channel."), row("UNREACHABLE", "isValidWriteGrant(scope)"),
+    for ok in (row("INTENDED", "if !isValidWriteGrant(scope)  { return err }"), row("UNREACHABLE", "isValidWriteGrant(scope)"),
                row("WRONG_ASSERTION", "assert.Equal(t, 404, resp.StatusCode)")):
         assert verdict.check_drop(ok, corpus) and ok["decision"] == "DROP"
     for bad, why in ((row("INTENDED", "the description asks for this"), "not found verbatim"),
+                     (row("INTENDED", "Writes need a readable channel."), "not found verbatim"),
                      (row("UNREACHABLE", "Writes need a readable channel."), "not found verbatim"),
                      (row("BUG", "isValidWriteGrant(scope)"), "is not INTENDED"),
                      (row("INTENDED", "Writes"), "shorter than"),
@@ -669,10 +638,10 @@ def test_skeptic_eval_replays_a_fixture_through_the_current_prompt(tmp_path, mon
     fx = tmp_path / "fx"
     fx.mkdir()
     write_json(fx / "1.json", {"pr": 1, "labels": {"t1": "DROP"}, "user": {
-        "pr": {"title": "t", "description": "Stop polling for E10 licences."}, "diff_production_code": "+x",
+        "pr": {"title": "t", "description": "d"}, "diff_production_code": "+stopPollingForE10Licences()",
         "callers": [], "candidates": [{"id": "t1", "test_source": "x"}]}})
     answer = {"rows": [{"id": "t1", "decision": "DROP", "reason_code": "INTENDED",
-                        "evidence_quote": "Stop polling for E10 licences."}]}
+                        "evidence_quote": "stopPollingForE10Licences()"}]}
     body = ("import json,sys\nfrom pathlib import Path\nreq=json.loads(Path(sys.argv[-1]).read_text())\n"
             "assert 'evidence_quote' in req['system']\n"
             f"Path(req['response_path']).write_text({json.dumps(json.dumps(answer))})\n")
@@ -761,6 +730,7 @@ def test_a_huge_generated_patch_is_cut_only_in_the_request():
 
 
 def test_a_failed_mode_d_base_rerun_keeps_the_first_run_diff(tmp_path, monkeypatch):
+    import diff_mode
     import run
 
     def boom(*a, **k):
@@ -768,23 +738,24 @@ def test_a_failed_mode_d_base_rerun_keeps_the_first_run_diff(tmp_path, monkeypat
 
     monkeypatch.setattr(run, "place", lambda *a, **k: [])
     monkeypatch.setattr(run, "unplace", lambda *a, **k: None)
-    monkeypatch.setattr(run, "_diff_unit_pass", boom)
+    monkeypatch.setattr(diff_mode, "_diff_unit_pass", boom)
     verdicts = {"u::TestHuntD_X": "DIFF"}
     detail: dict = {"u::TestHuntD_X": {"differing": 1}}
     pending = [("u::TestHuntD_X", "u", ("u", "X"), {0: {"output": 1}}, {0}, {0: {"output": 2}}, {0})]
-    run._confirm_diff_on_base(tmp_path, {}, "D", {"u": []}, set(), pending, verdicts, detail)
+    diff_mode._confirm_diff_on_base(tmp_path, {}, "D", {"u": []}, set(), pending, verdicts, detail)
     assert verdicts == {"u::TestHuntD_X": "DIFF"}
     assert detail["u::TestHuntD_X"]["base_rerun"].startswith("not available")
 
 
 def test_the_mode_d_fix_check_ignores_records_that_change_between_runs(tmp_path, monkeypatch):
+    import diff_mode
     import eval_bugs
     import run
     hdir = tmp_path / "hunt"
     path = "server/x/hunt_d_test.go"
     u = run._unit_key(path)
     ident = f"{u}::TestHuntD_X"
-    rkey = (u, run.record_name(ident))
+    rkey = (u, diff_mode.record_name(ident))
     write_json(hdir / "diff_D.json", {ident: "DIFF"})
     write_json(hdir / "diff_D.examples.json", {ident: {"examples": [{"i": 0, "input": 1, "base": "old", "head": "new"}]}})
     write_json(hdir / "D" / "response.json", {"files": [{"path": path, "content": ""}]})
@@ -801,7 +772,7 @@ def test_the_mode_d_fix_check_ignores_records_that_change_between_runs(tmp_path,
     monkeypatch.setattr(run, "place", lambda *a, **k: [])
     monkeypatch.setattr(run, "unplace", lambda *a, **k: None)
     monkeypatch.setattr(run, "ensure_clean", lambda *a, **k: None)
-    monkeypatch.setattr(run, "_diff_unit_pass", fake_pass)
+    monkeypatch.setattr(diff_mode, "_diff_unit_pass", fake_pass)
     out = eval_bugs.cmd_fix_diff(hdir, {"wt_base": str(tmp_path / "b"), "targets": [{"dir": "server/x"}]}, tmp_path)
     assert out == {ident: "STRONG"}  # index 1 is a timestamp: unstable on both sides, so it is not compared
 
@@ -834,22 +805,6 @@ def test_a_skeptic_that_omits_a_candidate_leaves_it_held(tmp_path, monkeypatch):
     assert verdict.row_errors(rows[0]) == []
     gap = json.loads((hdir / "driver.json").read_text())["gaps"]["vet"]
     assert "1 candidate(s) with no skeptic row, held" in gap and "unknown ids" in gap
-
-
-def test_mode_v_builds_its_request_from_a_new_pr_bug_candidate(tmp_path, monkeypatch):
-    """stage_v crashed with a TypeError on any hunt that had a NEW_PR_BUG candidate."""
-    hdir = _skeptic_hunt(tmp_path)
-    tid = "server/channels/app::TestHuntA_X"
-    write_json(hdir / "base_A.json", {tid: "NEW_PR_BUG"})
-    write_json(hdir / "A" / "response.json", {"files": [{"path": "server/channels/app/hunt_a_test.go",
-                                                         "content": "x" * (hunt.MAX_PAYLOAD_CHARS + 50)}]})
-    seen = {}
-    monkeypatch.setattr(hunt, "dispatch_one", lambda h, tag, req: seen.setdefault("req", req) and False)
-    hunt.stage_v("1", hdir)
-    user = json.loads(json.loads(seen["req"].read_text())["user"])
-    src = user["candidates"][0]["test_source"]
-    assert user["candidates"][0]["id"] == tid and src.endswith("[truncated]")
-    assert len(src) <= hunt.MAX_PAYLOAD_CHARS + len("\n[truncated]")
 
 
 def test_parallel_gap_writes_keep_every_gap(tmp_path):

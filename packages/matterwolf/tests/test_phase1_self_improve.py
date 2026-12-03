@@ -2,7 +2,7 @@
 # See LICENSE.txt for license information.
 """Self-tests for MatterWolf Self-Improvement Phase 1:
 - ledger.py (hunt_ledger.jsonl telemetry + Mode R verified escape exporter)
-- lessons.py (path+keyword AND scoring, diff-only scanning, monorepo overbroad(), target-keyed prune, Mode D opt-out)
+- lessons.py (path+keyword AND scoring, diff-only scanning, matched lessons reach the Mode A prompt)
 - prefilter.py (calibrated weights for server/public/model/, cmd/mmctl/, webapp components & utils)
 - old_tests.py (language-balanced Go/Jest water-filling quotas + production risk prioritization)
 - eval_bugs.py (multi-kind manifests, --skip-missing, regression locks, monotonic diff_scorecards)
@@ -104,23 +104,11 @@ def test_lessons_require_path_and_diff_keywords_and_drop_monorepo_broad_globs(tm
     ctx_both = {**ctx_sib_only, "diff_production_code": "+ps.regenerateClientConfig()"}
     assert [m["id"] for m in lessons.match(ctx_both, [lsn_go])] == ["L99"]
 
-    # Monorepo 2-segment root globs fail overbroad(); 3-segment globs pass.
-    assert lessons.overbroad("server/channels/*") is True
-    assert lessons.overbroad("webapp/channels/*") is True
-    assert lessons.overbroad("server/channels/app/*") is False
-    assert lessons.overbroad("webapp/channels/src/components/*") is False
-
-    # Multi-batch hit logs (`40299/1`..`40299/30`) collapse to 1 hunt in prune() so 30 batches do not flush PRUNE_WINDOW.
-    collapsed = [{"run": f"40299/{b}", "matched": []} for b in range(1, 31)]
-    assert lessons.prune([lsn_go], collapsed, window=30) == []
-
-    # Mode D never receives {lessons}.
     c = {"pr": {"title": "t"}, "diff_production_code": "+ps.regenerateClientConfig()",
          "changed_files_head_source": [{"file": "server/channels/app/platform/config.go", "source": ""}],
          "sibling_tests_and_helpers": [], "callers": [], "your_test_files": []}
     state = {"targets": [{"lang": "go", "dir": "server/channels/app/platform"}]}
     assert "Known false-positive patterns" in build_requests.hunter_system("A", state, c)
-    assert "Known false-positive patterns" not in build_requests.hunter_system("D", state, c)
 
 
 # ------------------------------------------------------------------ 1C. prefilter.py calibration
@@ -247,9 +235,9 @@ def test_review_signal_verdicts_do_not_leak_into_hunter_metrics(tmp_path, monkey
     }))
     (hdir / "run_R.json").write_text(json.dumps({"pkg::TestR": "FAIL_3_OF_3"}))
     (hdir / "base_R.json").write_text(json.dumps({"pkg::TestR": "NEW_PR_BUG"}))
-    monkeypatch.setattr(eval_bugs, "hunt_tag", lambda *a, **kw: {
-        "batch": 1, "hunter": "R", "run": {"pkg::TestR": "FAIL_3_OF_3"}, "base": {"pkg::TestR": "NEW_PR_BUG"},
-    })
+    monkeypatch.setattr(eval_bugs.hunt, "run_entry_pipeline", lambda *a, **kw: {"tag_results": {"R": {
+        "run": {"pkg::TestR": "FAIL_3_OF_3"}, "base": {"pkg::TestR": "NEW_PR_BUG"},
+    }}})
     row = eval_bugs.review_signal(1, hdir, {"targets": []}, {"title": "", "body": ""}, {"id": "c1"}, None)
     assert "run" not in row and "base" not in row
     assert row["review"] == {"CR1": "PROVEN"}
@@ -331,14 +319,6 @@ def test_coderabbit_review_fixes_flags_scorecards_lessons_ledger_and_review_fres
     assert eval_bugs.diff_scorecards(base_c, same_c)["cand_vetted_recall"] == 0.5
     assert eval_bugs.diff_scorecards(base_c, pop_c)["population_ok"] is False
     assert eval_bugs.diff_scorecards(base_c, pop_c)["verdict"] == "FAIL"
-
-    # lessons.prune merges hits across batches of one target so earlier matches are retained.
-    lsn = {"id": "L77", "pattern": "p", "applies_to": {"lang": ["go"], "path_globs": ["server/channels/app/*"]},
-           "keywords": ["k"], "symptom": "s", "check": "c", "source_pr": 1}
-    logs = [{"run": "40299", "matched": ["L77"]}, {"run": "40299", "matched": []}] + [
-        {"run": str(1000 + i), "matched": []} for i in range(29)
-    ]
-    assert lessons.prune([lsn], logs, window=30) == []
 
     # ledger classifies unvetted FAIL_3_OF_3 or plain PR_TEST_FAILS as Partial or Unverified Coverage.
     h_unv = tmp_path / "h_unv"

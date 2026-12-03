@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 # Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
 # See LICENSE.txt for license information.
-"""Steps 4-5: run hunter tests, vet on the merge-base, score mutants. Go and Jest adapters.
+"""Steps 4-5: run hunter tests and vet on the merge-base. Go and Jest adapters.
 
-usage: run.py run <pr> <A|B|A2|R|V>    1 run on unmodified PR head, failures rerun up to 3 in all (Go with -race; full-suite confirmation runs when a filtered rerun passes are additional); writes run_<tag>.json
-       run.py base <pr> <A|B|A2|R|V>   the same tests on the merge-base worktree, a NEW_PR_BUG 3 times; writes base_<tag>.json
-       run.py diff <pr> D              differential recorders (build_requests.py <pr> diff): run on the PR head twice (records
-                                       that differ are dropped; too few stable = NONDETERMINISTIC) and on the merge-base (a
-                                       second time only for a DIFF), then diff the stable records per (test, input). SAME | DIFF | NONDETERMINISTIC | BASE_UNCOMPILABLE |
-                                       BASE_FAILED | RECORDER_FAILED | NO_RECORDS; writes diff_D.json, diff_D.examples.json
+usage: run.py run <pr> <A|B|A2|R>      1 run on unmodified PR head, failures rerun up to 3 in all (Mode R runs all tests 3x; Go with -race; full-suite confirmation runs when a filtered rerun passes are additional); writes run_<tag>.json
+       run.py base <pr> <A|B|A2|R>     the same tests on the merge-base worktree, a NEW_PR_BUG 3 times; writes base_<tag>.json
        run.py cover <pr> <A|A2>        each test alone with coverage (no -race); writes run_<tag>.coverage.json: which
-                                       changed lines it reaches, VACUOUS if none (then it kills no mutant)
+                                       changed lines it reaches, VACUOUS if none
        run.py fuzz <pr> A              fuzz pure FuzzHuntA_<Name> targets (HUNT_FUZZ_TIME, default 60s); a failure is frozen
                                        into TestHuntA_<Name>_Fuzz<hash> in A/response.json; writes fuzz_A.json. `run A`
                                        does this itself before its 3 runs; HUNT_FUZZ=0 turns both off
-       run.py mutants <pr> <A|A2|PR>   compile-check then score every mutant (M, then held-back M2); writes mutants_<tag>.json
 Run these one at a time, and not while prepare.py or ctx.py runs for the same PR (they share the worktrees and hunt dir;
 a lock enforces it). Long runs belong in the background.
 Exit codes: 0 ok, 2 INFRA_ERROR (0 tests executed, dirty worktree, dead DB, missing tool, another step holds the lock),
@@ -29,7 +24,6 @@ sys.dont_write_bytecode = True
 if not sys.pycache_prefix:
     sys.pycache_prefix = "/dev/null/hunt-pyc"
 
-import contextlib
 import hashlib
 import json
 import math
@@ -37,19 +31,22 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import hunt_common
 from ctx import changed_lines, go_bodies, top_blocks
 from hunt_common import (
     InfraError,
     git,
     git_cmd,
+    go_env,
     hunt_dir,
     load_json,
     maybe_pg_pool_lock,
@@ -58,12 +55,15 @@ from hunt_common import (
     read_text_lossy,
     require_disk,
     run_locked_cli,
+    sandbox_run,
     scratch,
     sh,
     under,
     write_json,
 )
 from verdicts import Verdict
+
+VALID_TAGS = frozenset({"A", "B", "A2", "R"})
 
 HUNT_FILE = re.compile(r"^(hunt_hunt[a-z0-9]+_test\.go|hunt_[a-z0-9]+\.test\.tsx?)$")
 MODE_A_FUZZ_TARGET = re.compile(r"^func (FuzzHuntA_\w+)\(", re.M)
@@ -91,6 +91,18 @@ class GoBuildError(CompileError):
     def __init__(self, msg: str, pkg_dir: str) -> None:
         super().__init__(msg)
         self.pkg_dir = pkg_dir
+
+
+# The sandbox (toolchain older than go.mod, module missing from the offline cache, memory limit), not the hunter's
+# test, broke the build: no repair round can fix that, so it is an INFRA_ERROR.
+GO_ENV_FAILURE = re.compile(r"^go: .*(?:requires go >= |dial tcp |no such host)|module lookup disabled|"
+                            r"missing go\.sum entry|signal: killed", re.M)
+
+
+def go_build_failure(pkg: str, out: str, d: str) -> Exception:
+    if GO_ENV_FAILURE.search(out):
+        return InfraError(f"sandbox Go environment failed building {pkg}:\n{out[-2500:]}")
+    return GoBuildError(f"{pkg}:\n{out[-2500:]}", d)
 
 
 @dataclass
@@ -208,7 +220,7 @@ _COMPARE_RE: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]],
 
 def normalize_for_compare(text: str) -> str:
     """Redact ephemeral per-run IDs/ports/temp-paths/timestamps only when comparing head vs base failures.
-    Raw failure text in run_<tag>.messages.json is kept unredacted for reporting, Mode V, and Skeptic."""
+    Raw failure text in run_<tag>.messages.json is kept unredacted for reporting and Skeptic."""
     for rx, rep in _COMPARE_RE:
         text = rx.sub(rep, text)
     return text
@@ -324,15 +336,52 @@ def go_package_runtime(out: str) -> float | None:
     return float(times[-1]) if times else None
 
 
+def _sandbox_run(
+    args: list[str],
+    cwd: Path,
+    *,
+    check: bool = True,
+    timeout: int = 1800,
+    env: dict[str, str] | None = None,
+    rw_paths: tuple[Path, ...] | list[Path] = (),
+    ro_paths: tuple[Path, ...] | list[Path] = (),
+) -> subprocess.CompletedProcess[str]:
+    if sandbox_run is not _REAL_SANDBOX_RUN:
+        return sandbox_run(args, cwd, check=check, timeout=timeout, env=env, rw_paths=rw_paths, ro_paths=ro_paths)
+    if hunt_common.sandbox_run is not _REAL_SANDBOX_RUN:
+        return hunt_common.sandbox_run(args, cwd, check=check, timeout=timeout, env=env, rw_paths=rw_paths, ro_paths=ro_paths)
+    if sh is not _REAL_SH:
+        return sh(args, cwd, check=check, timeout=timeout, env=env)
+    return hunt_common.sandbox_run(args, cwd, check=check, timeout=timeout, env=env, rw_paths=rw_paths, ro_paths=ro_paths)
+
+
+def _diff_out_rw_paths() -> list[Path]:
+    raw = os.environ.get("HUNT_DIFF_OUT", "").strip()
+    return [Path(raw).parent] if raw else []
+
+
+def _jest_ro_paths(wt: Path, root: Path) -> list[Path]:
+    wt_real = Path(os.path.realpath(wt))
+    ro: list[Path] = []
+    candidates = [root / "node_modules", wt / "webapp" / "node_modules", wt / "webapp" / "channels" / "node_modules"]
+    p = root
+    while True:
+        candidates.append(p / "node_modules")
+        if p == wt or p == p.parent:
+            break
+        p = p.parent
+    for nm in candidates:
+        if nm.exists() or nm.is_symlink():
+            real_nm = Path(os.path.realpath(nm))
+            if real_nm.exists() and real_nm != wt_real and wt_real not in real_nm.parents and real_nm not in ro:
+                ro.append(real_nm)
+    return ro
+
+
 def timeout_caps(runtimes: dict[str, float]) -> dict[str, int]:
     """Per Go package, a `go test -timeout` (seconds) from observed runtimes, so a hanging mutant or base run panics
     in max(60s, 5x baseline) instead of waiting for go test's 10-minute default."""
     return {d: max(MUTANT_TIMEOUT_MIN_S, math.ceil(MUTANT_TIMEOUT_FACTOR * t)) for d, t in runtimes.items()}
-
-
-def mutant_timeouts(base: Outcome) -> dict[str, int]:
-    """Per Go package, the `go test -timeout` (seconds) for a mutant run, from the baseline run of the same suite."""
-    return timeout_caps(base.runtimes)
 
 
 def _rel(wt: Path, sub: str | Path, root: Path) -> str:
@@ -347,10 +396,9 @@ def go_compile_binary(wt: Path, d: str, race: bool, out_bin: Path) -> Path:
     root = go_root(wt, d)
     pkg = "./" + _rel(wt, d, root)
     args = ["go", "test", "-c", "-vet=off"] + (["-race"] if race else []) + ["-o", str(out_bin), pkg]
-    p = sh(args, root, check=False, timeout=1800)
+    p = _sandbox_run(args, root, check=False, timeout=1800, env=go_env(), rw_paths=[wt, out_bin.parent])
     if p.returncode != 0 or not out_bin.exists():
-        out = p.stdout + p.stderr
-        raise GoBuildError(f"{pkg}:\n{out[-2500:]}", d)
+        raise go_build_failure(pkg, p.stdout + p.stderr, d)
     return out_bin
 
 
@@ -408,7 +456,15 @@ def go_run(wt: Path, patterns: dict[str, str], race: bool, into: Outcome,
             cwd = root
         with maybe_pg_pool_lock(d):
             t0 = time.monotonic()
-            p = sh(args, cwd, check=False, timeout=1800)
+            p = _sandbox_run(
+                args,
+                cwd,
+                check=False,
+                timeout=1800,
+                env=go_env(),
+                rw_paths=[wt, *_diff_out_rw_paths()],
+                ro_paths=[bin_path.parent] if bin_path is not None else (),
+            )
         elapsed = round(time.monotonic() - t0, 3)
         out = p.stdout + p.stderr
         runtime = go_package_runtime(out)
@@ -420,7 +476,7 @@ def go_run(wt: Path, patterns: dict[str, str], race: bool, into: Outcome,
         got = {f"{d}::{m.group(2)}": m.group(1) for m in RESULT_GO.finditer(out) if "/" not in m.group(2)}
         if not got:
             if "[build failed]" in out or "[setup failed]" in out:
-                raise GoBuildError(f"{pkg}:\n{out[-2500:]}", d)
+                raise go_build_failure(pkg, out, d)
             if p.returncode != 0 and "=== RUN" in out:
                 # A test started and the binary died before any result line (panic in a goroutine, timeout):
                 # that is a test failure, not an environment problem.
@@ -444,7 +500,14 @@ def go_run(wt: Path, patterns: dict[str, str], race: bool, into: Outcome,
 def go_compiles(wt: Path, file: str) -> str | None:
     d = str(Path(file).parent)
     root = go_root(wt, d)
-    p = sh(["go", "test", "-c", "-o", os.devnull, "./" + _rel(wt, d, root)], root, check=False, timeout=900)
+    p = _sandbox_run(
+        ["go", "test", "-c", "-o", os.devnull, "./" + _rel(wt, d, root)],
+        root,
+        check=False,
+        timeout=900,
+        env=go_env(),
+        rw_paths=[wt],
+    )
     return None if p.returncode == 0 else (p.stdout + p.stderr)[-1500:]
 
 
@@ -507,7 +570,15 @@ def jest_run(wt: Path, files: list[str], prefix: str, into: Outcome) -> None:
             args = [*_jest_bin(root), *rargs, *(["--bail=false"] if len(rels) > 1 else []),
                     "--runTestsByPath", *[_rel(wt, rel, root) for rel in rels],
                     "--watchAll=false", "--ci=false", "--json", f"--outputFile={out}"]
-            p = sh(args, root, check=False, timeout=min(3600, 1200 * len(rels)), env=node_env())
+            p = _sandbox_run(
+                args,
+                root,
+                check=False,
+                timeout=min(3600, 1200 * len(rels)),
+                env=node_env(),
+                rw_paths=[wt, Path(td), *_diff_out_rw_paths()],
+                ro_paths=_jest_ro_paths(wt, root),
+            )
             if not out.exists():
                 raise InfraError(f"jest wrote no results for {', '.join(rels)}:\n{(p.stdout + p.stderr)[-2500:]}")
             try:
@@ -563,8 +634,15 @@ def jest_run(wt: Path, files: list[str], prefix: str, into: Outcome) -> None:
 
 def jest_compiles(wt: Path, file: str) -> str | None:
     root = jest_root(wt, file)
-    p = sh(["node", "-e", "require('@babel/core').transformFileSync(process.argv[1])", str(wt / file)], root,
-           check=False, timeout=120, env=node_env())
+    p = _sandbox_run(
+        ["node", "-e", "require('@babel/core').transformFileSync(process.argv[1])", str(wt / file)],
+        root,
+        check=False,
+        timeout=120,
+        env=node_env(),
+        rw_paths=[wt],
+        ro_paths=_jest_ro_paths(wt, root),
+    )
     return None if p.returncode == 0 else (p.stdout + p.stderr)[-1500:]
 
 
@@ -642,9 +720,9 @@ def _precompile_go_bins(wt: Path, go_patterns: dict[str, str], race: bool, bin_t
 
 
 _REAL_RUN_SUITE: Any = None
-_REAL_DIFF_UNIT_PASS: Any = None
 _REAL_COMPILES: Any = None
 _REAL_SH: Any = None
+_REAL_SANDBOX_RUN: Any = None
 _REAL_GO_COMPILE_BINARY: Any = None
 
 
@@ -656,8 +734,8 @@ def _call_run_suite(wt: Path, suite: Suite, race: bool, go_bins: dict[str, Path]
 
 def _run_lazy_phase(
     hdir: Path, wt: Path, state: dict[str, Any], tag: str, files: list[dict[str, str]], runs: int,
-    *, frozen_only: set[str] | None = None,
-) -> tuple[dict[str, str], dict[str, str], dict[str, float], set[str], list[Outcome]]:
+    *, frozen_only: set[str] | None = None, lazy: bool = True,
+) -> tuple[dict[str, str], dict[str, str], dict[str, float], set[str], list[Outcome], dict[str, int]]:
     placed: list[Path] = []
     outcomes: list[Outcome] = []
     statuses: dict[str, list[str]] = {}  # identity -> one status per run that executed it
@@ -678,7 +756,7 @@ def _run_lazy_phase(
                     f_patterns[d] = "^(" + "|".join(re.escape(t) for t in names) + ")$"
             full = Suite(go_patterns=f_patterns)
         if full.empty():
-            return {}, {}, {}, full_pkgs, outcomes
+            return {}, {}, {}, full_pkgs, outcomes, {}
         with tempfile.TemporaryDirectory() as bin_td:
             go_bins = (
                 _precompile_go_bins(wt, full.go_patterns, True, Path(bin_td))
@@ -690,9 +768,20 @@ def _run_lazy_phase(
                 statuses[n] = [st]
             # Lazy confirmation (C2): a test that did not fail on the first run is not run again. Only the failures are
             # rerun, up to `runs` runs in all; if a filtered rerun passes/changes, confirm under the original suite first
-            # so passing tests that pollute package state do not mask a deterministic failure as FLAKY.
+            # so passing tests that pollute package state do not mask a deterministic failure as FLAKY. When lazy=False
+            # (Mode R), every test executes all `runs` runs on head.
             failing = {n for n, st in first.results.items() if st == Verdict.FAIL}
             for run_idx in range(1, runs):
+                if not lazy:
+                    o = _call_run_suite(wt, full, True, go_bins)
+                    outcomes.append(o)
+                    for n in list(statuses):
+                        statuses[n].append(o.results.get(n, Verdict.MISSING))
+                    for n, st_o in o.results.items():
+                        if n not in statuses:
+                            statuses[n] = [Verdict.MISSING] * run_idx + [st_o]
+                    failing = {n for n in failing if o.results.get(n) == Verdict.FAIL}
+                    continue
                 suite = _filter_base_suite(full, failing, {}) if failing else Suite()
                 for d in full_pkgs:
                     if d in full.go_patterns and d in suite.go_patterns:
@@ -735,13 +824,14 @@ def _run_lazy_phase(
     finally:
         unplace(placed)
     table: dict[str, str] = {n: classify(statuses[n]).value for n in sorted(statuses)}
+    run_counts: dict[str, int] = {n: len(statuses[n]) for n in sorted(statuses)}
     messages = {
         n: next(o.messages[n] for o in outcomes if n in o.messages)
         for n in set().union(*(o.messages for o in outcomes))
     }
     runtimes = {d: max(o.runtimes[d] for o in outcomes if d in o.runtimes)
                 for d in set().union(*(o.runtimes for o in outcomes))}
-    return table, messages, runtimes, full_pkgs, outcomes
+    return table, messages, runtimes, full_pkgs, outcomes, run_counts
 
 
 def _merge_phase_tables(
@@ -772,13 +862,16 @@ def _merge_phase_tables(
 
 
 def cmd_run(hdir: Path, state: dict[str, Any], tag: str, runs: int = 3) -> dict[str, Any]:
+    if tag not in VALID_TAGS:
+        raise InfraError(f"unsupported tag {tag!r}: expected one of {', '.join(sorted(VALID_TAGS))}")
     wt = Path(state["wt"])
     ensure_clean(wt)
     files = load_json(hdir / tag / "response.json")["files"]
     # Clear outputs of any earlier run for this tag so a compile error or rerun never leaves stale head/base verdicts.
     # Keep compile_<tag>.log as the audit record of any prior repair round (compute_verdicts checks run_R freshness).
     for stale in (f"run_{tag}.json", f"run_{tag}.messages.json", f"run_{tag}.runtimes.json",
-                  f"run_{tag}.full_pkgs.json", f"run_{tag}.coverage.json", f"run_{tag}.response.sha256",
+                  f"run_{tag}.counts.json", f"run_{tag}.full_pkgs.json", f"run_{tag}.coverage.json",
+                  f"run_{tag}.response.sha256",
                   f"base_{tag}.json", f"base_{tag}.errors.json", f"base_{tag}.response.sha256"):
         (hdir / stale).unlink(missing_ok=True)
     _clear_adjudication(hdir, tag)
@@ -806,24 +899,32 @@ def cmd_run(hdir: Path, state: dict[str, Any], tag: str, runs: int = 3) -> dict[
     runtimes: dict[str, float] = {}
     full_pkgs: set[str] = set()
     outcomes: list[Outcome] = []
+    run_counts: dict[str, int] = {}
     if has_det or not (has_fuzz or persisted_frozen):
-        table, messages, runtimes, full_pkgs, outcomes = _run_lazy_phase(hdir, wt, state, tag, files, runs)
+        phase_res = (
+            _run_lazy_phase(hdir, wt, state, tag, files, runs, lazy=False)
+            if tag == "R"
+            else _run_lazy_phase(hdir, wt, state, tag, files, runs)
+        )
+        table, messages, runtimes, full_pkgs, outcomes, run_counts = phase_res
     frozen = set(persisted_frozen)
     if has_fuzz:
         rep = cmd_fuzz(hdir, state, tag)
         files = load_json(hdir / tag / "response.json")["files"]
         frozen |= set(rep.get("frozen") or [])
     if frozen:
-        f_table, f_messages, f_runtimes, f_pkgs, f_outcomes = _run_lazy_phase(
-            hdir, wt, state, tag, files, runs, frozen_only=frozen,
-        )
+        f_table, f_messages, f_runtimes, f_pkgs, f_outcomes, f_counts = _run_lazy_phase(
+            hdir, wt, state, tag, files, runs, frozen_only=frozen)
         _merge_phase_tables(table, messages, runtimes, f_table, f_messages, f_runtimes)
+        run_counts.update(f_counts)
         full_pkgs |= f_pkgs
         outcomes.extend(f_outcomes)
     write_json(hdir / f"run_{tag}.json", table)
     write_json(hdir / f"run_{tag}.messages.json", messages)
     if runtimes:
         write_json(hdir / f"run_{tag}.runtimes.json", runtimes)
+    if run_counts:
+        write_json(hdir / f"run_{tag}.counts.json", run_counts)
     if full_pkgs:
         write_json(hdir / f"run_{tag}.full_pkgs.json", sorted(full_pkgs))
     (hdir / f"run_{tag}.log").write_text("\n\n=== run ===\n".join(o.log for o in outcomes))
@@ -847,10 +948,24 @@ def go_build_errors(wt: Path, d: str, extra_dirs: set[str] | None = None) -> str
     if extra_dirs is not None:
         flags = []
         for ed in sorted(extra_dirs):
-            lp = sh(["go", "list", "-f", "{{.ImportPath}}", "./" + _rel(wt, ed, root)], root, check=False, timeout=300)
+            lp = _sandbox_run(
+                ["go", "list", "-f", "{{.ImportPath}}", "./" + _rel(wt, ed, root)],
+                root,
+                check=False,
+                timeout=300,
+                env=go_env(),
+                rw_paths=[wt],
+            )
             if lp.returncode == 0 and lp.stdout.strip():
                 flags.append(f"-gcflags={lp.stdout.strip().splitlines()[0]}=-e")
-    p = sh(["go", "test", "-c", "-o", os.devnull, *flags, "./" + _rel(wt, d, root)], root, check=False, timeout=900)
+    p = _sandbox_run(
+        ["go", "test", "-c", "-o", os.devnull, *flags, "./" + _rel(wt, d, root)],
+        root,
+        check=False,
+        timeout=900,
+        env=go_env(),
+        rw_paths=[wt],
+    )
     return p.stdout + p.stderr
 
 
@@ -1128,7 +1243,7 @@ _GO_IMPORT_SPEC = re.compile(r'^(?:\s*(?:import\s+)?(?:(\w+)\s+)?"([^"]+)")', re
 
 
 def _clear_adjudication(hdir: Path, tag: str) -> None:
-    if tag not in ("A", "A2", "B", "D"):
+    if tag not in ("A", "A2", "B"):
         return
     for name in ("vetted.json", "verdict.json", "findings.json", "audit.md", "hunt_done.json"):
         (hdir / name).unlink(missing_ok=True)
@@ -1140,7 +1255,8 @@ def _strip_go_comments(src: str) -> str:
 
 def _declared_go_pkg(pkg_dir: Path) -> str | None:
     try:
-        p = sh(["go", "list", "-find", "-e", "-f", "{{.Name}}", "."], pkg_dir, check=False, timeout=30)
+        p = _sandbox_run(["go", "list", "-find", "-e", "-f", "{{.Name}}", "."], pkg_dir, check=False, timeout=30,
+                         env=go_env())
         if p.returncode == 0 and p.stdout.strip():
             name = p.stdout.strip().splitlines()[0].strip()
             if re.fullmatch(r"\w+", name):
@@ -1381,6 +1497,8 @@ def cmd_base(hdir: Path, state: dict[str, Any], tag: str) -> dict[str, Any]:
     could be salvaged) / BASE_FAILS_DIFFERENTLY / NOT_RUN_ON_BASE: decide from the diff. NOT_A_HEAD_FAILURE: nothing
     to vet. A build failure whose every error names only symbols the PR adds is NEW_API too (A8); any other build failure
     is BASE_UNCOMPILABLE per test, with every error kept in base_<tag>.errors.json ({unit: error text})."""
+    if tag not in VALID_TAGS:
+        raise InfraError(f"unsupported tag {tag!r}: expected one of {', '.join(sorted(VALID_TAGS))}")
     wt = Path(state["wt_base"])
     ensure_clean(wt)
     (hdir / f"base_{tag}.errors.json").unlink(missing_ok=True)
@@ -1479,436 +1597,12 @@ def cmd_base(hdir: Path, state: dict[str, Any], tag: str) -> dict[str, Any]:
     return out
 
 
-# ---------------------------------------------------------------- differential recorders (Mode D)
-
-DIFF_EXAMPLES = 5
-# A recorder whose two head runs agree on fewer records than this (or on fewer than all of them, when it wrote fewer)
-# is NONDETERMINISTIC: too little stable evidence to compare. Records that differ between the runs are dropped.
-MIN_STABLE_RECORDS = 3
-NO_RECORD = "<no record>"
-TARGET_MISSING = re.compile(r"target missing", re.I)
-
-
-@contextlib.contextmanager
-def diff_out(path: Path) -> Iterator[None]:
-    """HUNT_DIFF_OUT=<path> for the test processes started inside the block (go test and jest inherit os.environ)."""
-    old = os.environ.get("HUNT_DIFF_OUT")
-    os.environ["HUNT_DIFF_OUT"] = str(path)
-    try:
-        yield
-    finally:
-        if old is None:
-            os.environ.pop("HUNT_DIFF_OUT", None)
-        else:
-            os.environ["HUNT_DIFF_OUT"] = old
-
-
-def read_records(path: Path) -> dict[str, dict[int, dict[str, Any]]]:
-    """{test name: {i: record without test and i}} from one HUNT_DIFF_OUT file. A line that is not a JSON object with a
-    test and an integer i is skipped (a recorder that printed something else); a repeated (test, i) keeps the last."""
-    out: dict[str, dict[int, dict[str, Any]]] = {}
-    if not path.exists():
-        return out
-    for line in read_text_lossy(path).splitlines():
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict) or not isinstance(rec.get("test"), str) or not isinstance(rec.get("i"), int):
-            continue
-        out.setdefault(canon_record_name(rec["test"]), {})[rec["i"]] = {k: v for k, v in rec.items() if k not in ("test", "i")}
-    return out
-
-
-def canon_record_name(name: str) -> str:
-    """One spelling for a recorder's name: TestHuntD_X and HuntD_X are the same recorder (a Jest recorder may label its
-    records Go-style, as seen on PR #40187, where every record went unmatched and both tests read NO_RECORDS)."""
-    return name[4:] if name.startswith("TestHuntD_") else name
-
-
-def record_name(identity: str) -> str:
-    """The canonical `test` for a run.py identity: "<dir>::TestHuntD_X" -> HuntD_X, and for Jest
-    "<file>::HuntD HuntD_x" (describe + title) -> HuntD_x."""
-    return canon_record_name(identity.split("::", 1)[1].split(" ")[-1])
-
-
-def _json_eq(a: Any, b: Any) -> bool:
-    """Compare decoded JSON values strictly by JSON type/structure (unlike Python's == where True == 1)."""
-    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
-
-
-def stable_indices(x: dict[int, dict[str, Any]], y: dict[int, dict[str, Any]]) -> set[int]:
-    """The record indices two runs of one recorder agree on (written by both, equal)."""
-    return {i for i in set(x) | set(y) if _json_eq(x.get(i), y.get(i))}
-
-
-def diff_records(head: dict[int, dict[str, Any]], base: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
-    """Every (test, i) whose record differs, smallest input (by JSON length) first. An input that differs between the two
-    sides (a generator that reads the code under test) is shown as `base_input` next to `input`."""
-    def side(rec: dict[str, Any] | None) -> Any:
-        if rec is None:
-            return NO_RECORD
-        return {"panic": rec["panic"]} if "panic" in rec else rec.get("output")
-
-    found = []
-    for i in sorted(set(head) | set(base)):
-        h, b = head.get(i), base.get(i)
-        if _json_eq(h, b):
-            continue
-        ex: dict[str, Any] = {"i": i, "input": (h or b or {}).get("input"), "base": side(b), "head": side(h)}
-        if h is not None and b is not None and not _json_eq(h.get("input"), b.get("input")):
-            ex["base_input"] = b.get("input")
-        found.append(ex)
-    return sorted(found, key=lambda e: (len(json.dumps(e["input"], sort_keys=True)), e["i"]))
-
-
 def _merge_outcome(dst: Outcome, src: Outcome) -> None:
     dst.results.update(src.results)
     dst.messages.update(src.messages)
     dst.packages.update(src.packages)
     dst.runtimes.update(src.runtimes)
     dst.log += src.log
-
-
-def _diff_unit_pass(
-    wt: Path, state: dict[str, Any], tag: str, units: list[tuple[str, list[Path]]],
-    td: Path, stem: str, *, base: bool = False, only: str | None = None,
-    go_bins: dict[str, Path] | None = None,
-) -> tuple[Outcome, dict[tuple[str, str], dict[int, dict[str, Any]]], dict[str, str], dict[str, list[str]], list[str]]:
-    """Execute Mode D units one at a time so identically named recorders across packages never overwrite each other."""
-    merged = Outcome()
-    recs: dict[tuple[str, str], dict[int, dict[str, Any]]] = {}
-    errors: dict[str, str] = {}
-    gone: dict[str, list[str]] = {}
-    raw_lines: list[str] = []
-    only_set = {only} if only else None
-    for idx, (u_key, u_placed) in enumerate(units):
-        uf = td / f"{stem}_{idx}.jsonl"
-        try:
-            with diff_out(uf):
-                if base:
-                    o, u_gone = salvage_go(wt, state, tag, u_placed, race=False, failing=only_set)
-                    gone.update(u_gone)
-                else:
-                    suite = suite_for(tag, state, u_placed, wt)
-                    if only_set is not None:
-                        suite = _filter_base_suite(suite, only_set, {})
-                    o = run_suite(wt, suite, race=False, go_bins=go_bins) if go_bins is not None else run_suite(wt, suite, race=False)
-            _merge_outcome(merged, o)
-            if uf.exists():
-                text = read_text_lossy(uf)
-                if text:
-                    raw_lines.append(text.rstrip("\n") + "\n")
-            for cname, u_recs in read_records(uf).items():
-                recs[(u_key, cname)] = u_recs
-        except CompileError as e:
-            if not base:
-                raise
-            errors[u_key] = str(e)[-800:]
-        except InfraError as e:
-            if not (base and stem == "base2"):
-                raise
-            errors[u_key] = str(e)[-800:]
-    return merged, recs, errors, gone, raw_lines
-
-
-def _confirm_diff_on_base(
-    wt_base: Path, state: dict[str, Any], tag: str, by_unit: dict[str, list[dict[str, str]]], targets: set[str],
-    pending: list[tuple[str, str, tuple[str, str], dict[int, dict[str, Any]], set[int],
-                        dict[int, dict[str, Any]], set[int]]],
-    verdicts: dict[str, str], detail: dict[str, Any], *, only: str | None = None,
-) -> None:
-    """R5: rerun the merge-base once, only for the units that hold a DIFF recorder, and keep the DIFF only on records
-    the two base runs agree on. A DIFF whose every differing record is unstable on base becomes NONDETERMINISTIC; a
-    unit that cannot be rerun keeps its first-run verdict."""
-    unit_paths = _place_units(wt_base, by_unit, targets, sorted({u for _, u, *_ in pending}))
-    kw: dict[str, Any] = {"only": only} if only is not None else {}
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            try:
-                base2_out, recs2, errors2, gone2, _ = _diff_unit_pass(wt_base, state, tag, unit_paths, Path(td),
-                                                                      "base2", base=True, **kw)
-            except InfraError:  # the rerun could not run: every pending DIFF keeps its first-run verdict
-                base2_out, recs2, errors2, gone2 = Outcome(), {}, {u: "base rerun failed" for u, _ in unit_paths}, {}
-    finally:
-        unplace([p for _, ps in unit_paths for p in ps])
-    for ident, u_key, rkey, a, stable, base1, cmp_idx in pending:
-        if (u_key in errors2 or ident in gone2 or base2_out.results.get(ident) != Verdict.PASS
-                or base2_out.results.get(f"{u_key}::{PACKAGE_FAILED}") == Verdict.FAIL):
-            detail[ident]["base_rerun"] = "not available; DIFF from one base run"
-            continue
-        base2 = recs2.get(rkey, {})
-        base_ok = stable_indices(base1, base2)
-        keep = {i for i in cmp_idx if i in base_ok or (i not in base1 and i not in base2)}
-        unstable = len(cmp_idx - keep)
-        diffs = diff_records({i: a[i] for i in stable if i in keep}, {i: r for i, r in base1.items() if i in keep})
-        if diffs:
-            detail[ident].update({"differing": len(diffs), "compared": len(keep), "examples": diffs[:DIFF_EXAMPLES]})
-        else:  # every differing record changed between the two base runs: no stable evidence
-            prior_dropped = detail[ident].get("dropped", 0)
-            verdicts[ident] = Verdict.NONDETERMINISTIC
-            detail[ident] = {"detail": f"the {detail[ident]['differing']} differing record(s) are not stable between two "
-                                       "runs on the merge-base; dropped", "dropped": prior_dropped + unstable}
-            continue
-        if unstable:
-            detail[ident]["dropped"] = detail[ident].get("dropped", 0) + unstable
-
-
-def cmd_diff(hdir: Path, state: dict[str, Any], tag: str = "D", *,
-             only: str | None = None, write_outputs: bool = True,
-             detail_out: dict[str, Any] | None = None) -> dict[str, str]:
-    """Run the Mode D recorders on the PR head (twice) and on the merge-base (once), then compare their records.
-    The model wrote the inputs and the recorder; code decides: SAME (all records equal), DIFF (some differ: up to
-    DIFF_EXAMPLES smallest examples per test in diff_D.examples.json), NONDETERMINISTIC (fewer than MIN_STABLE_RECORDS
-    records agree between the two head runs, or a DIFF whose records are all unstable between two base runs). Records
-    that differ between the two head runs are dropped from the comparison and counted in "dropped"; a DIFF is rerun
-    once on the merge-base, for its units only, and kept on the records both base runs agree on, BASE_UNCOMPILABLE (that test cannot build or load on the merge-base because it uses
-    something the PR adds), BASE_FAILED, RECORDER_FAILED (failed on head), NO_RECORDS (passed but wrote nothing)."""
-    if tag != "D":
-        raise InfraError(f"diff is for the Mode D tag (D), not {tag}")
-    wt, wt_base = Path(state["wt"]), Path(state["wt_base"])
-    ensure_clean(wt)
-    ensure_clean(wt_base)
-    require_disk(scratch())
-    files = load_json(hdir / tag / "response.json")["files"]
-    verdicts: dict[str, str] = {}
-    detail: dict[str, Any] = detail_out if detail_out is not None else {}
-    if write_outputs:
-        for stale in (f"diff_{tag}.json", f"diff_{tag}.examples.json", f"diff_{tag}.response.sha256"):
-            (hdir / stale).unlink(missing_ok=True)
-        _clear_adjudication(hdir, tag)
-    if not files:
-        if write_outputs:
-            write_json(hdir / f"diff_{tag}.json", verdicts)
-            write_json(hdir / f"diff_{tag}.examples.json", detail)
-            (hdir / f"diff_{tag}.response.sha256").write_text(fingerprint(files))
-            _clear_adjudication(hdir, tag)
-        return verdicts
-    targets = {t["dir"] for t in state["targets"]}
-    by_unit = group_by_unit(files)
-    if only is not None:
-        only_unit = only.split("::", 1)[0]
-        by_unit = {k: v for k, v in by_unit.items() if k == only_unit}
-        if not by_unit:
-            raise InfraError(f"no Mode D unit found for {only!r} in {hdir / tag / 'response.json'}")
-
-    with tempfile.TemporaryDirectory() as td_str:
-        td = Path(td_str)
-        runs: list[Outcome] = []
-        head_recs: list[dict[tuple[str, str], dict[int, dict[str, Any]]]] = []
-        head_raw: list[str] = []
-        head_units = _place_units(wt, by_unit, targets)
-        kw: dict[str, Any] = {"only": only} if only is not None else {}
-        try:
-            head_bins: dict[str, Path] | None = None
-            if _diff_unit_pass is _REAL_DIFF_UNIT_PASS:
-                go_dirs = sorted({d for _, ps in head_units for d in suite_for(tag, state, ps, wt).go_patterns})
-                head_bins = _precompile_go_bins(wt, dict.fromkeys(go_dirs, "^TestHunt"), False, td)
-            for pass_i in range(2):
-                pass_kw = {**kw, **({"go_bins": head_bins} if head_bins is not None and _diff_unit_pass is _REAL_DIFF_UNIT_PASS else {})}
-                o, recs, _, _, raw = _diff_unit_pass(wt, state, tag, head_units, td, f"head{pass_i + 1}", **pass_kw)
-                runs.append(o)
-                head_recs.append(recs)
-                if pass_i == 0:
-                    head_raw = raw
-        finally:
-            unplace([p for _, ps in head_units for p in ps])
-
-        gone: dict[str, list[str]] = {}
-        base_errors: dict[str, str] = {}
-        base = Outcome()
-        base_recs: dict[tuple[str, str], dict[int, dict[str, Any]]] = {}
-        base_raw: list[str] = []
-        base_units = _place_units(wt_base, by_unit, targets)
-        try:
-            base, base_recs, base_errors, gone, base_raw = _diff_unit_pass(
-                wt_base, state, tag, base_units, td, "base", base=True, **kw)
-        finally:
-            unplace([p for _, ps in base_units for p in ps])
-
-        if write_outputs:
-            (hdir / f"diff_{tag}.head.jsonl").write_text("".join(head_raw))
-            (hdir / f"diff_{tag}.base.jsonl").write_text("".join(base_raw))
-    pending_diff: list[tuple[str, str, tuple[str, str], dict[int, dict[str, Any]], set[int],
-                             dict[int, dict[str, Any]], set[int]]] = []
-    for ident in sorted(set(runs[0].results) | set(runs[1].results)):
-        if only is not None and ident != only:
-            continue
-        u_key = ident.split("::", 1)[0]
-        rkey = (u_key, record_name(ident))
-        statuses = [r.results.get(ident, Verdict.MISSING) for r in runs]
-        a, b = head_recs[0].get(rkey, {}), head_recs[1].get(rkey, {})
-        stable = stable_indices(a, b)
-        head_pkg_failed = any(r.results.get(f"{u_key}::{PACKAGE_FAILED}") == Verdict.FAIL for r in runs)
-        if any(s != Verdict.PASS for s in statuses) or head_pkg_failed:
-            verdicts[ident] = Verdict.RECORDER_FAILED
-            msg = (runs[0].messages.get(ident) or runs[1].messages.get(ident)
-                   or runs[0].messages.get(f"{u_key}::{PACKAGE_FAILED}")
-                   or runs[1].messages.get(f"{u_key}::{PACKAGE_FAILED}", ""))
-            detail[ident] = {"detail": f"head runs: {statuses}; {normalize_failure(msg, wt)[-600:]}"}
-        elif not a and not b:
-            verdicts[ident] = Verdict.NO_RECORDS
-        elif len(stable) < min(MIN_STABLE_RECORDS, len(set(a) | set(b))) or not stable:
-            verdicts[ident] = Verdict.NONDETERMINISTIC
-            keys = set(a) | set(b)
-            detail[ident] = {"detail": f"{len(keys) - len(stable)} of {len(keys)} records differ between two runs on the "
-                                       f"PR head; only {len(stable)} stable (need {MIN_STABLE_RECORDS}); dropped",
-                             "dropped": len(keys) - len(stable)}
-        elif u_key in base_errors:
-            verdicts[ident] = Verdict.BASE_UNCOMPILABLE
-            detail[ident] = {"detail": base_errors[u_key]}
-        elif ident in gone:
-            verdicts[ident] = Verdict.BASE_UNCOMPILABLE
-            detail[ident] = {"detail": "undefined on the merge-base: " + ", ".join(gone[ident])}
-        else:
-            status = base.results.get(ident, Verdict.MISSING)
-            pkg_failed = base.results.get(f"{u_key}::{PACKAGE_FAILED}") == Verdict.FAIL
-            msg = base.messages.get(ident) or base.messages.get(f"{u_key}::{PACKAGE_FAILED}", "")
-            if status != Verdict.PASS or pkg_failed:
-                missing = MISSING_ON_BASE.search(msg) or TARGET_MISSING.search(msg)
-                verdicts[ident] = Verdict.BASE_UNCOMPILABLE if missing else Verdict.BASE_FAILED
-                detail[ident] = {"detail": f"base run: {status}; {normalize_failure(msg, wt_base)[-600:]}"}
-            elif not base_recs.get(rkey):
-                verdicts[ident] = Verdict.BASE_FAILED
-                detail[ident] = {"detail": "the recorder passed on the merge-base but wrote no records"}
-            else:
-                # Compare only what is stable on head, plus indices only the base wrote (the head never did).
-                head_keys = set(a) | set(b)
-                cmp_idx = stable | (set(base_recs[rkey]) - head_keys)
-                dropped = len(head_keys) - len(stable)
-                diffs = diff_records({i: a[i] for i in stable}, {i: r for i, r in base_recs[rkey].items() if i in cmp_idx})
-                verdicts[ident] = Verdict.DIFF if diffs else Verdict.SAME
-                if diffs:
-                    detail[ident] = {"differing": len(diffs), "compared": len(cmp_idx),
-                                     "examples": diffs[:DIFF_EXAMPLES]}
-                    pending_diff.append((ident, u_key, rkey, a, stable, base_recs[rkey], cmp_idx))
-                if dropped:
-                    detail.setdefault(ident, {})["dropped"] = dropped
-    if pending_diff:
-        _confirm_diff_on_base(wt_base, state, tag, by_unit, targets, pending_diff, verdicts, detail, only=only)
-    if write_outputs:
-        write_json(hdir / f"diff_{tag}.json", verdicts)
-        write_json(hdir / f"diff_{tag}.examples.json", detail)
-        (hdir / f"diff_{tag}.response.sha256").write_text(fingerprint(files))
-        _clear_adjudication(hdir, tag)
-    return verdicts
-
-
-def all_mutants(hdir: Path) -> list[dict[str, Any]]:
-    ms = [{**m, "held_back": False} for m in load_json(hdir / "M" / "response.json")["mutants"]]
-    if (hdir / "M2" / "response.json").exists():
-        ms += [{**m, "held_back": True} for m in load_json(hdir / "M2" / "response.json")["mutants"]]
-    for i, m in enumerate(ms):  # a regenerated mutant (R_<id>) replaces the one that did not compile
-        regen = hdir / f"R_{m['id']}" / "response.json"
-        if regen.exists():
-            ms[i] = {**load_json(regen)["mutants"][0], "id": m["id"], "held_back": m["held_back"]}
-    return ms
-
-
-def is_kill(name: str, status: str, base: Outcome) -> bool:
-    return status == Verdict.FAIL and base_passes(base, name)
-
-
-def _covering_units(hdir: Path, tag: str) -> dict[str, set[str]]:
-    """Map changed source file -> set of test unit keys (Go package dir or Jest file) that hit it in coverage."""
-    cov_path = hdir / f"run_{tag}.coverage.json"
-    if not cov_path.exists():
-        return {}
-    out: dict[str, set[str]] = {}
-    for ident, t in load_json(cov_path).get("tests", {}).items():
-        if t.get("verdict") != Verdict.REACHES:
-            continue
-        loc = ident.split("::", 1)[0]
-        for f in t.get("hit", {}):
-            out.setdefault(f, set()).add(loc)
-    return out
-
-
-def _ordered_mutant_units(suite: Suite, m_file: str, covering: dict[str, set[str]] | None) -> list[tuple[str, Suite]]:
-    m_dir = str(Path(m_file).parent)
-    cov_locs = (covering or {}).get(m_file, set())
-    units = ([(d, Suite(go_patterns={d: pat})) for d, pat in suite.go_patterns.items()]
-             + [(rel, Suite(jest_files=[rel], jest_prefix=suite.jest_prefix)) for rel in suite.jest_files])
-    return sorted(units, key=lambda u: 0 if u[0] == m_dir else (1 if u[0] in cov_locs else 2))
-
-
-def score_mutant(wt: Path, state: dict[str, Any], suite: Suite, base: Outcome,
-                 m: dict[str, Any], vacuous: frozenset[str] = frozenset(),
-                 covering: dict[str, set[str]] | None = None) -> dict[str, Any]:
-    v: dict[str, Any] = {"id": m["id"], "held_back": m["held_back"], "file": m["file"],
-                         "what_breaks": m["what_breaks"], "killers": [], "mutant": m}
-    # A mutant that cannot be applied as written goes back to a planter (regen), like one that does not compile.
-    if m["file"] not in state["changed"]:
-        return {**v, "verdict": Verdict.NEEDS_REGENERATION, "detail": f"{m['file']} is not one of the hunted files {state['changed']}"}
-    path = under(wt, m["file"])
-    orig = path.read_text()
-    if orig.count(m["old"]) != 1:
-        return {**v, "verdict": Verdict.NEEDS_REGENERATION,
-                "detail": f"`old` occurs {orig.count(m['old'])} times in {m['file']}; it must occur exactly once"}
-    m_dir = str(Path(m["file"]).parent)
-    try:
-        path.write_text(orig.replace(m["old"], m["new"], 1))
-        with tempfile.TemporaryDirectory() as bin_td:
-            bins: dict[str, Path] = {}
-            try:
-                if m["file"].endswith(".go") and suite.go_patterns and compiles is _REAL_COMPILES:
-                    for d in sorted(suite.go_patterns):
-                        bins[d] = go_compile_binary(
-                            wt, d, False, Path(bin_td) / f"{hashlib.sha256(d.encode()).hexdigest()[:8]}.test",
-                        )
-                    if m_dir not in suite.go_patterns:
-                        err = compiles(wt, m["file"])
-                        if err:
-                            return {**v, "verdict": Verdict.NEEDS_REGENERATION, "detail": err}
-                else:
-                    err = compiles(wt, m["file"])
-                    if err:
-                        return {**v, "verdict": Verdict.NEEDS_REGENERATION, "detail": err}
-                timeouts = mutant_timeouts(base)
-                for u_key, u_suite in _ordered_mutant_units(suite, m["file"], covering):
-                    ff = (all(base.results.get(n) == Verdict.PASS for n in base.results if n.startswith(f"{u_key}::"))
-                          and not any(vac.startswith(f"{u_key}::") for vac in vacuous))
-                    u_bins = {u_key: bins[u_key]} if u_key in bins else None
-                    r = run_suite(wt, u_suite, race=False, go_timeouts=timeouts,
-                                  go_bins=u_bins, failfast=ff).results
-                    killers = sorted(n for n, s in r.items() if is_kill(n, s, base) and n not in vacuous)
-                    if killers:
-                        return {**v, "verdict": Verdict.KILLED, "killers": killers}
-            except CompileError as e:
-                return {**v, "verdict": Verdict.NEEDS_REGENERATION, "detail": str(e)[-1500:]}
-            except InfraError as e:  # one mutant's environment failure (a compile-check timeout too) loses no other verdict
-                return {**v, "verdict": Verdict.ERROR, "detail": str(e)[-1500:]}
-        return {**v, "verdict": Verdict.SURVIVED, "killers": []}
-    finally:
-        path.write_text(orig)
-
-
-def cmd_mutants(hdir: Path, state: dict[str, Any], tag: str) -> list[dict[str, Any]]:
-    wt = Path(state["wt"])
-    ensure_clean(wt)
-    # Mutant builds skip -race, so go_run's check never runs for them; without this, a full disk would surface as
-    # linker failures that read as NEEDS_REGENERATION.
-    require_disk(scratch())
-    files = [] if tag == "PR" else load_json(hdir / tag / "response.json")["files"]
-    placed: list[Path] = []
-    verdicts = []
-    try:
-        placed = place(wt, files, {t["dir"] for t in state["targets"]})
-        suite = suite_for(tag, state, placed, wt)
-        if suite.empty():  # the PR (or the hunter) has no tests in the hunted packages: nothing can kill a mutant
-            verdicts = [{"id": m["id"], "held_back": m["held_back"], "file": m["file"], "what_breaks": m["what_breaks"],
-                         "killers": [], "mutant": m, "verdict": Verdict.SURVIVED, "detail": "no tests to score"}
-                        for m in all_mutants(hdir)]
-        else:
-            base = run_suite(wt, suite, race=False)
-            # A test that executes none of the PR's changed lines does not count as a killer (run.py cover).
-            vacuous = frozenset(vacuous_tests(hdir, tag))
-            covering = _covering_units(hdir, tag)
-            verdicts = [score_mutant(wt, state, suite, base, m, vacuous, covering) for m in all_mutants(hdir)]
-    finally:
-        unplace(placed)
-    write_json(hdir / f"mutants_{tag}.json", verdicts)
-    return verdicts
 
 
 # ---------------------------------------------------------------- changed-line coverage
@@ -1968,8 +1662,15 @@ def go_cover_binary(wt: Path, d: str, changed: dict[str, set[int]], td: Path) ->
         return None, []
     pkgs = sorted({"./" + _rel(wt, Path(f).parent, root) for f in go_files})
     bin_path = td / f"cover-{hashlib.sha256(d.encode()).hexdigest()[:8]}.test"
-    p = sh(["go", "test", "-c", "-vet=off", "-cover", "-coverpkg=" + ",".join(pkgs), "-o", str(bin_path),
-            "./" + _rel(wt, d, root)], root, check=False, timeout=1800)
+    p = _sandbox_run(
+        ["go", "test", "-c", "-vet=off", "-cover", "-coverpkg=" + ",".join(pkgs), "-o", str(bin_path),
+         "./" + _rel(wt, d, root)],
+        root,
+        check=False,
+        timeout=1800,
+        env=go_env(),
+        rw_paths=[wt, td],
+    )
     return (bin_path if p.returncode == 0 and bin_path.exists() else None), go_files
 
 
@@ -1988,7 +1689,15 @@ def go_test_coverage(wt: Path, d: str, name: str, changed: dict[str, set[int]],
     with tempfile.TemporaryDirectory() as td:
         prof = Path(td) / "cover.out"
         with maybe_pg_pool_lock(d):
-            sh([str(bin_path), f"-test.run=^{name}$", f"-test.coverprofile={prof}"], wt / d, check=False, timeout=1800)
+            _sandbox_run(
+                [str(bin_path), f"-test.run=^{name}$", f"-test.coverprofile={prof}"],
+                wt / d,
+                check=False,
+                timeout=1800,
+                env=go_env(),
+                rw_paths=[wt, Path(td)],
+                ro_paths=[bin_path.parent],
+            )
         if not prof.exists():
             return None
         text = prof.read_text()
@@ -2010,7 +1719,15 @@ def jest_test_coverage(wt: Path, rel: str, full_name: str,
                 f"--coverageDirectory={td}"]
         for f in js_files:
             args.append(f"--collectCoverageFrom={_rel(wt, f, root)}")
-        sh(args, root, check=False, timeout=1200, env=node_env())
+        _sandbox_run(
+            args,
+            root,
+            check=False,
+            timeout=1200,
+            env=node_env(),
+            rw_paths=[wt, Path(td)],
+            ro_paths=_jest_ro_paths(wt, root),
+        )
         final = Path(td) / "coverage-final.json"
         if not final.exists():
             return None
@@ -2068,11 +1785,20 @@ afterEach(() => {
 """
 
 
-def _jest_setup_files(root: Path) -> list[str] | None:
+def _jest_setup_files(root: Path, wt: Path | None = None) -> list[str] | None:
     """The single project's setupFilesAfterEnv, or None when Jest's config cannot be read reliably (the CLI flag would
     then replace the repo's own setup files, so the caller falls back to per-test coverage)."""
+    base_wt = wt or root
     try:
-        p = sh([*_jest_bin(root), "--showConfig"], root, check=False, timeout=60, env=node_env())
+        p = _sandbox_run(
+            [*_jest_bin(root), "--showConfig"],
+            root,
+            check=False,
+            timeout=60,
+            env=node_env(),
+            rw_paths=[base_wt],
+            ro_paths=_jest_ro_paths(base_wt, root),
+        )
         if p.returncode != 0:
             return None
         configs = json.loads(p.stdout)["configs"]
@@ -2113,7 +1839,7 @@ def _jest_file_coverage(wt: Path, rel: str, tests: list[tuple[str, str]],
         events = td_p / "events.jsonl"
         env = {**node_env(), "HUNT_COVER_OUT": str(events),
                "HUNT_COVER_FILES": json.dumps([abs_by_file[f] for f in js_files])}
-        extra_setup = _jest_setup_files(root)
+        extra_setup = _jest_setup_files(root, wt)
         if extra_setup is None:
             return _jest_per_test_coverage(wt, rel, tests, changed)
         args = [*_jest_bin(root), *jest_roots_args(wt, rel, root), "--runTestsByPath", _rel(wt, rel, root),
@@ -2124,7 +1850,15 @@ def _jest_file_coverage(wt: Path, rel: str, tests: list[tuple[str, str]],
         args.append(f"--setupFilesAfterEnv={hook}")
         for f in js_files:
             args.append(f"--collectCoverageFrom={_rel(wt, f, root)}")
-        proc = sh(args, root, check=False, timeout=1200, env=env)
+        proc = _sandbox_run(
+            args,
+            root,
+            check=False,
+            timeout=1200,
+            env=env,
+            rw_paths=[wt, td_p],
+            ro_paths=_jest_ro_paths(wt, root),
+        )
         by_name: dict[str, dict[str, tuple[set[int], set[int]]]] = {}
         if events.exists():
             for line in events.read_text(errors="replace").splitlines():
@@ -2343,15 +2077,24 @@ def cmd_fuzz(hdir: Path, state: dict[str, Any], tag: str) -> dict[str, Any]:
                 corpus_existed = corpus.exists()
                 try:
                     with maybe_pg_pool_lock(d):
-                        p = sh(["go", "test", "-count=1", "-vet=off", "-run", "^$", "-fuzz", f"^{name}$",
-                                f"-fuzztime={fuzz_time()}", f"-parallel={fuzz_par}",
-                                "./" + _rel(wt, d, root)], root, check=False, timeout=1800)
+                        p = _sandbox_run(
+                            ["go", "test", "-count=1", "-vet=off", "-run", "^$", "-fuzz", f"^{name}$",
+                             f"-fuzztime={fuzz_time()}", f"-parallel={fuzz_par}",
+                             "./" + _rel(wt, d, root)],
+                            root,
+                            check=False,
+                            timeout=1800,
+                            env=go_env(),
+                            rw_paths=[wt],
+                        )
                     entries = sorted(corpus.glob("*")) if corpus.is_dir() else []
                     if p.returncode == 0:
                         return i, name, Verdict.PASS, None, None
                     if not entries:
                         out = p.stdout + p.stderr
                         if "[build failed]" in out or "[setup failed]" in out:
+                            if GO_ENV_FAILURE.search(out):
+                                raise InfraError(f"sandbox Go environment failed building {name}:\n{out[-2500:]}")
                             raise CompileError(f"{name}:\n{out[-2500:]}")
                         return i, name, "ERROR " + normalize_failure(out[-1500:], wt), None, None
                     args = corpus_args(entries[0].read_text())
@@ -2442,8 +2185,9 @@ def main(argv: list[str]) -> int:
             return 1
         only = args[idx + 1]
         del args[idx:idx + 2]
-    if (len(args) != 3 or args[0] not in ("run", "base", "mutants", "cover", "fuzz", "diff", "repro")
-            or (only and args[0] not in ("diff", "repro"))
+    if (len(args) != 3 or args[0] not in ("run", "base", "cover", "fuzz", "repro")
+            or args[2] not in VALID_TAGS
+            or (only and args[0] != "repro")
             or (args[0] == "repro" and not only)):
         print(__doc__)
         return 1
@@ -2494,37 +2238,13 @@ def main(argv: list[str]) -> int:
                 bdir = _diff_dir_for(hdir, tag, only)
                 bstate = read_state(bdir) if bdir != hdir else state
                 return cmd_repro(bdir, bstate, tag, only)
-            elif cmd == "diff":
-                if only is not None:
-                    bdir = _diff_dir_for(hdir, tag, only)
-                    bstate = read_state(bdir) if bdir != hdir else state
-                    info: dict[str, Any] = {}
-                    verdicts = cmd_diff(bdir, bstate, tag, only=only, write_outputs=False, detail_out=info)
-                else:
-                    verdicts = cmd_diff(hdir, state, tag)
-                    info = load_json(hdir / f"diff_{tag}.examples.json")
-                for n, verdict in verdicts.items():
-                    d = info.get(n, {})
-                    count = f" ({d['differing']} of {d['compared']} inputs differ)" if verdict == Verdict.DIFF else ""
-                    count += f" [{d['dropped']} unstable record(s) dropped]" if d.get("dropped") else ""
-                    print(f"[{tag} diff] {n}: {verdict}{count}" + (f" {d['detail'][:300]}" if "detail" in d else ""))
-                    for ex in d.get("examples", []):
-                        print(f"    input: {json.dumps(ex['input'], sort_keys=True)[:300]}")
-                        print(f"    base:  {json.dumps(ex['base'], sort_keys=True)[:300]}")
-                        print(f"    head:  {json.dumps(ex['head'], sort_keys=True)[:300]}")
-                if not verdicts:
-                    print(f"[{tag} diff] no recorders in the hunter response")
-            elif cmd == "fuzz":
+            else:
                 rep = cmd_fuzz(hdir, state, tag)
                 for n, v in rep["targets"].items():
                     print(f"[{tag} fuzz] {n}: {v}")
                 if rep["frozen"]:
                     print(f"[{tag} fuzz] {len(rep['frozen'])} frozen test(s) added to {tag}/response.json: "
                           f"run `run.py run <pr> {tag}` and `run.py cover <pr> {tag}` again")
-            else:
-                for v in cmd_mutants(hdir, state, tag):
-                    extra = v["killers"] or v.get("detail", "")[:160]
-                    print(f"{v['id']}{' (held back)' if v['held_back'] else ''}: {v['verdict']} {extra}")
         except CompileError as e:
             if only is None:
                 (hdir / f"compile_{tag}.log").write_text(str(e))  # input for `build_requests.py <pr> repair <tag>`
@@ -2534,15 +2254,15 @@ def main(argv: list[str]) -> int:
 
     return run_locked_cli(
         pr, hdir, _run_cmd,
-        scope="wt_base" if cmd == "base" else ("all" if cmd in ("diff", "mutants") else "wt"),
+        scope="wt_base" if cmd == "base" else "wt",
         tag=tag,
     )
 
 
 _REAL_RUN_SUITE = run_suite
-_REAL_DIFF_UNIT_PASS = _diff_unit_pass
 _REAL_COMPILES = compiles
 _REAL_SH = sh
+_REAL_SANDBOX_RUN = sandbox_run
 _REAL_GO_COMPILE_BINARY = go_compile_binary
 
 

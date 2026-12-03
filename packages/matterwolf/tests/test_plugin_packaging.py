@@ -108,7 +108,7 @@ def test_read_only_plugin_cache_uses_state_overlay_and_passes_trusted_check(tmp_
         monkeypatch.setenv("HUNT_SCRATCH", str(scratch_dir))
 
         seed_count = len(_load_seed_lines(hunt_skill / "lessons.jsonl"))
-        added = lessons.add({
+        lessons.add({
             "kind": "miss",
             "pattern": "cache-overlay-pattern",
             "applies_to": {"lang": ["go"], "path_globs": ["server/channels/api4/*"]},
@@ -119,8 +119,6 @@ def test_read_only_plugin_cache_uses_state_overlay_and_passes_trusted_check(tmp_
         })
         assert (state_dir / "lessons.jsonl").is_file()
 
-        lessons.log_hits("99999", [added])
-        assert (scratch_dir / "lessons_hits.jsonl").is_file()
 
         # Duplicate detection spans seed lessons + overlay
         with pytest.raises(ValueError, match="duplicate"):
@@ -139,10 +137,11 @@ def test_read_only_plugin_cache_uses_state_overlay_and_passes_trusted_check(tmp_
             **os.environ,
             "HUNT_STATE_DIR": str(state_dir),
             "HUNT_SCRATCH": str(scratch_dir),
-            "HUNT_LESSONS_HITS": str(scratch_dir / "lessons_hits.jsonl"),
         }
+        diff_file = tmp_path / "d.diff"
+        diff_file.write_text("+++ b/server/channels/api4/x.go\n")
         proc = subprocess.run(
-            [sys.executable, str(hunt_skill / "scripts" / "lessons.py"), "prune", "--window", "1", "--write"],
+            [sys.executable, str(hunt_skill / "scripts" / "lessons.py"), "probes", str(diff_file)],
             check=True, capture_output=True, text=True, env=env,
         )
         assert proc.returncode == 0

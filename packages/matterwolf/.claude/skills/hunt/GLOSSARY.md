@@ -64,5 +64,4 @@ Prefix is the source that writes the token. Values are the exact strings in JSON
 | --- | --- |
 | A | invariants |
 | B | claims |
-| D | differential |
 | R | review-claims |
