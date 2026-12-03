@@ -12,12 +12,14 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
@@ -149,12 +151,266 @@ def maybe_pg_pool_lock(pkg_dir: str) -> AbstractContextManager[None]:
     return pg_pool_lock()
 
 
+_HOST_CREDENTIAL_EXACT = frozenset({
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+})
+_HOST_CREDENTIAL_PREFIXES = ("SSH_", "AWS_")
+_SENSITIVE_ENV_TOKENS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL", "AUTH", "COOKIE", "LICENSE")
+_SAFE_ENV_EXACT = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "TERM",
+    "TZ",
+    "LANG",
+    "GOPATH",
+    "GOMODCACHE",
+    "GOCACHE",
+    "GOROOT",
+    "GOENV",
+    "GOFLAGS",
+    "GOMAXPROCS",
+    "CI",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+})
+# MM_: Mattermost test config (MM_SQLSETTINGS_*, MM_SERVER_PATH...); names holding TOKEN/SECRET/KEY are still stripped.
+_SAFE_ENV_PREFIXES = ("LC_", "HUNT_", "NODE_", "PLAYWRIGHT_", "UV_", "MM_")
+_EXEC_PASSTHROUGH_EXACT = frozenset({
+    "ENABLE_FULLY_PARALLEL_TESTS",
+    "MM_SQLSETTINGS_DATASOURCE",
+    "MM_TEST_DB_NAME",
+    "TEST_DATABASE_POSTGRESQL_DSN",
+})
+_DOCKER_CLIENT_VARS = frozenset({"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"})
+_CONTAINER_BLOCKED_HOST_ENV = frozenset({
+    "PATH",
+    "GOROOT",
+    "GOENV",
+    "GOPATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "GOCACHE",
+    "GOMODCACHE",
+})
+DEFAULT_SANDBOX_IMAGE = "matterwolf-sandbox:local"
+_DEFAULT_SOCKET_DATASOURCE = "postgres://mmuser:mostest@/mattermost_test?host=/var/run/hunt&sslmode=disable"
+_UNTRUSTED_TAG_RE = re.compile(r"</?untrusted_pr_content", re.IGNORECASE)
+
+
+def _is_host_credential(name: str) -> bool:
+    ku = name.upper()
+    return ku in _HOST_CREDENTIAL_EXACT or ku.startswith(_HOST_CREDENTIAL_PREFIXES)
+
+
+def _is_sensitive_env_name(name: str) -> bool:
+    ku = name.upper()
+    return _is_host_credential(ku) or any(tok in ku for tok in _SENSITIVE_ENV_TOKENS)
+
+
+def sanitized_env(extra: dict[str, str] | None = None, *, include_docker_client: bool = False) -> dict[str, str]:
+    """Return a stripped allowlisted environment without host tokens or credentials."""
+    env: dict[str, str] = {}
+    raw_allow = os.environ.get("HUNT_EXEC_ALLOW_ENV", "")
+    exec_allow = {item.strip() for item in raw_allow.split(",") if item.strip()}
+    for k, v in os.environ.items():
+        if _is_host_credential(k):
+            continue
+        if include_docker_client and k in _DOCKER_CLIENT_VARS:
+            env[k] = v
+            continue
+        if k in _EXEC_PASSTHROUGH_EXACT or k in exec_allow:
+            env[k] = v
+            continue
+        if _is_sensitive_env_name(k):
+            continue
+        if k in _SAFE_ENV_EXACT or k.upper().startswith(_SAFE_ENV_PREFIXES):
+            env[k] = v
+    if extra:
+        env.update(extra)
+    return env
+
+
 def node_env() -> dict[str, str]:
-    env = dict(os.environ)
+    env = sanitized_env()
     node_bin = os.environ.get("HUNT_NODE_BIN")
     if node_bin:
-        env["PATH"] = f"{node_bin}{os.pathsep}{env.get('PATH', '')}"
+        env["PATH"] = f"{node_bin}{os.pathsep}{env['PATH']}" if env.get("PATH") else node_bin
     return env
+
+
+def go_env() -> dict[str, str]:
+    return sanitized_env()
+
+
+def sandbox_socket_dir() -> Path:
+    return scratch() / "socks"
+
+
+def sandbox_image() -> str:
+    return os.environ.get("HUNT_SANDBOX_IMAGE", "").strip() or DEFAULT_SANDBOX_IMAGE
+
+
+def docker_usable() -> bool:
+    if not shutil.which("docker"):
+        return False
+    return sh(["docker", "info", "--format", "{{.ServerVersion}}"], Path("."), check=False,
+              env=sanitized_env(include_docker_client=True)).returncode == 0
+
+
+def _translate_path_arg(value: str, replacements: list[tuple[str, str]]) -> str:
+    for raw, real in replacements:
+        if raw and raw != real:
+            value = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(raw)}(?=/|$|[\s\"',:])", real, value)
+    return value
+
+
+def _is_under_any(path: Path, roots: list[Path]) -> bool:
+    return any(path == r or r in path.parents for r in roots)
+
+
+def sandbox_run(
+    args: list[str],
+    cwd: Path,
+    *,
+    check: bool = True,
+    timeout: int = 1800,
+    env: dict[str, str] | None = None,
+    rw_paths: tuple[Path, ...] | list[Path] = (),
+    ro_paths: tuple[Path, ...] | list[Path] = (),
+) -> subprocess.CompletedProcess[str]:
+    """Execute untrusted PR code inside an isolated --network=none container (or explicit opt-out)."""
+    if os.environ.get("HUNT_ISOLATED_SANDBOX") == "1":
+        return sh(args, cwd, check=check, timeout=timeout, env=sanitized_env(env))
+    if os.environ.get("HUNT_ALLOW_UNSANDBOXED") == "1":
+        return sh(args, cwd, check=check, timeout=timeout, env=sanitized_env(env))
+    test_cmd = os.environ.get("HUNT_TEST_SANDBOX_CMD", "").strip()
+    if test_cmd:
+        try:
+            prefix = shlex.split(test_cmd)
+        except ValueError as e:
+            raise InfraError(f"invalid HUNT_TEST_SANDBOX_CMD: {e}") from e
+        return sh([*prefix, *args], cwd, check=check, timeout=timeout, env=sanitized_env(env))
+
+    docker_env = sanitized_env(include_docker_client=True)
+    if not docker_usable():
+        raise InfraError(
+            "Docker is required to run untrusted PR tests inside a --network=none sandbox "
+            "(set HUNT_ALLOW_UNSANDBOXED=1 only for trusted local development)"
+        )
+    image = sandbox_image()
+    inspect = sh(["docker", "image", "inspect", image], Path("."), check=False, env=docker_env)
+    if inspect.returncode != 0:
+        raise InfraError(
+            f"sandbox image {image!r} is missing locally; build it with: "
+            f"docker build -f packages/matterwolf/Dockerfile.sandbox -t {image} packages/matterwolf"
+        )
+
+    real_cwd = Path(os.path.realpath(cwd))
+    replacements: list[tuple[str, str]] = []
+    for p in (cwd, *rw_paths, *ro_paths):
+        abs_p = os.path.abspath(p)
+        real_p = os.path.realpath(p)
+        if abs_p != real_p:
+            replacements.append((abs_p, real_p))
+    replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+    mount_modes: dict[Path, str] = {}
+    ro_roots: list[Path] = []
+    rw_roots: list[Path] = []
+    for p in ro_paths:
+        rp = Path(os.path.realpath(p))
+        ro_roots.append(rp)
+        mount_modes.setdefault(rp, "ro")
+    for p in rw_paths:
+        rp = Path(os.path.realpath(p))
+        rw_roots.append(rp)
+        mount_modes[rp] = "rw"
+    if not _is_under_any(real_cwd, rw_roots) and not _is_under_any(real_cwd, ro_roots):
+        mount_modes[real_cwd] = "rw"
+
+    mount_flags: list[str] = []
+    for mp in sorted(mount_modes, key=lambda p: (len(p.parts), str(p))):
+        mount_flags.extend(["-v", f"{mp}:{mp}:{mount_modes[mp]}"])
+
+    go_cache = scratch() / "sandbox-gocache"
+    go_modcache = scratch() / "sandbox-gomodcache"
+    for cache_dir in (go_cache, go_modcache):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            os.chmod(cache_dir, 0o777)
+    real_go_cache = os.path.realpath(go_cache)
+    real_go_modcache = os.path.realpath(go_modcache)
+    mount_flags.extend(["-v", f"{real_go_cache}:/go/cache:rw", "-v", f"{real_go_modcache}:/go/pkg/mod:rw"])
+
+    container_env: dict[str, str] = {}
+    for k, v in sanitized_env(env).items():
+        if k in _CONTAINER_BLOCKED_HOST_ENV or k.upper().startswith("DOCKER_"):
+            continue
+        container_env[k] = _translate_path_arg(v, replacements)
+    container_env["GOCACHE"] = "/go/cache"
+    container_env["GOMODCACHE"] = "/go/pkg/mod"
+    container_env["HUNT_ISOLATED_SANDBOX"] = "1"
+
+    sock_dir = sandbox_socket_dir()
+    if sock_dir.is_dir():
+        real_sock = os.path.realpath(sock_dir)
+        mount_flags.extend(["-v", f"{real_sock}:/var/run/hunt:rw"])
+        container_env["PGHOST"] = "/var/run/hunt"
+        container_env["REDIS_SOCKET"] = "/var/run/hunt/redis.sock"
+        container_env.setdefault("MM_SQLSETTINGS_DATASOURCE", _DEFAULT_SOCKET_DATASOURCE)
+
+    user_flags: list[str] = []
+    if sys.platform.startswith("linux") and os.getuid() != 0:
+        user_flags = ["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
+
+    env_flags: list[str] = []
+    for k, v in sorted(container_env.items()):
+        env_flags.extend(["-e", f"{k}={v}"])
+
+    translated_args = [_translate_path_arg(a, replacements) for a in args]
+    docker_cmd = [
+        "docker", "run", "--rm",
+        "--network=none",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        *user_flags,
+        *mount_flags,
+        "-w", str(real_cwd),
+        *env_flags,
+        image,
+        *translated_args,
+    ]
+    return sh(docker_cmd, real_cwd, check=check, timeout=timeout, env=docker_env)
+
+
+def wrap_untrusted(text: str, source: str = "pr_text") -> str:
+    """Neutralize embedded delimiter tags and wrap untrusted PR text in explicit delimiters."""
+    raw = "" if text is None else str(text)
+    cleaned = _UNTRUSTED_TAG_RE.sub("[escaped-untrusted-tag]", raw)
+    safe_source = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(source or "pr_text"))
+    if not cleaned:
+        return f'<untrusted_pr_content source="{safe_source}">\n</untrusted_pr_content>'
+    return f'<untrusted_pr_content source="{safe_source}">\n{cleaned}\n</untrusted_pr_content>'
 
 
 # Variables that point git at a different repository than `cwd`. An inherited GIT_DIR / GIT_WORK_TREE (from a hook or

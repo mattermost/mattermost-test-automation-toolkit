@@ -40,9 +40,10 @@ if not sys.pycache_prefix:
 from hunt_common import read_optional_json
 from verdicts import Verdict
 
-SOURCES = frozenset({"A", "B", "D", "R", "V", "old", "verify"})
+SOURCES = frozenset({"A", "B", "D", "R", "old", "verify"})
 SEVERITIES = frozenset({"critical", "major", "minor"})
 DECISIONS = frozenset({Verdict.KEEP.value, Verdict.DROP.value, Verdict.HELD.value})
+DISPOSITIONS = frozenset({"defect", "environment", "test"})
 FIX_CHECKS = frozenset({Verdict.STRONG.value, Verdict.STRICTLY_WEAK.value})
 MIN_QUOTE_CHARS = 8
 ROW_KEYS = ("id", "source", "decision", "reason", "file_line", "caller", "entry_point", "repro_cmd",
@@ -92,6 +93,8 @@ def row_errors(row: dict[str, Any]) -> list[str]:
             errs.append(f"{k} must be a string")
     if row["entry_point"] is not None and not isinstance(row["entry_point"], str):
         errs.append("entry_point must be a string or null")
+    if "disposition" in row and row["disposition"] is not None and not _in(row["disposition"], DISPOSITIONS):
+        errs.append(f"disposition {row['disposition']!r} not in defect|environment|test")
     return errs
 
 
@@ -134,8 +137,7 @@ def mechanical_verdict(hdir: Path, row: dict[str, Any]) -> str | None:
 
     A/B/A2: base_<tag>.json (NEW_PR_BUG, PRE_EXISTING, ...). R: review_verdicts.json, where a PROVEN thread reports
     its base_verdict. D: diff_D.json. old: old_tests.json "tests".
-    verify (no mechanical oracle) and V (diagnostic-only Mode V runs attached to A/B candidates, never standalone
-    candidates) intentionally return None so any standalone verify/V row stays in the HELD queue.
+    verify (no mechanical oracle) intentionally returns None so any standalone verify row stays in the HELD queue.
     """
     return _mechanical_verdict_and_tag(hdir, row)[0]
 
@@ -254,19 +256,47 @@ def apply_lessons(adm: dict[str, Any], hits: list[dict[str, str]]) -> tuple[list
     return keep, held, list(dict.fromkeys(applied))
 
 
+_ENV_REASON_RE = re.compile(
+    r"\b(?:NOT_RUN_ON_BASE|BASE_UNCOMPILABLE|BASE_FAILS_DIFFERENTLY|FLAKY|SKIP|UNVETTED|"
+    r"NOT_RUN|RECORDER_FAILED|BASE_FAILED|NONDETERMINISTIC|FIX_NOT_RUN|FIX_FLAKY|"
+    r"INFRA_ERROR|UNPROVABLE_DYNAMICALLY)\b"
+)
+_TEST_REASON_SNIPPETS = ("entry_point missing", "repro_cmd missing", "no mechanical verdict", "fix_check=STRICTLY_WEAK")
+
+
+def disposition_for(row: dict[str, Any], reasons: list[str] | None = None) -> str:
+    """Deterministic defect | environment | test classification for a kept, dropped, or held row."""
+    fix_check = str(row.get("fix_check") or "").upper()
+    decision = str(row.get("decision") or "").upper()
+    if not reasons and fix_check != Verdict.STRICTLY_WEAK.value and decision != Verdict.DROP.value and (
+        decision == Verdict.KEEP.value or "mechanical_verdict" in row
+    ):
+        return "defect"
+    explicit = row.get("disposition")
+    if _in(explicit, DISPOSITIONS):
+        return str(explicit)
+    reason_code = str(row.get("reason_code") or "").upper()
+    joined_reasons = " ".join(str(r) for r in (reasons or ()))
+    if (decision == Verdict.DROP.value and reason_code == "WRONG_ASSERTION") or fix_check == Verdict.STRICTLY_WEAK.value:
+        return "test"
+    if any(tok in joined_reasons for tok in _TEST_REASON_SNIPPETS):
+        return "test"
+    if _ENV_REASON_RE.search(joined_reasons):
+        return "environment"
+    return "test"
+
+
 def _norm(text: str) -> str:
     return " ".join(text.split())
 
 
 def drop_corpus(context: dict[str, Any], test_source: str) -> dict[str, str]:
     """Where each DROP reason code may quote from, built from the skeptic's own request."""
-    pr: dict[str, Any] = context["pr"] if isinstance(context.get("pr"), dict) else {}
     callers = "\n".join(str(c.get("source", "")) + " " + str(c.get("permission_checks", ""))
                         for c in context.get("callers", []) if isinstance(c, dict))
     diff = str(context.get("diff_production_code", ""))
     return {
-        "INTENDED": "\n".join([str(pr.get("title", "")), str(pr.get("description", "")), diff,
-                               str(context.get("pr_tests_diff", ""))]),
+        "INTENDED": "\n".join([diff, str(context.get("pr_tests_diff", ""))]),
         "UNREACHABLE": diff + "\n" + callers,
         "WRONG_ASSERTION": test_source,
     }

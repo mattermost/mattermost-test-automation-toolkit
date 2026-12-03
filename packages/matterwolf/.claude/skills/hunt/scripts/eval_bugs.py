@@ -96,8 +96,14 @@ import time
 from pathlib import Path
 from typing import Any
 
+EVAL_DIR = Path(__file__).resolve().parents[4] / "eval"
+if str(EVAL_DIR) not in sys.path:
+    sys.path.insert(0, str(EVAL_DIR))
+
 import build_requests
 import ctx
+import diff_mode
+import hunt
 import ledger
 import lessons
 import old_tests
@@ -263,25 +269,6 @@ def dispatch(cmd: str, request: Path) -> None:
         raise InfraError(f"dispatch failed for {request} (exit {p.returncode}): {(p.stdout + p.stderr)[-800:]}")
 
 
-def _attempt(hdir: Path, state: dict[str, Any], tag: str, row: dict[str, Any]) -> None:
-    row["run"] = run.cmd_run(hdir, state, tag)
-    row["base"] = run.cmd_base(hdir, state, tag)
-
-
-def _repair(num: int, hdir: Path, tag: str, err: run.CompileError, dispatch_cmd: str) -> None:
-    """SKILL.md step 4's one repair round: what run.py main() writes on COMPILE_ERROR, then build_requests.py repair, then
-    one dispatch of the repair request. The old response goes away first so a dispatch that writes nothing fails."""
-    (hdir / f"compile_{tag}.log").write_text(str(err))
-    build_requests.main(str(num), "repair", tag)  # keeps the old response as response.prev.json
-    response = hdir / tag / "response.json"
-    response.unlink()
-    try:
-        dispatch(dispatch_cmd, hdir / tag / "request.repair.json")
-    except (InfraError, subprocess.TimeoutExpired):
-        response.write_text((hdir / tag / "response.prev.json").read_text())  # the first response stays the record
-        raise
-
-
 def fix_verdict(statuses: list[str], gone: bool, msg: str) -> str:
     """STRONG: passes every run on the fix, so it catches what the fix removed. STRICTLY_WEAK: fails every run on the
     fix, so its expectation is not the bug the fix removed (a wrong oracle, an intended change, or a second bug the fix
@@ -381,8 +368,8 @@ def cmd_fix_diff(hdir: Path, state: dict[str, Any], wt_fix: Path) -> dict[str, s
 
             def _two_passes(wt_side: Path, placed: list[Path], p1: str, p2: str,
                             uk: str = u_key, tdir: Path = td) -> tuple[Any, Any, Any, Any, Any, Any]:
-                o1, r1, e1, gone, _ = run._diff_unit_pass(wt_side, state, "D", [(uk, placed)], tdir, p1, base=True)
-                o2, r2, e2, gone2, _ = run._diff_unit_pass(wt_side, state, "D", [(uk, placed)], tdir, p2, base=True)
+                o1, r1, e1, gone, _ = diff_mode._diff_unit_pass(wt_side, state, "D", [(uk, placed)], tdir, p1, base=True)
+                o2, r2, e2, gone2, _ = diff_mode._diff_unit_pass(wt_side, state, "D", [(uk, placed)], tdir, p2, base=True)
                 return o1, o2, r1, r2, e1 | e2, gone | gone2
 
             try:
@@ -403,7 +390,7 @@ def cmd_fix_diff(hdir: Path, state: dict[str, Any], wt_fix: Path) -> dict[str, s
                 run.unplace(fix_placed)
                 run.unplace(base_placed)
         for ident in idents:
-            rkey = (u_key, run.record_name(ident))
+            rkey = (u_key, diff_mode.record_name(ident))
             orig_examples = (examples_doc.get(ident) or {}).get("examples", []) if isinstance(examples_doc.get(ident), dict) else []
             if ident in fix_gone or u_key in fix_errors:
                 out[ident] = Verdict.FIX_INCOMPATIBLE
@@ -418,8 +405,8 @@ def cmd_fix_diff(hdir: Path, state: dict[str, Any], wt_fix: Path) -> dict[str, s
             else:  # like cmd_diff: only records each side reproduces in two runs count
                 fix1, fix2 = fix_recs.get(rkey, {}), fix_recs2.get(rkey, {})
                 base1, base2 = base_recs.get(rkey, {}), base_recs2.get(rkey, {})
-                fix_stable = run.stable_indices(fix1, fix2)
-                base_stable = run.stable_indices(base1, base2)
+                fix_stable = diff_mode.stable_indices(fix1, fix2)
+                base_stable = diff_mode.stable_indices(base1, base2)
                 if not fix_stable or not base_stable:
                     out[ident] = Verdict.FIX_NOT_RUN
                     continue
@@ -427,7 +414,7 @@ def cmd_fix_diff(hdir: Path, state: dict[str, Any], wt_fix: Path) -> dict[str, s
 
                 def _rec_val(rec: dict[str, Any] | None) -> Any:
                     if rec is None:
-                        return run.NO_RECORD
+                        return diff_mode.NO_RECORD
                     return {"panic": rec["panic"]} if "panic" in rec else rec.get("output")
 
                 orig_diff: set[int] = set()
@@ -437,18 +424,19 @@ def cmd_fix_diff(hdir: Path, state: dict[str, Any], wt_fix: Path) -> dict[str, s
                     raw_i = ex.get("i")
                     if not isinstance(raw_i, int) or isinstance(raw_i, bool):
                         continue
-                    if not (run._json_eq(fix1.get(raw_i), fix2.get(raw_i)) and run._json_eq(base1.get(raw_i), base2.get(raw_i))):
+                    if not (diff_mode._json_eq(fix1.get(raw_i), fix2.get(raw_i))
+                            and diff_mode._json_eq(base1.get(raw_i), base2.get(raw_i))):
                         continue
-                    if "base" in ex and not run._json_eq(_rec_val(base1.get(raw_i)), ex["base"]):
+                    if "base" in ex and not diff_mode._json_eq(_rec_val(base1.get(raw_i)), ex["base"]):
                         continue
                     if "input" in ex:
-                        if raw_i in base1 and ("input" not in base1[raw_i] or not run._json_eq(base1[raw_i]["input"], ex.get("base_input", ex["input"]))):
+                        if raw_i in base1 and ("input" not in base1[raw_i] or not diff_mode._json_eq(base1[raw_i]["input"], ex.get("base_input", ex["input"]))):
                             continue
-                        if raw_i in fix1 and ("input" not in fix1[raw_i] or not run._json_eq(fix1[raw_i]["input"], ex["input"])):
+                        if raw_i in fix1 and ("input" not in fix1[raw_i] or not diff_mode._json_eq(fix1[raw_i]["input"], ex["input"])):
                             continue
-                        if raw_i not in fix1 and raw_i not in base1 and ex.get("base") != run.NO_RECORD:
+                        if raw_i not in fix1 and raw_i not in base1 and ex.get("base") != diff_mode.NO_RECORD:
                             continue
-                    elif raw_i not in keep and not (raw_i in base1 or raw_i in fix1 or ex.get("base") == run.NO_RECORD):
+                    elif raw_i not in keep and not (raw_i in base1 or raw_i in fix1 or ex.get("base") == diff_mode.NO_RECORD):
                         continue
                     orig_diff.add(raw_i)
                 extra_idx = {idx for idx in orig_diff if idx not in keep and (idx in fix1 or idx in base1)}
@@ -456,7 +444,7 @@ def cmd_fix_diff(hdir: Path, state: dict[str, Any], wt_fix: Path) -> dict[str, s
                 base_side = {i: r for i, r in base1.items() if i in (keep | extra_idx)}
                 if not orig_diff:
                     out[ident] = Verdict.FIX_NOT_RUN
-                elif run.diff_records(fix_side, base_side):
+                elif diff_mode.diff_records(fix_side, base_side):
                     out[ident] = Verdict.STRICTLY_WEAK
                 else:
                     out[ident] = Verdict.STRONG
@@ -468,28 +456,6 @@ def _mark_fix_not_run(row: dict[str, Any], tests: list[str], reason: str) -> Non
     if tests:
         row["fix"] = dict.fromkeys(tests, Verdict.FIX_NOT_RUN)
     row["fix_reason"] = reason
-
-
-def _run_with_repair(num: int, hdir: Path, tag: str, row: dict[str, Any], dispatch_cmd: str | None,
-                     fn: Any, *, compile_pop: tuple[str, ...], infra_pop: tuple[str, ...]) -> None:
-    try:
-        try:
-            fn()
-        except run.CompileError as err:
-            if not dispatch_cmd:
-                raise
-            row.pop(compile_pop[0], None)
-            row["repaired"] = True
-            _repair(num, hdir, tag, err, dispatch_cmd)
-            fn()
-    except run.CompileError as err:
-        for k in compile_pop:
-            row.pop(k, None)
-        row["compile_error"] = str(err)[-400:]
-    except InfraError as err:
-        for k in infra_pop:
-            row.pop(k, None)
-        row["error"] = str(err)[-400:]
 
 
 def _attach_tag_telemetry(row: dict[str, Any], hdir: Path, tag: str) -> dict[str, Any]:
@@ -505,14 +471,9 @@ def _attach_tag_telemetry(row: dict[str, Any], hdir: Path, tag: str) -> dict[str
     return row
 
 
-def hunt_tag(num: int, hdir: Path, state: dict[str, Any], tag: str, batch: int, dispatch_cmd: str | None,
-             wt_fix: Path | None = None, fix_not_run: str | None = None) -> dict[str, Any]:
-    """One hunter's run and base tables, plus the fix table when the entry has a fix commit. Its own failures stay on
-    its row: a compile error is a miss (as in a real hunt that exhausted its repair round), an InfraError loses only
-    this hunter (and an InfraError on the fix commit only the fix table)."""
-    row: dict[str, Any] = {"batch": batch, "hunter": tag}
-    _run_with_repair(num, hdir, tag, row, dispatch_cmd, lambda: _attempt(hdir, state, tag, row),
-                     compile_pop=("run", "base"), infra_pop=("base",))
+def _finalize_tag_row(hdir: Path, state: dict[str, Any], tag: str, batch: int, tag_res: dict[str, Any],
+                      wt_fix: Path | None = None, fix_not_run: str | None = None) -> dict[str, Any]:
+    row: dict[str, Any] = {"batch": batch, "hunter": tag, **tag_res}
     if wt_fix is not None and "base" in row:
         try:
             row["fix"] = cmd_fix(hdir, state, tag, wt_fix)
@@ -523,13 +484,46 @@ def hunt_tag(num: int, hdir: Path, state: dict[str, Any], tag: str, batch: int, 
     return _attach_tag_telemetry(row, hdir, tag)
 
 
+def hunt_tag(num: int, hdir: Path, state: dict[str, Any], tag: str, batch: int, dispatch_cmd: str | None,
+             wt_fix: Path | None = None, fix_not_run: str | None = None) -> dict[str, Any]:
+    """One hunter's run and base tables via hunt.run_entry_pipeline, plus the fix table when a fix commit exists."""
+    pipe = hunt.run_entry_pipeline(
+        str(num), hdir, state, modes=(tag,), dispatch_cmd=dispatch_cmd,
+        in_process=True, pre_recorded=(dispatch_cmd is None), vet=False, cover=False,
+        write_report=False, isolate_errors=True,
+    )
+    tag_res = pipe["tag_results"].get(tag, {})
+    return _finalize_tag_row(hdir, state, tag, batch, tag_res, wt_fix, fix_not_run)
+
+
 def hunt_diff(num: int, hdir: Path, state: dict[str, Any], batch: int, dispatch_cmd: str | None,
               wt_fix: Path | None = None, fix_not_run: str | None = None) -> dict[str, Any]:
-    """Mode D differential recorders for one batch, with the same 1-round repair and per-hunter isolation. With a fix
-    commit, every DIFF test is also run on it (cmd_fix_diff)."""
+    """Mode D differential recorders for one batch, with 1-round repair and per-hunter isolation."""
     row: dict[str, Any] = {"batch": batch, "hunter": "D"}
-    _run_with_repair(num, hdir, "D", row, dispatch_cmd, lambda: row.__setitem__("diff", run.cmd_diff(hdir, state, "D")),
-                     compile_pop=("diff",), infra_pop=("diff",))
+    try:
+        try:
+            row["diff"] = diff_mode.cmd_diff(hdir, state, "D")
+        except run.CompileError as err:
+            if not dispatch_cmd:
+                raise
+            row.pop("diff", None)
+            row["repaired"] = True
+            (hdir / "compile_D.log").write_text(str(err))
+            build_requests.main(str(num), "repair", "D")
+            response = hdir / "D" / "response.json"
+            response.unlink()
+            try:
+                dispatch(dispatch_cmd, hdir / "D" / "request.repair.json")
+            except (InfraError, subprocess.TimeoutExpired):
+                response.write_text((hdir / "D" / "response.prev.json").read_text())
+                raise
+            row["diff"] = diff_mode.cmd_diff(hdir, state, "D")
+    except run.CompileError as err:
+        row.pop("diff", None)
+        row["compile_error"] = str(err)[-400:]
+    except InfraError as err:
+        row.pop("diff", None)
+        row["error"] = str(err)[-400:]
     if "diff" in row:
         if wt_fix is not None:
             try:
@@ -638,12 +632,18 @@ def review_signal(num: int, hdir: Path, state: dict[str, Any], meta: dict[str, A
             dispatch(dispatch_cmd, hdir / "R" / "request.json")
     if not (hdir / "R" / "response.json").exists():
         return {"hunter": "R", "review": {}}
-    row = hunt_tag(num, hdir, state, "R", 1, dispatch_cmd, wt_fix, fix_not_run)
+    pipe = hunt.run_entry_pipeline(
+        str(num), hdir, state, modes=("R",), dispatch_cmd=dispatch_cmd,
+        in_process=True, pre_recorded=True, vet=False, cover=False, write_report=False, isolate_errors=True,
+    )
+    row = _finalize_tag_row(hdir, state, "R", 1, pipe["tag_results"].get("R", {}), wt_fix, fix_not_run)
     if "run" in row:
         row["review_run"] = row.pop("run")
     if "base" in row:
         row["review_base"] = row.pop("base")
-    verdicts = review_threads.compute_verdicts(hdir).get("verdicts", {})
+    verdicts = pipe.get("review")
+    if not isinstance(verdicts, dict):
+        verdicts = review_threads.compute_verdicts(hdir).get("verdicts", {})
     row["review"] = {cid: v.get("verdict", "") for cid, v in verdicts.items() if isinstance(v, dict)}
     return row
 
@@ -691,7 +691,8 @@ def hunt_entry(e: dict[str, Any], num: int, out: Path, dispatch_cmd: str | None,
         state = ctx.build(str(num), batch, prep, meta)
         batches = state["batches"]
         if "hunters" in signals or "diff" in signals or "review" in signals:
-            if e.get("responses") and batch == 1:
+            pre_recorded = bool(e.get("responses") and batch == 1)
+            if pre_recorded:
                 shutil.copytree(e["responses"], hdir, dirs_exist_ok=True)
                 if batches <= 1:
                     for fname in ("vetted.json", "verdict.json", "vet.partial"):
@@ -704,17 +705,23 @@ def hunt_entry(e: dict[str, Any], num: int, out: Path, dispatch_cmd: str | None,
                             rfiles = read_optional_dict(rp).get("files")
                             if isinstance(rfiles, list):
                                 supplied_resp_digests[rtag] = run.fingerprint(rfiles)
-            for sig, what, tags in (("hunters", "hunters", ("A", "B")), ("diff", "diff", ("D",))):
-                if sig not in signals or batches == 0:
-                    continue
-                if not (e.get("responses") and batch == 1) and dispatch_cmd:
-                    build_requests.main(str(num), what)
-                    for tag in tags:
-                        dispatch(dispatch_cmd, hdir / tag / "request.json")
-                for tag in tags:
-                    if (hdir / tag / "response.json").exists():
-                        results.append(hunt_diff(num, hdir, state, batch, dispatch_cmd, wt_fix, fix_not_run)
-                                       if tag == "D" else hunt_tag(num, hdir, state, tag, batch, dispatch_cmd, wt_fix, fix_not_run))
+            if "hunters" in signals and batches > 0:
+                pipe = hunt.run_entry_pipeline(
+                    str(num), hdir, state, modes=("A", "B"), dispatch_cmd=dispatch_cmd,
+                    in_process=True, pre_recorded=pre_recorded, vet=False, cover=False,
+                    write_report=False, isolate_errors=True,
+                )
+                for tag in ("A", "B"):
+                    if tag in pipe["tag_results"]:
+                        results.append(_finalize_tag_row(
+                            hdir, state, tag, batch, pipe["tag_results"][tag], wt_fix, fix_not_run,
+                        ))
+            if "diff" in signals and batches > 0:
+                if not pre_recorded and dispatch_cmd:
+                    diff_mode.build_request(str(num))
+                    dispatch(dispatch_cmd, hdir / "D" / "request.json")
+                if (hdir / "D" / "response.json").exists():
+                    results.append(hunt_diff(num, hdir, state, batch, dispatch_cmd, wt_fix, fix_not_run))
         else:
             batches = 1  # the whole-commit signals need only the state, not one per batch
         batch += 1

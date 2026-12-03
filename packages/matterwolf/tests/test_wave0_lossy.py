@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import ctx
+import diff_mode
 import hunt_common
-import run
 
 BAD = b"\xff\xfe"
 
@@ -23,7 +23,7 @@ def test_load_json_lossy(tmp_path):
 def test_read_records_lossy(tmp_path):
     p = tmp_path / "rec.jsonl"
     p.write_bytes(BAD + b"\n" + b'{"test": "t", "i": 1, "v": "\xff"}\n')
-    assert run.read_records(p) == {"t": {1: {"v": "�"}}}
+    assert diff_mode.read_records(p) == {"t": {1: {"v": "�"}}}
 
 
 def test_test_targets_lossy(tmp_path):

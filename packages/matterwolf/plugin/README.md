@@ -1,15 +1,15 @@
 # MatterWolf
 
-PR diff bug hunter and cheap UI smoke verifier for `mattermost/mattermost` pull requests and release ranges. Reports only findings proven by deterministic Go/Jest execution, differential recorders, or Playwright accessibility assertions.
+PR diff bug hunter and cheap UI smoke verifier for `mattermost/mattermost` pull requests and release ranges. Reports only findings proven by deterministic Go/Jest execution or Playwright accessibility assertions.
 
 ## Commands
 
 Both skills set `disable-model-invocation: true`, so invoke them explicitly:
 
-- **`/matterwolf:hunt <pr_number | base...head> [--batch N | --all-batches] [--mutants]`**
-  Runs multi-mode bug hunting (`A` caller invariants, `B` PR-promise falsifier, optional `D` differential recorders, `R` CodeRabbit claim verifier, and `V` root-cause diagnostics) plus `old_tests.py`, vetting all failures on the merge-base. Separately, `pr_tests.py` runs PR-added or modified Go tests in parallel mode and retests consistent failures in plain mode on the PR head only (without merge-base comparison).
+- **`/matterwolf:hunt <pr_number | base...head> [--first-batch] [--fresh] [--force] [--modes A,B,R] [--no-prompt-cache]`**
+  Runs `hunt.py` over multi-mode bug hunting (`A` caller invariants, `B` PR-promise falsifier, and `R` CodeRabbit claim verifier) plus `old_tests.py`, vetting all failures on the merge-base and recording telemetry + `defect | environment | test` dispositions via `ledger.record()`. Separately, `pr_tests.py` runs PR-added or modified Go tests in parallel mode and retests consistent failures in plain mode on the PR head only. Kept `NEW_PR_BUG` tests can be saved via `hunt.py export <target>`. (Opt-in Mode D differential recorders and `--mutants` live in the toolkit repo under `eval/`.)
 - **`/matterwolf:verify <what to verify> [base_url]`**
-  Drives Chromium against a running Mattermost server (or a PR's published e2e image via `pr_server.py`) using text-only ARIA snapshots.
+  Drives Chromium against a running Mattermost server (or the PR's published base/head e2e images via `pr_server.py`, one at a time) using text-only ARIA snapshots, the bundled `FEATURE_MAP.md`, and `--freeze` (`verify_freeze.mjs`) to emit plain Playwright specs.
 
 ## Prerequisites
 
@@ -17,18 +17,19 @@ Both skills set `disable-model-invocation: true`, so invoke them explicitly:
 - **`git`** and authenticated **`gh` CLI** (`gh auth status`)
 - **Go toolchain** matching `mattermost/mattermost` (for Go PRs)
 - **Node.js & `npm`** (for webapp Jest PRs and `/matterwolf:verify` UI plans)
-- **Docker or local PostgreSQL + Redis** (for stateful Go `Setup(t)` tests and `pr_server.py`)
+- **Docker** (with `matterwolf-sandbox:local` built from `packages/matterwolf/Dockerfile.sandbox` for `--network=none` PR test execution, plus Postgres/Redis containers or local services for `Setup(t)` tests and `pr_server.py`)
 - **Playwright** (optional, for `/matterwolf:verify` UI plans via `mattermost/e2e-tests/playwright` or `NODE_PATH`)
 - Local `mattermost/mattermost` checkout or `HUNT_REPO` (defaults to `mattermost/mattermost`, cached/cloned under `HUNT_SCRATCH`)
 
 ## Cost Controls & Environment Variables
 
-By default, unattended hunters and Mode V run on **Sonnet**, Mode D is opt-in, the skeptic runs on **Opus** (capped at 1 mechanical escalation per hunt), and every hunt enforces an **$8 USD cap** (`HUNT_BUDGET_USD`).
+By default, unattended hunters run on **Sonnet**, the skeptic runs on **Opus** (capped at 1 mechanical escalation per hunt), and every hunt enforces an **$8 USD cap** (`HUNT_BUDGET_USD`).
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `HUNT_SCRATCH` | Clones, worktrees, state, `telemetry.jsonl`, `hunt_ledger.jsonl` | `<tmp>/hunt` |
-| `HUNT_STATE_DIR` | Writable overlay for `lessons.jsonl` additions/retirements | `CLAUDE_PLUGIN_DATA` or `~/.local/state/matterwolf` (when read-only) |
+| `HUNT_SCRATCH` | Clones, worktrees, sockets, state, `telemetry.jsonl`, `hunt_ledger.jsonl` | `<tmp>/hunt` |
+| `HUNT_STATE_DIR` | Writable overlay for `lessons.jsonl` additions | `CLAUDE_PLUGIN_DATA` or `~/.local/state/matterwolf` (when read-only) |
+| `HUNT_SANDBOX_IMAGE` | Docker image for `--network=none` PR test execution | `matterwolf-sandbox:local` |
 | `HUNT_BUDGET_USD` | Max model spend per hunt | `8` |
 | `HUNT_FUZZ_TIME` | Per-target `go test -fuzztime` budget (`HUNT_FUZZ=0` disables) | `60s` |
 | `ENABLE_FULLY_PARALLEL_TESTS` | Bypass host Postgres pool lock when set to `true` | unset |
@@ -36,4 +37,4 @@ By default, unattended hunters and Mode V run on **Sonnet**, Mode D is opt-in, t
 
 ## Security Notice
 
-`/matterwolf:hunt` checks out PR head commits and executes `go test` and `npm ci` (including lifecycle scripts) on that code. Only hunt PRs you trust, or run inside an isolated container/VM.
+`/matterwolf:hunt` runs `npm ci --ignore-scripts`, scrubs host tokens and credentials (`GITHUB_TOKEN`, `GH_TOKEN`, `ANTHROPIC_API_KEY`, `AWS_*`, `SSH_*`) from test environments (`sanitized_env()`), and executes untrusted PR Go, Jest, and fuzz tests inside a `--network=none` Docker container (`matterwolf-sandbox:local`, with Postgres/Redis exposed only via mounted Unix sockets). Even with container isolation, prefer hunting PRs inside a dedicated runner or VM (`HUNT_ALLOW_UNSANDBOXED=1` opts out only for trusted local development).

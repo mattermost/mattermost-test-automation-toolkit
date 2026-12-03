@@ -30,12 +30,13 @@ if not sys.pycache_prefix:
 import fcntl
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import build_requests
@@ -46,6 +47,7 @@ from hunt_common import (
     SCHEMA_VERSION,
     SKILL_DIR,
     InfraError,
+    docker_usable,
     git,
     git_cmd,
     hunt_dir,
@@ -55,6 +57,8 @@ from hunt_common import (
     parse_range,
     read_optional_dict,
     require_disk,
+    sandbox_run,
+    sandbox_socket_dir,
     scratch,
     sh,
     worktree_paths,
@@ -153,10 +157,12 @@ def go_work(wt: Path) -> None:
             sh(["go", "work", "init", *mods], wt)
 
 
-def docker_usable() -> bool:
-    if not shutil.which("docker"):
-        return False
-    return sh(["docker", "info", "--format", "{{.ServerVersion}}"], Path("."), check=False).returncode == 0
+def _ensure_socket_dir() -> str:
+    sock_dir = sandbox_socket_dir()
+    sock_dir.mkdir(parents=True, exist_ok=True)
+    with suppress(OSError):
+        os.chmod(sock_dir, 0o777)
+    return os.path.realpath(sock_dir)
 
 
 def _container_running(name: str) -> bool | None:
@@ -165,13 +171,30 @@ def _container_running(name: str) -> bool | None:
     return None if p.returncode != 0 else p.stdout.strip() == "true"
 
 
-def _ensure_container(name: str, run_args: list[str]) -> None:
+def _container_has_mount(name: str, host_real: str, container_dst: str) -> bool:
+    p = sh(["docker", "inspect", "-f", "{{range .Mounts}}{{.Source}}:{{.Destination}}\n{{end}}", name],
+           Path("."), check=False)
+    if p.returncode != 0:
+        return False
+    for line in p.stdout.splitlines():
+        if ":" not in line:
+            continue
+        src, dst = line.rsplit(":", 1)
+        if dst.strip() == container_dst and os.path.realpath(src.strip()) == host_real:
+            return True
+    return False
+
+
+def _ensure_container(name: str, run_args: list[str], *, required_mount: tuple[str, str] | None = None) -> None:
     lock_file = scratch() / f"{name}.lock"
     lock_file.parent.mkdir(parents=True, exist_ok=True)
     with lock_file.open("w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             state = _container_running(name)
+            if state is not None and required_mount is not None and not _container_has_mount(name, *required_mount):
+                sh(["docker", "rm", "-f", name], Path("."))
+                state = None
             if state is None:
                 sh(["docker", "run", "-d", "--name", name, *run_args], Path("."))
             elif not state:
@@ -192,14 +215,24 @@ def _wait_until(probe: Callable[[], bool], timeout: float, interval: float = 0.5
 
 
 def _docker_services() -> None:
-    """Postgres and Redis in containers on fixed loopback ports, with the role and database the Mattermost tests use.
+    """Postgres and Redis in containers on fixed loopback ports and shared Unix sockets under /var/run/hunt.
 
     Parallel hunts share this server but not test data: each Mattermost test package creates its own randomly named
     database (server/channels/store/storetest/settings.go, `"db" + model.NewId()`). What they do share is the
-    connection limit, so the container raises max_connections from Postgres's default of 100 to PG_MAX_CONNECTIONS.
-    The setting applies when the container is created; remove an older hunt-pg container to pick it up."""
-    _ensure_container(PG_CONTAINER, ["-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-p", "127.0.0.1:5432:5432", PG_IMAGE,
-                                     "-c", f"max_connections={PG_MAX_CONNECTIONS}"])
+    connection limit, so the container raises max_connections from Postgres's default of 100 to PG_MAX_CONNECTIONS."""
+    real_sock = _ensure_socket_dir()
+    _ensure_container(
+        PG_CONTAINER,
+        [
+            "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
+            "-p", "127.0.0.1:5432:5432",
+            "-v", f"{real_sock}:/var/run/hunt:rw",
+            PG_IMAGE,
+            "-c", f"max_connections={PG_MAX_CONNECTIONS}",
+            "-c", "unix_socket_directories=/var/run/hunt",
+        ],
+        required_mount=(real_sock, "/var/run/hunt"),
+    )
     if not _wait_until(
         lambda: sh(["docker", "exec", PG_CONTAINER, "pg_isready", "-h", "localhost", "-U", "postgres", "-q"],
                    Path("."), check=False).returncode == 0,
@@ -212,7 +245,17 @@ def _docker_services() -> None:
     if sh([*psql, "-tAc", "SELECT 1 FROM pg_database WHERE datname='mattermost_test'"], Path("."),
           check=False).stdout.strip() != "1":
         sh([*psql, "-qc", "CREATE DATABASE mattermost_test OWNER mmuser"], Path("."))
-    _ensure_container(REDIS_CONTAINER, ["-p", "127.0.0.1:6379:6379", REDIS_IMAGE])
+    _ensure_container(
+        REDIS_CONTAINER,
+        [
+            "-p", "127.0.0.1:6379:6379",
+            "-v", f"{real_sock}:/var/run/hunt:rw",
+            REDIS_IMAGE,
+            "--unixsocket", "/var/run/hunt/redis.sock",
+            "--unixsocketperm", "777",
+        ],
+        required_mount=(real_sock, "/var/run/hunt"),
+    )
     if not _wait_until(
         lambda: sh(["docker", "exec", REDIS_CONTAINER, "redis-cli", "ping"],
                    Path("."), check=False).stdout.strip() == "PONG",
@@ -232,9 +275,19 @@ def services_up() -> None:
         sh(["bash", str(SKILL_DIR / "scripts" / "start_pg.sh")], SKILL_DIR, timeout=300)
     if sh(["pg_isready", "-h", "localhost"], Path("."), check=False).returncode != 0:
         raise InfraError("Postgres not reachable on localhost:5432 (scripts/start_pg.sh did not bring it up)")
+    real_sock = _ensure_socket_dir()
+    pg_sock_dst = Path(real_sock) / ".s.PGSQL.5432"
+    if not pg_sock_dst.exists():
+        for cand in (Path("/tmp/.s.PGSQL.5432"), Path("/var/run/postgresql/.s.PGSQL.5432")):
+            if cand.exists():
+                with suppress(OSError):
+                    os.link(cand, pg_sock_dst)
+                if pg_sock_dst.exists():
+                    break
     if sh(["redis-cli", "ping"], Path("."), check=False).stdout.strip() != "PONG":
-        sh(["redis-server", "--daemonize", "yes", "--port", "6379", "--save", "", "--appendonly", "no",
-            "--dir", str(scratch())], Path("."))
+        sh(["redis-server", "--daemonize", "yes", "--port", "6379",
+            "--unixsocket", f"{real_sock}/redis.sock", "--unixsocketperm", "777",
+            "--save", "", "--appendonly", "no", "--dir", str(scratch())], Path("."))
         if not _wait_until(
             lambda: sh(["redis-cli", "ping"], Path("."), check=False).stdout.strip() == "PONG",
             timeout=15.0,
@@ -243,15 +296,21 @@ def services_up() -> None:
 
 
 def npm_ci_for_lock(webapp: Path) -> None:
-    """`npm ci` unless node_modules was installed from this exact package-lock.json (a stamp records its hash)."""
+    """`npm ci --ignore-scripts` unless node_modules was installed from this exact package-lock.json."""
     lock = webapp / "package-lock.json"
     digest = hashlib.sha256(lock.read_bytes()).hexdigest() if lock.exists() else "no-lock"
+    expected = f"ignore-scripts:{digest}"
     stamp = webapp / "node_modules" / ".hunt-lock-sha256"
-    if stamp.exists() and stamp.read_text().strip() == digest:
+    if stamp.exists() and stamp.read_text().strip() == expected:
         return
-    sh(["npm", "ci", "--prefer-offline", "--no-audit", "--no-fund"], webapp, timeout=3600, env=node_env())
+    sh(["npm", "ci", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"], webapp, timeout=3600,
+       env=node_env())
+    # --ignore-scripts skips postinstall's patch-package; unpatched react-intl etc. would change test outcomes.
+    # Apply the patches (file edits only) inside the no-network sandbox, never on the host.
+    if (webapp / "patches").is_dir() and (webapp / "node_modules" / ".bin" / "patch-package").exists():
+        sandbox_run(["node_modules/.bin/patch-package"], webapp, rw_paths=[webapp], timeout=600)
     stamp.parent.mkdir(exist_ok=True)
-    stamp.write_text(digest)
+    stamp.write_text(expected)
 
 
 def webapp_deps(wt: Path, wt_base: Path, mb: str, head: str) -> None:

@@ -31,7 +31,7 @@ import reliability
 import review_threads
 import run
 import trusted
-from conftest import JESTDEPS, SKILL, _git, make_hunt, make_repo, needs_jest
+from conftest import EVAL_DIR, JESTDEPS, SKILL, _git, make_hunt, make_repo, needs_jest
 
 
 @pytest.fixture(autouse=True)
@@ -150,11 +150,9 @@ def test_mode_a_empty_response_prints_nudge_and_retry_builds_request(tmp_path, m
 def test_skill_and_mode_d_cover_normalization_blind_spot_and_three_tier_verdict():
     skill_md = (SKILL / "SKILL.md").read_text()
     for phrase in ("Bug Proven", "Regression, needs review", "Partial or Unverified Coverage", "High-Confidence Clean",
-                   "normalization-equivalent", "--all-batches", "build_requests.py <pr> review",
-                   "review_threads.py verdicts", 'base_verdict == "PRE_EXISTING"'):
+                   "--first-batch", "PRE_EXISTING"):
         assert phrase in skill_md, f"missing {phrase!r} in SKILL.md"
-    assert "Pre-Existing Bug" in skill_md
-    mode_d = (SKILL / "prompts/mode_d.md").read_text()
+    mode_d = (EVAL_DIR / "prompts/mode_d.md").read_text()
     assert "sparse/partial patches" in mode_d
 
 

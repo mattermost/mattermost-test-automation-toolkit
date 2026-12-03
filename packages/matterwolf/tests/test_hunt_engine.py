@@ -17,8 +17,10 @@ from pathlib import Path
 
 import build_requests
 import ctx
+import diff_mode
 import hunt_common
 import lessons
+import mutants
 import old_tests
 import prefilter
 import prepare
@@ -82,7 +84,7 @@ def test_pr_tests_diff_shows_the_prs_own_test_additions_with_head_line_numbers(t
         assert head[int(n) - 1] == text  # line numbers point at the head file, so hunters can cite file:line
     assert "Clamp(5, 0, 10)" in added
     # Planters never see tests; hunters do, and the prompt tells Mode A how to use them.
-    assert "pr_tests_diff" not in build_requests.mutant_user(c)
+    assert "pr_tests_diff" not in mutants.mutant_user(c)
     monkeypatch.setenv("HUNT_TRUSTED_REF", trusted.WORKTREE)
     assert "lifted:" in build_requests.hunter_system("A", state, c)
 
@@ -288,8 +290,8 @@ def test_strategy_prompt_goes_to_first_pass_hunters_only(tmp_path, monkeypatch):
         assert "S1 Sibling guards" in json.loads((hdir / mode / "request.json").read_text())["system"]
     c = json.loads((hdir / "ctx.json").read_text())
     assert "S1 Sibling guards" not in build_requests.hunter_system("A", state, c)  # strengthen and repair rounds
-    assert "S1 Sibling guards" not in build_requests.mutant_system(state, 3, "M1, M2, M3")
-    assert not {"neighbors_same_file", "changed_functions_base_source"} & set(build_requests.mutant_user(c))
+    assert "S1 Sibling guards" not in mutants.mutant_system(state, 3, "M1, M2, M3")
+    assert not {"neighbors_same_file", "changed_functions_base_source"} & set(mutants.mutant_user(c))
 
 
 # ------------------------------------------------------------------ fixture 1: known Go bug
@@ -368,7 +370,7 @@ def test_jest_runs_a_platform_package_test_under_the_channels_config(tmp_path):
 def test_clean_control_has_no_findings_and_mutants_are_scored(tmp_path):
     hdir, state = make_hunt(tmp_path, "clean")
     assert set(run.cmd_run(hdir, state, "A").values()) == {"PASS"}
-    v = {m["id"]: m for m in run.cmd_mutants(hdir, state, "A")}
+    v = {m["id"]: m for m in mutants.cmd_mutants(hdir, state, "A")}
     assert v["M1"]["verdict"] == "KILLED" and v["M1"]["killers"] == ["calc::TestHuntA_PercentZeroTotal"]
     assert v["M2"]["verdict"] == "NEEDS_REGENERATION" and "totl" in v["M2"]["detail"]
     assert v["M3"]["verdict"] == "SURVIVED"
@@ -383,19 +385,19 @@ def test_regenerated_mutant_replaces_broken_one(tmp_path):
     (hdir / "R_M2" / "response.json").write_text(json.dumps({"mutants": [
         {"id": "M2", "file": "calc/percent.go", "old": "return part * 100 / total", "new": "return part * 10 / total",
          "what_breaks": "off by a factor of ten"}]}))
-    v = {m["id"]: m for m in run.cmd_mutants(hdir, state, "A")}
+    v = {m["id"]: m for m in mutants.cmd_mutants(hdir, state, "A")}
     assert v["M2"]["verdict"] == "KILLED"
 
 
 def test_a_mutant_that_hangs_a_test_is_killed_at_the_baseline_derived_cap(tmp_path, monkeypatch):
     # Without the cap, go test's own 10-minute default decides, once per hanging mutant (PR 40094's app package).
-    monkeypatch.setattr(run, "MUTANT_TIMEOUT_MIN_S", 5)
+    monkeypatch.setattr(mutants, "MUTANT_TIMEOUT_MIN_S", 5)
     hdir, state = make_hunt(tmp_path, "clean")
     (hdir / "M" / "response.json").write_text(json.dumps({"mutants": [
         {"id": "M1", "file": "calc/percent.go", "old": "\t\treturn 0\n", "new": "\t\tfor {\n\t\t}\n",
          "what_breaks": "a zero total loops forever"}]}))
     shutil.rmtree(hdir / "M2")
-    v = {m["id"]: m for m in run.cmd_mutants(hdir, state, "A")}
+    v = {m["id"]: m for m in mutants.cmd_mutants(hdir, state, "A")}
     assert v["M1"]["verdict"] == "KILLED" and v["M1"]["killers"] == ["calc::(package failed)"]
     assert "\t\treturn 0\n" in (Path(state["wt"]) / "calc/percent.go").read_text()  # restored
 
@@ -404,7 +406,7 @@ def test_go_package_runtime_is_read_from_the_summary_line():
     assert run.go_package_runtime("--- PASS: TestX (1.20s)\nPASS\nok  \tgithub.com/x/app\t15.116s\n") == 15.116
     assert run.go_package_runtime("FAIL\tgithub.com/x/app\t2.5s\n") == 2.5
     assert run.go_package_runtime("FAIL\tgithub.com/x/app [build failed]\n") is None
-    assert run.mutant_timeouts(run.Outcome(runtimes={"a": 0.1, "b": 40.0})) == {"a": run.MUTANT_TIMEOUT_MIN_S, "b": 200}
+    assert mutants.mutant_timeouts(run.Outcome(runtimes={"a": 0.1, "b": 40.0})) == {"a": mutants.MUTANT_TIMEOUT_MIN_S, "b": 200}
 
 
 def test_zero_tests_is_infra_error_and_bad_test_is_compile_error(tmp_path):
@@ -433,7 +435,7 @@ def test_pr_own_tests_score_mutants(tmp_path):
     (hdir / "M").mkdir()
     (hdir / "M" / "response.json").write_text(json.dumps({"mutants": [
         {"id": "M1", "file": "calc/calc.go", "old": "return v\n", "new": "return v + 1\n", "what_breaks": "shifts values"}]}))
-    v = run.cmd_mutants(hdir, state, "PR")
+    v = mutants.cmd_mutants(hdir, state, "PR")
     assert v[0]["verdict"] == "KILLED" and v[0]["killers"] == ["calc::TestClampMiddle"]
 
 
@@ -547,11 +549,12 @@ def test_strengthen_request_carries_unreached_lines_only_when_cover_ran(tmp_path
     monkeypatch.setenv("HUNT_TRUSTED_REF", trusted.WORKTREE)
     hdir, _ = make_hunt(tmp_path, "clean")
     monkeypatch.setattr(build_requests, "hunt_dir", lambda pr: hdir)
-    build_requests.main("1", "strengthen", "M3")
+    monkeypatch.setattr(mutants, "hunt_dir", lambda pr: hdir)
+    mutants.build_strengthen("1", "M3")
     user = json.loads(json.loads((hdir / "A2" / "request.json").read_text())["user"])
     assert "unreached_changed_lines" not in user and user["surviving_faults"]
     (hdir / "run_A.coverage.json").write_text(json.dumps({"tests": {}, "unreached": {"calc/percent.go": [12]}}))
-    build_requests.main("1", "strengthen", "M3")
+    mutants.build_strengthen("1", "M3")
     req = json.loads((hdir / "A2" / "request.json").read_text())
     assert json.loads(req["user"])["unreached_changed_lines"] == {"calc/percent.go": [12]}
     assert "Reaching a line is not enough" in req["system"]
@@ -571,7 +574,7 @@ def test_a_vacuous_test_kills_no_mutant_but_a_vacuous_head_failure_is_kept(tmp_p
     cov = {"tests": {"calc::TestHuntA_PercentZeroTotal": {"verdict": "VACUOUS", "hit": {}, "head": "PASS"}},
            "reached": 0, "executable": 0, "unreached": {}}
     (hdir / "run_A.coverage.json").write_text(json.dumps(cov))
-    v = {m["id"]: m for m in run.cmd_mutants(hdir, state, "A")}
+    v = {m["id"]: m for m in mutants.cmd_mutants(hdir, state, "A")}
     assert v["M1"]["verdict"] == "SURVIVED"  # its only killer reached no changed line
     cov["tests"]["calc::TestHuntA_PercentZeroTotal"]["head"] = "FAIL_3_OF_3"
     (hdir / "run_A.coverage.json").write_text(json.dumps(cov))
@@ -664,9 +667,9 @@ def test_real_lessons_are_injected_into_hunter_prompts_only(monkeypatch):
     system = build_requests.hunter_system("A", state, c)
     assert "Setup(t) stale client config" in system and "JSDOM" not in system
     assert "{lang_rules}" not in system and "{lessons}" not in system
-    m = build_requests.mutant_user(c)
+    m = mutants.mutant_user(c)
     assert set(m) == {"pr_title", "diff_production_code", "changed_files_head_source"}  # planters never see tests
-    assert "Setup(t)" not in build_requests.mutant_system(state, 3, "M1, M2, M3")
+    assert "Setup(t)" not in mutants.mutant_system(state, 3, "M1, M2, M3")
 
 
 # ------------------------------------------------------------------ trusted base-branch rules
@@ -756,7 +759,7 @@ def test_reliability_rules_go_to_mode_a_only(monkeypatch):
     state = {"targets": [{"lang": "go", "dir": "server/channels/app/platform"}]}
     assert "R03 ClientConfig hash compatibility" in build_requests.hunter_system("A", state, c)
     assert "R03" not in build_requests.hunter_system("B", state, c)
-    assert "R03" not in build_requests.mutant_system(state, 3, "M1, M2, M3")
+    assert "R03" not in mutants.mutant_system(state, 3, "M1, M2, M3")
     with pytest.raises(ValueError, match="missing"):
         reliability.parse("## R01 Broken\npaths: x\n")
 
@@ -1267,7 +1270,7 @@ def test_mutant_that_only_breaks_package_teardown_is_killed(tmp_path):
     (hdir / "M" / "response.json").write_text(json.dumps({"mutants": [
         {"id": "M1", "file": "calc/percent.go", "old": "\t\treturn 0\n", "new": "\t\treturn 1\n", "what_breaks": "zero total"}]}))
     (hdir / "M2" / "response.json").unlink()
-    v = run.cmd_mutants(hdir, state, "A")
+    v = mutants.cmd_mutants(hdir, state, "A")
     assert v[0]["verdict"] == "KILLED" and v[0]["killers"] == ["calc::(package failed)"], v
 
 
@@ -1324,7 +1327,7 @@ def test_empty_hunter_response_and_pr_without_tests_are_not_infra_errors(tmp_pat
     (hdir / "B" / "response.json").write_text(json.dumps({"files": []}))
     assert run.cmd_run(hdir, state, "B") == {}
     state["own_tests"] = {"go": [], "go_by_dir": {}, "jest": []}
-    v = run.cmd_mutants(hdir, state, "PR")
+    v = mutants.cmd_mutants(hdir, state, "PR")
     assert {m["verdict"] for m in v} == {"SURVIVED"} and v[0]["detail"] == "no tests to score"
 
 
@@ -1379,8 +1382,9 @@ def test_regen_and_repair_requests(tmp_path, monkeypatch):
     monkeypatch.setenv("HUNT_TRUSTED_REF", trusted.WORKTREE)
     hdir, state = make_hunt(tmp_path, "clean")
     monkeypatch.setattr(build_requests, "hunt_dir", lambda pr: hdir)
-    run.cmd_mutants(hdir, state, "A")  # writes mutants_A.json, where M2 does not compile
-    build_requests.main("1", "regen", "M2", "A")
+    monkeypatch.setattr(mutants, "hunt_dir", lambda pr: hdir)
+    mutants.cmd_mutants(hdir, state, "A")  # writes mutants_A.json, where M2 does not compile
+    mutants.build_regen("1", "M2", "A")
     req = json.loads((hdir / "R_M2" / "request.json").read_text())
     assert "totl" in req["user"]
     (hdir / "compile_A.log").write_text("calc/hunt_hunta_test.go:3: undefined: Nope")
@@ -1759,10 +1763,11 @@ def test_unapplicable_mutant_goes_back_for_regeneration(tmp_path, monkeypatch):
     (hdir / "M" / "response.json").write_text(json.dumps({"mutants": [
         {"id": "M1", "file": "calc/percent.go", "old": "    return 0", "new": "    return 1", "what_breaks": "spaces"}]}))
     (hdir / "M2" / "response.json").unlink()
-    v = run.cmd_mutants(hdir, state, "A")
+    v = mutants.cmd_mutants(hdir, state, "A")
     assert v[0]["verdict"] == "NEEDS_REGENERATION" and "occurs 0 times" in v[0]["detail"]
     monkeypatch.setattr(build_requests, "hunt_dir", lambda pr: hdir)
-    build_requests.main("1", "regen", "M1", "A")
+    monkeypatch.setattr(mutants, "hunt_dir", lambda pr: hdir)
+    mutants.build_regen("1", "M1", "A")
     assert (hdir / "R_M1" / "request.json").exists()
 
 
@@ -1941,10 +1946,10 @@ def test_base_refuses_a_response_changed_after_the_head_run(tmp_path):
 def test_package_kill_needs_an_observed_passing_baseline():
     passed = run.Outcome(results={"calc::TestX": "PASS"}, packages={"calc": "PASS"})
     failed = run.Outcome(results={"calc::TestX": "FAIL"}, packages={"calc": "FAIL"})
-    assert run.is_kill("calc::(package failed)", "FAIL", passed)
-    assert not run.is_kill("calc::(package failed)", "FAIL", failed)  # nothing passed at baseline
-    assert not run.is_kill("calc::(package failed)", "FAIL", run.Outcome())  # not observed at all
-    assert run.is_kill("calc::TestX", "FAIL", passed) and not run.is_kill("calc::TestX", "FAIL", failed)
+    assert mutants.is_kill("calc::(package failed)", "FAIL", passed)
+    assert not mutants.is_kill("calc::(package failed)", "FAIL", failed)  # nothing passed at baseline
+    assert not mutants.is_kill("calc::(package failed)", "FAIL", run.Outcome())  # not observed at all
+    assert mutants.is_kill("calc::TestX", "FAIL", passed) and not mutants.is_kill("calc::TestX", "FAIL", failed)
 
 
 def test_a_compile_check_timeout_only_errors_that_mutant(tmp_path, monkeypatch):
@@ -1961,7 +1966,7 @@ def test_a_compile_check_timeout_only_errors_that_mutant(tmp_path, monkeypatch):
         return real(wt, file)
 
     monkeypatch.setattr(run, "compiles", flaky_toolchain)
-    v = {m["id"]: m["verdict"] for m in run.cmd_mutants(hdir, state, "A")}
+    v = {m["id"]: m["verdict"] for m in mutants.cmd_mutants(hdir, state, "A")}
     assert v["M2"] == "ERROR" and v["M1"] in ("KILLED", "SURVIVED") and v["M3"] in ("KILLED", "SURVIVED"), v
 
 
@@ -1996,10 +2001,11 @@ def test_regen_reads_only_the_requested_score(tmp_path, monkeypatch):
     monkeypatch.setenv("HUNT_TRUSTED_REF", trusted.WORKTREE)
     hdir, _ = make_hunt(tmp_path, "clean")
     monkeypatch.setattr(build_requests, "hunt_dir", lambda pr: hdir)
+    monkeypatch.setattr(mutants, "hunt_dir", lambda pr: hdir)
     row = {"id": "M2", "verdict": "NEEDS_REGENERATION", "file": "calc/percent.go", "what_breaks": "w"}
     (hdir / "mutants_A.json").write_text(json.dumps([{**row, "mutant": {"old": "A-attempt"}, "detail": "A error"}]))
     (hdir / "mutants_PR.json").write_text(json.dumps([{**row, "mutant": {"old": "PR-attempt"}, "detail": "PR error"}]))
-    build_requests.main("1", "regen", "M2", "PR")
+    mutants.build_regen("1", "M2", "PR")
     user = json.loads((hdir / "R_M2" / "request.json").read_text())["user"]
     assert "PR-attempt" in user and "PR error" in user and "A-attempt" not in user
 
@@ -2131,37 +2137,20 @@ def test_runner_never_sleeps_or_retries_tests():
         assert not re.search(r"\bsleep\(|--retries|retryTimes|-count=[2-9]", src), name
 
 
-# ------------------------------------------------------------------ Phase 2: lessons prune and the hit log
+# ------------------------------------------------------------------ Phase 2: lessons retirement
 
-def test_lessons_prune_is_deterministic_and_append_only(tmp_path):
+def test_lesson_retirements_are_append_only(tmp_path):
     def lesson(i: str, globs: list[str]) -> dict:
         return {"id": i, "pattern": i, "applies_to": {"path_globs": globs}, "keywords": ["k"], "symptom": "s",
                 "check": "c", "source_pr": "1"}
     lessons_ = [lesson("L001", ["server/channels/app/*"]), lesson("L002", ["webapp/*"]), lesson("L003", ["server/x/*"])]
-    log = [{"run": f"{n}/1", "matched": ["L001"]} for n in range(29)]
-    assert lessons.prune(lessons_, log, window=30) == [{"retire": "L002", "reason": "over-broad path glob(s) ['webapp/*']"}]
-    log.append({"run": "29/1", "matched": []})  # 30 hunts now: L003 never matched in any of them
-    log.append({"run": "0/1", "matched": []})  # a re-run of hunt 0 counts once, with its latest result
-    out = lessons.prune(lessons_, log, window=30)
-    assert [r["retire"] for r in out] == ["L002", "L003"] and "no match in the last 30" in out[1]["reason"]
-    assert [lessons.overbroad(g) for g in (
-        "*", "**", "server/*", "webapp/**/*.ts", "server/channels/*", "server/channels/app/*",
-    )] == [True] * 5 + [False]
+    out = [{"retire": "L002", "reason": "over-broad"}]
     # retirements are append-only lines: load() drops the retired lesson, ids are never reused
     f = tmp_path / "lessons.jsonl"
     f.write_text("".join(json.dumps(x) + "\n" for x in lessons_) + json.dumps(out[0]) + "\n")
     assert [x["id"] for x in lessons.load(f)] == ["L001", "L003"]
     added = lessons.add({**lesson("x", ["server/y/*"]), "pattern": "new"}, f)
     assert added["id"].startswith("L-") and added["id"] not in {"L001", "L002", "L003"}
-
-
-def test_hunters_log_which_lessons_they_were_shown(tmp_path, monkeypatch):
-    monkeypatch.setenv("HUNT_TRUSTED_REF", trusted.WORKTREE)
-    hdir, _ = make_hunt(tmp_path, "clean")
-    monkeypatch.setattr(build_requests, "hunt_dir", lambda pr: hdir)
-    build_requests.main("1", "hunters")
-    lines = [json.loads(x) for x in lessons.hits_log().read_text().splitlines()]
-    assert lines == [{"run": "1", "matched": lines[0]["matched"]}] and isinstance(lines[0]["matched"], list)
 
 
 # ------------------------------------------------------------------ Phase 2: revert-to-rule miner
@@ -2340,8 +2329,8 @@ def test_feature_map_prints_only_the_matching_route_sections(tmp_path):
     assert code == 0 and "testid drafts-list" in out and "Channel header" not in out, out
     code, out = feature_map("emoji picker")
     assert code == 0 and "no section" in out and "Channel header | Drafts" in out, out
-    code, out = feature_map("drafts", cwd=tmp_path)  # no map above this directory
-    assert code == 0 and "no FEATURE_MAP.md" in out, out
+    code, out = feature_map("drafts", cwd=tmp_path)  # no map above this directory: the bundled map is used
+    assert code == 0 and str(ROOT / ".claude/skills/verify/FEATURE_MAP.md") in out and "drafts-list" not in out, out
     code, out = feature_map("drafts", cwd=tmp_path, VERIFY_FEATURE_MAP=str(repo / ".claude/skills/verify/FEATURE_MAP.md"))
     assert code == 0 and "drafts-list" in out, out
 
@@ -2510,7 +2499,7 @@ def test_mutant_scoring_stops_on_low_disk_before_placing_anything(tmp_path, monk
     usage = collections.namedtuple("usage", "total used free")
     monkeypatch.setattr(hunt_common.shutil, "disk_usage", lambda p: usage(10 * 1024**3, 9 * 1024**3, 1024**3))
     with pytest.raises(run.InfraError, match="GiB free"):
-        run.cmd_mutants(hdir, state, "A")
+        mutants.cmd_mutants(hdir, state, "A")
     assert not list(Path(state["wt"]).rglob("hunt_*"))  # no hunter file was placed, nothing was built
     assert not (hdir / "mutants_A.json").exists()
 
@@ -2595,11 +2584,6 @@ def test_trusted_check_blocks_gitignored_files_and_modified_pr_server(tmp_path, 
         trusted.check(skill)
 
 
-def test_shipped_lessons_pass_prune_with_zero_retirements(monkeypatch):
-    monkeypatch.setenv("HUNT_TRUSTED_REF", trusted.WORKTREE)
-    assert lessons.prune(lessons.load(), [], window=30) == []
-
-
 def test_mine_rules_root_file_glob():
     import mine_rules
     assert mine_rules.glob_of("main.go") == "*"
@@ -2610,7 +2594,8 @@ def test_strengthen_strips_spaces_around_mutant_ids(tmp_path, monkeypatch):
     monkeypatch.setenv("HUNT_TRUSTED_REF", trusted.WORKTREE)
     hdir, _ = make_hunt(tmp_path, "clean")
     monkeypatch.setattr(build_requests, "hunt_dir", lambda pr: hdir)
-    build_requests.main("1", "strengthen", "M1, M3")
+    monkeypatch.setattr(mutants, "hunt_dir", lambda pr: hdir)
+    mutants.build_strengthen("1", "M1, M3")
     req = json.loads((hdir / "A2" / "request.json").read_text())
     user = json.loads(req["user"])
     assert len(user["surviving_faults"]) == 2
@@ -2768,7 +2753,7 @@ def test_mode_d_failure_detail_strips_server_noise_and_keeps_tail(tmp_path, monk
         "files": [{"path": "calc/hunt_huntd_test.go", "content": src}],
         "tests": [{"test_name": "TestHuntD_NoisyFail", "checks": "differential recorder", "source": "calc"}],
     }))
-    v = run.cmd_diff(hdir, state, "D")
+    v = diff_mode.cmd_diff(hdir, state, "D")
     assert v == {"calc::TestHuntD_NoisyFail": "RECORDER_FAILED"}
     ex = json.loads((hdir / "diff_D.examples.json").read_text())
     detail = ex["calc::TestHuntD_NoisyFail"]["detail"]
@@ -2869,7 +2854,7 @@ def test_run_clears_stale_coverage_and_records_jest_package_failed(tmp_path, mon
     pkg_fail = f"web/src/hunt_a.test.tsx::{run.PACKAGE_FAILED}"
     assert "afterAll exploded" in into.messages[pkg_fail]
     pass_base = run.Outcome(packages={"web/src/hunt_a.test.tsx": "PASS"})
-    assert run.is_kill(pkg_fail, "FAIL", pass_base) is True
+    assert mutants.is_kill(pkg_fail, "FAIL", pass_base) is True
     assert run.base_table({pkg_fail: "FAIL_3_OF_3"}, {}, pass_base) == {pkg_fail: "NEW_PR_BUG"}
 
 

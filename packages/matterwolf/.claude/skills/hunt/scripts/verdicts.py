@@ -178,7 +178,7 @@ MEANINGS: dict[Verdict, Meaning] = {
 
 # Mode names: the letters are the scripts' internal tags; the descriptive names are the output names the design brief
 # proposes (M2). Output still uses the letters until SKILL.md is changed in its own lane.
-MODE_NAMES: dict[str, str] = {"A": "invariants", "B": "claims", "D": "differential", "R": "review-claims"}
+MODE_NAMES: dict[str, str] = {"A": "invariants", "B": "claims", "R": "review-claims"}
 
 
 def render_glossary() -> str:

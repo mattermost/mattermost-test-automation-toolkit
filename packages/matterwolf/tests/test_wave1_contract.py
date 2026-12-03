@@ -23,14 +23,11 @@ VERDICT_VALUES = {v.value for v in Verdict}
 
 # ALL_CAPS words in SKILL.md that are not verdicts or statuses. Anything else in caps must be a Verdict member.
 NON_VERDICT_CAPS = frozenset({
-    "A2",  # Mode A strengthen round tag
-    "AND", "ARGUMENTS",  # prose and the $ARGUMENTS placeholder
-    "API", "CI", "HTTP", "MCP", "PR", "UI", "SKILL",  # acronyms and names
-    "CR1",  # CodeRabbit thread example id
-    "M1", "M2", "M3", "M5",  # mutant ids
-    "S1", "S2", "S3", "S4",  # strategy ids in strategy_x.md
-    "REQ", "RELIABILITY",  # placeholder and file name
-    "DISABLE_PROMPT_CACHING", "ENABLE_FULLY_PARALLEL_TESTS", "HUNT_FUZZ", "HUNT_FUZZ_TIME", "HUNT_PR_TEST_PARALLEL", "HUNT_SCRATCH",  # env vars
+    "ARGUMENTS",  # the $ARGUMENTS placeholder
+    "API", "CI", "PR", "UI",  # acronyms
+    "RELIABILITY",  # file name
+    "BASE_SUBSTITUTION", "SCHEMA_MISMATCH",  # ledger gap label and prepare exit status, not verdicts
+    "DISABLE_PROMPT_CACHING", "HUNT_ALLOW_UNSANDBOXED", "HUNT_BUDGET_USD", "HUNT_DISPATCH_CMD", "HUNT_SANDBOX_IMAGE", "HUNT_SCRATCH",  # env vars
 })
 
 
@@ -95,7 +92,7 @@ def test_verdict_values_are_the_exact_strings_written_to_json():
 
 
 def test_mode_names_cover_every_letter_mode():
-    assert set(MODE_NAMES) == {"A", "B", "D", "R"}
+    assert set(MODE_NAMES) == {"A", "B", "R"}
     assert MODE_NAMES["R"] == "review-claims" and MODE_NAMES["A"] == "invariants"
 
 
@@ -279,10 +276,9 @@ def test_old_test_and_verify_rows_are_always_held(tmp_path):
     _write_vetted(h, [
         _vetted_row(id="p::Old", source="old"),
         _vetted_row(id="ui-1", source="verify"),
-        _vetted_row(id="ui-2", source="V"),
     ])
     out = verdict.admissibility(h)
-    assert out["keep"] == [] and len(out["held"]) == 3
+    assert out["keep"] == [] and len(out["held"]) == 2
     assert any("mechanical=OLD_TEST_BREAKS" in r for r in out["held"][0]["reasons"])
     assert all("no mechanical verdict for this id" in item["reasons"] for item in out["held"][1:])
 

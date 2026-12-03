@@ -409,63 +409,9 @@ def test_mode_a_escalation_unlinks_run_json_when_interrupted_before_run(tmp_path
     assert not hunt._run_done(hdir, ("A",))
 
 
-# ------------------------------------------------------------------ #4: Mode V keeps accepted max_tokens response when escalation does not start
+# ------------------------------------------------------------------ #5: Filter candidates and vet by requested modes
 
-def test_stage_v_keeps_accepted_max_tokens_response_when_escalation_does_not_start(tmp_path, monkeypatch):
-    hdir = tmp_path / "hv"
-    write_json(hdir / "state.json", {"pr": "1", "wt": str(tmp_path), "batches": 1})
-    write_json(hdir / "base_A.json", {"calc::TestA": "NEW_PR_BUG"})
-    write_json(hdir / "A" / "response.json", {"files": [{"path": "calc/a_test.go", "content": "func TestA() {}"}]})
-
-    run_v_called: list[tuple[str, ...]] = []
-
-    def fake_dispatch(_hdir, tag, req, *, strict_schema=False, no_prompt_cache=None):
-        write_json(Path(json.loads(req.read_text())["response_path"]),
-                   {"files": [{"path": "calc/hunt_huntv_test.go", "content": "package calc"}], "tests": []})
-        return True, dispatch.DispatchResult(status="ok", model="sonnet", stop_reason="max_tokens"), None
-
-    def fake_script(name: str, *args: str) -> subprocess.CompletedProcess[str]:
-        run_v_called.append((name, *args))
-        return subprocess.CompletedProcess([], 0, stdout="", stderr="")
-
-    monkeypatch.setattr(hunt, "dispatch_with_result", fake_dispatch)
-    # Budget reached right when escalate_tag checks over_budget -> escalation does NOT start.
-    monkeypatch.setattr(hunt, "over_budget", lambda _hdir: True)
-    monkeypatch.setattr(hunt, "script", fake_script)
-
-    hunt.stage_v("1", hdir)
-    assert ("run.py", "run", "1", "V") in run_v_called
-    assert ("run.py", "base", "1", "V") in run_v_called
-    assert not (hdir / "V" / "request.opus.json").exists()
-
-
-def test_stage_v_skips_run_when_escalation_starts_and_fails(tmp_path, monkeypatch):
-    hdir = tmp_path / "hv"
-    write_json(hdir / "state.json", {"pr": "1", "wt": str(tmp_path), "batches": 1})
-    write_json(hdir / "base_A.json", {"calc::TestA": "NEW_PR_BUG"})
-    write_json(hdir / "A" / "response.json", {"files": [{"path": "calc/a_test.go", "content": "func TestA() {}"}]})
-
-    seen_calls: list[Path] = []
-    run_v_called: list[tuple[str, ...]] = []
-
-    def fake_dispatch(_hdir, tag, req, *, strict_schema=False, no_prompt_cache=None):
-        seen_calls.append(req)
-        if req.name == "request.json":
-            write_json(Path(json.loads(req.read_text())["response_path"]), {"files": [], "tests": []})
-            return True, dispatch.DispatchResult(status="ok", model="sonnet", stop_reason="max_tokens"), None
-        return False, None, dispatch.DispatchError("opus failed")
-
-    monkeypatch.setattr(hunt, "dispatch_with_result", fake_dispatch)
-    monkeypatch.setattr(hunt, "script", lambda name, *args: run_v_called.append((name, *args)) or subprocess.CompletedProcess([], 0))
-
-    hunt.stage_v("1", hdir)
-    assert [p.name for p in seen_calls] == ["request.json", "request.opus.json"]
-    assert run_v_called == []
-
-
-# ------------------------------------------------------------------ #5: Filter candidates, V, and vet by requested modes
-
-def test_modes_filter_candidates_stage_v_stage_vet_and_vet_done(tmp_path, monkeypatch):
+def test_modes_filter_candidates_stage_vet_and_vet_done(tmp_path, monkeypatch):
     hdir = _go_skeptic_hunt(tmp_path)
     write_json(hdir / "run_A.json", {"server/channels/app::TestA": "FAIL_3_OF_3"})
     write_json(hdir / "base_A.json", {"server/channels/app::TestA": "NEW_PR_BUG"})
@@ -478,13 +424,10 @@ def test_modes_filter_candidates_stage_v_stage_vet_and_vet_done(tmp_path, monkey
     write_json(hdir / "review_verdicts.json", {"verdicts": {
         "CR1": {"verdict": "PROVEN", "base_verdict": "NEW_PR_BUG", "tests": {"server/channels/app::TestHuntR_CR1_X": "FAIL_3_OF_3"}},
     }})
-    write_json(hdir / "run_V.json", {"server/channels/app::TestHuntV_Stale": "FAIL_3_OF_3"})
-    write_json(hdir / "base_V.json", {"server/channels/app::TestHuntV_Stale": "NEW_PR_BUG"})
 
     assert [c["source"] for c in hunt.candidates_ab(hdir, ("A",))] == ["A"]
     assert hunt.candidates_new_api(hdir, ("A",)) == []
     assert [(c["source"], c["id"]) for c in hunt.candidates_all(hdir, ("A",))] == [("A", "server/channels/app::TestA")]
-    assert hunt.v_done(hdir, ("D",)) is True
 
     # Stale vetted.json containing Mode D row does NOT satisfy vet_done for ("A",).
     write_json(hdir / "vetted.json", {"rows": [vetted_row(id="server/channels/app::TestD", source="D")]})
@@ -507,18 +450,14 @@ def test_modes_filter_candidates_stage_v_stage_vet_and_vet_done(tmp_path, monkey
     monkeypatch.setattr(hunt, "dispatch_with_result", fake_dispatch)
     monkeypatch.setattr(hunt, "script", lambda *a: subprocess.CompletedProcess([], 0, stdout="", stderr=""))
 
-    hunt.stage_v("1", hdir, ("A",))
-    assert [(c["tag"], c["id"]) for c in seen_reqs["V"]["candidates"]] == [("A", "server/channels/app::TestA")]
-
     hunt.stage_vet(hdir, ("A",))
     assert [(c["source"], c["id"]) for c in seen_reqs["vet"]["candidates"]] == [("A", "server/channels/app::TestA")]
     assert hunt.vet_done(hdir, ("A",)) is True
 
-    # Mode R only does not pull stale Mode V results.
+    # Mode R only vets its own claims.
     hunt.stage_vet(hdir, ("R",))
     r_cand = seen_reqs["vet"]["candidates"]
     assert [(c["source"], c["id"]) for c in r_cand] == [("R", "CR1")]
-    assert r_cand[0]["diagnostic_v_results"] == {"run_V": {}, "base_V": {}}
 
 
 # ------------------------------------------------------------------ #7: Match skeptic rows on both id and source

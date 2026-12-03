@@ -2,22 +2,23 @@
 # Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
 # See LICENSE.txt for license information.
 """Unattended driver: a deterministic state machine over the hunt scripts. The model answers only the requests it is
-given (hunters, Mode V diagnostics, the skeptic); every other step is a script.
+given (hunters, review claims, the skeptic); every other step is a script.
 
-usage: hunt.py <pr | base..head | base...head> [--fresh] [--force] [--first-batch] [--modes A,B,D,R] [--no-prompt-cache]
+usage: hunt.py <pr | base..head | base...head> [--fresh] [--force] [--first-batch] [--modes A,B,R] [--no-prompt-cache]
+       hunt.py export <pr | base..head | base...head> [--out <dir>] [--force]
        hunt.py --help
 
 Stages. A stage whose output exists is skipped, so running again resumes at the first missing output:
   prepare    prepare.py (exit 4 = results for this head exist: resume; exit 5 = SCHEMA_MISMATCH: stop, or --fresh)
   ctx        ctx.py                                     -> ctx.json
-  requests   build_requests.py review, hunters, diff    -> A/, B/, D/ (and R/ when it qualifies)
+  requests   build_requests.py review, hunters          -> A/, B/ (and R/ when it qualifies)
   dispatch   dispatch.py for each request, in parallel  -> <tag>/response.json (idempotent per request)
-  run        run.py run A (EMPTY retry, COMPILE repair), run.py run B, run.py diff D, run.py run R
+  run        run.py run A (EMPTY retry, COMPILE repair), run.py run B, run.py run R
   base       run.py base <tag> for each tag with FAIL_3_OF_3 tests
   old_tests  old_tests.py                                -> old_tests.json
   pr_tests   pr_tests.py                                 -> pr_tests.json
-  vet_v      Mode V: one request writes hunt_v tests for the A/B NEW_PR_BUG candidates; run.py run V, run.py base V
   vet        the skeptic decides KEEP/DROP/HELD per candidate                 -> vetted.json
+  cover      run.py cover A                                                   -> run_A.coverage.json
   verdict    verdict.admissibility + lessons.post_filter                      -> verdict.json
   report     report.py                                                         -> findings.json, audit.md
 
@@ -26,7 +27,7 @@ wrote no response, a COMPILE_ERROR after its repair round) are kept in driver.js
 Circuit breaker: once the hunt's model calls have cost $HUNT_BUDGET_USD (default 8), no further call is made;
 the hunt finishes on what it has, as Partial with a `budget` gap.
 Exit codes: 0 done, 1 usage, 2 INFRA_ERROR, 5 SCHEMA_MISMATCH. A second driver on the same target stops with
-INFRA_ERROR. The trust gate (trusted.check) runs first.
+INFRA_ERROR. The base-branch trust gate (_base_trusted_check) runs first.
 """
 from __future__ import annotations
 
@@ -43,9 +44,9 @@ import json
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -56,6 +57,7 @@ from typing import Any
 import build_requests
 import ctx
 import dispatch
+import hunt_common
 import ledger
 import lessons
 import prefilter
@@ -65,7 +67,7 @@ import run
 import telemetry
 import trusted
 import verdict
-from build_requests import SKEPTIC_SYSTEM, V_SYSTEM
+from build_requests import SKEPTIC_SYSTEM
 from hunt_common import (
     SCHEMA_VERSION,
     SKILL_DIR,
@@ -80,10 +82,10 @@ from hunt_common import (
 )
 
 SCRIPTS = Path(__file__).resolve().parent
-HUNTER_TAGS = ("A", "B", "D", "R")
+HUNTER_TAGS = ("A", "B", "R")
 BASE_TAGS = ("A", "B", "R")
 DEFAULT_MODES = ("A", "B", "R")
-MODE_ORDER = ("A", "B", "D", "R")
+MODE_ORDER = ("A", "B", "R")
 VALID_MODES = frozenset(MODE_ORDER)
 MAX_TOKENS_REASONS = ("max_tokens", "error_max_tokens")
 MAX_PAYLOAD_CHARS = 20000  # per request: a candidate's test source and failure text, capped so a request stays readable
@@ -103,39 +105,82 @@ class Stop(RuntimeError):
 # ------------------------------------------------------------------ small helpers
 
 _TEST_RUNNER_SCRIPTS = frozenset({"run.py", "old_tests.py", "pr_tests.py"})
-_SAFE_ENV_EXACT = frozenset({
-    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP", "TERM", "TZ", "LANG",
-    "XDG_CACHE_HOME", "XDG_DATA_HOME", "GOPATH", "GOMODCACHE", "GOCACHE", "GOROOT", "GOENV", "GOFLAGS", "CI",
-})
-_SAFE_ENV_PREFIXES = ("LC_", "HUNT_", "NODE_", "PLAYWRIGHT_", "UV_")
-_SENSITIVE_ENV_TOKENS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL", "AUTH", "COOKIE")
 
 
-def _isolated_script_env(name: str) -> dict[str, str] | None:
-    """Scrub host credentials/secrets before executing scripts that run PR test code."""
-    if name not in _TEST_RUNNER_SCRIPTS:
-        return None
-    env: dict[str, str] = {}
-    for k, v in os.environ.items():
-        ku = k.upper()
-        if any(tok in ku for tok in _SENSITIVE_ENV_TOKENS):
-            continue
-        if k in _SAFE_ENV_EXACT or ku.startswith(_SAFE_ENV_PREFIXES):
-            env[k] = v
-    return env
+def _base_trusted_check(skill_dir: Path = SKILL_DIR) -> str:
+    """Run trusted.check(skill_dir) using trusted.py and hunt_common.py extracted from the base ref (fail closed)."""
+    root = trusted.repo_root(skill_dir)
+    if (
+        root is None
+        or os.environ.get("HUNT_TRUSTED_REF", "").strip() == trusted.WORKTREE
+        or not trusted._skill_tracked(root, skill_dir)
+    ):
+        return trusted.check(skill_dir)
+
+    ref = trusted.trusted_ref(root)
+    real_root = root.resolve()
+    real_skill = skill_dir.resolve()
+    scripts_dir = real_skill / "scripts"
+    try:
+        trusted_rel = (scripts_dir / "trusted.py").resolve().relative_to(real_root).as_posix()
+        common_rel = (scripts_dir / "hunt_common.py").resolve().relative_to(real_root).as_posix()
+    except ValueError as e:
+        raise InfraError(f"trusted gate scripts must live inside {real_root}: {e}") from e
+
+    try:
+        trusted_blob = hunt_common.sh(trusted.git_cmd("show", f"{ref}:{trusted_rel}"), root).stdout
+        common_blob = hunt_common.sh(trusted.git_cmd("show", f"{ref}:{common_rel}"), root).stdout
+    except InfraError as e:
+        raise InfraError(
+            f"failed to read trusted gate scripts from base ref {ref[:12]} "
+            f"({trusted_rel}, {common_rel}): {e}"
+        ) from e
+
+    if not trusted_blob.strip() or not common_blob.strip():
+        raise InfraError(f"empty trusted gate script on base ref {ref[:12]}")
+
+    runner_code = (
+        "import pathlib, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import hunt_common, trusted\n"
+        "try:\n"
+        "    print(trusted.check(pathlib.Path(sys.argv[2])))\n"
+        "except hunt_common.InfraError as e:\n"
+        "    print(str(e), file=sys.stderr)\n"
+        "    sys.exit(2)\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="hunt-trust-") as td_str:
+        td = Path(td_str)
+        (td / "trusted.py").write_text(trusted_blob, encoding="utf-8")
+        (td / "hunt_common.py").write_text(common_blob, encoding="utf-8")
+        p = subprocess.run(
+            [sys.executable, "-I", "-c", runner_code, str(td), str(real_skill)],
+            cwd=td,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+    if p.returncode != 0:
+        msg = (p.stderr or p.stdout).strip()
+        raise InfraError(msg or f"base trusted.check failed with exit {p.returncode}")
+    return p.stdout.strip()
 
 
 def _require_pr_isolation(target: str) -> None:
     """Fail closed before executing third-party PR code unless an isolation boundary is active."""
     if ".." in target:
         return
-    if (os.environ.get("HUNT_TEST_SANDBOX_CMD", "").strip()
-            or os.environ.get("HUNT_ISOLATED_SANDBOX") == "1"
-            or os.environ.get("HUNT_ALLOW_UNSANDBOXED") == "1"):
+    if (
+        hunt_common.docker_usable()
+        or os.environ.get("HUNT_TEST_SANDBOX_CMD", "").strip()
+        or os.environ.get("HUNT_ISOLATED_SANDBOX") == "1"
+        or os.environ.get("HUNT_ALLOW_UNSANDBOXED") == "1"
+    ):
         return
     raise InfraError(
         "refusing unattended test execution on third-party PR without an isolation boundary: "
-        "set HUNT_TEST_SANDBOX_CMD (or run inside an isolated container with HUNT_ISOLATED_SANDBOX=1, "
+        "ensure Docker is available (or set HUNT_TEST_SANDBOX_CMD / HUNT_ISOLATED_SANDBOX=1, "
         "or opt out locally with HUNT_ALLOW_UNSANDBOXED=1)"
     )
 
@@ -143,11 +188,9 @@ def _require_pr_isolation(target: str) -> None:
 def script(name: str, *args: str) -> subprocess.CompletedProcess[str]:
     """Run one hunt script from the scripts directory, streaming its output into the driver's log."""
     cmd = [sys.executable, str(SCRIPTS / name), *args]
-    sandbox = os.environ.get("HUNT_TEST_SANDBOX_CMD", "").strip() if name in _TEST_RUNNER_SCRIPTS else ""
-    if sandbox:
-        cmd = [*shlex.split(sandbox), *cmd]
+    env = hunt_common.sanitized_env(include_docker_client=True) if name in _TEST_RUNNER_SCRIPTS else None
     p = subprocess.run(cmd, cwd=SCRIPTS, capture_output=True, text=True,
-                       errors="replace", check=False, env=_isolated_script_env(name))
+                       errors="replace", check=False, env=env)
     print(p.stdout, end="")
     if p.stderr:
         print(p.stderr, end="", file=sys.stderr)
@@ -293,7 +336,7 @@ def _record_accepted_response(hdir: Path, tag: str, req_path: Path, resp_path: P
 
 
 def _maybe_record_accepted(hdir: Path, tag: str, req_path: Path) -> None:
-    if not (tag in HUNTER_TAGS or tag.startswith("V")) or not req_path.is_file():
+    if tag not in HUNTER_TAGS or not req_path.is_file():
         return
     try:
         target_resp = dispatch.response_path(req_path).resolve()
@@ -350,10 +393,30 @@ def _promote_opus_response(hdir: Path, tag: str) -> bool:
     return False
 
 
+def _dispatch_via_cmd(dispatch_cmd: str, hdir: Path, req_path: Path) -> None:
+    req = json.loads(req_path.read_text())
+    env = {**os.environ, "HUNT_TELEMETRY": str((hdir / telemetry.LEDGER).resolve())}
+    p = subprocess.run(
+        f"{dispatch_cmd} {shlex.quote(str(req_path))}",
+        shell=True,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=3600,
+        env=env,
+    )
+    if p.returncode != 0 or not Path(req["response_path"]).exists():
+        raise InfraError(f"dispatch failed for {req_path} (exit {p.returncode}): {(p.stdout + p.stderr)[-800:]}")
+
+
 def _call_dispatch(hdir: Path, tag: str, request: Path, *, strict_schema: bool = False,
-                   no_prompt_cache: bool | None = None) -> tuple[
+                   no_prompt_cache: bool | None = None,
+                   dispatch_cmd: str | None = None) -> tuple[
                        bool, dispatch.DispatchResult | None, dispatch.DispatchError | None]:
-    if dispatch_one is not _ORIG_DISPATCH_ONE:
+    if dispatch_cmd is not None:
+        _dispatch_via_cmd(dispatch_cmd, hdir, request)
+        ok, res, err = True, None, None
+    elif dispatch_one is not _ORIG_DISPATCH_ONE:
         ok = dispatch_one(hdir, tag, request)
         res, err = None, None
     else:
@@ -560,7 +623,7 @@ def _escalation_reason(hdir: Path, tag: str, req_path: Path, res: dispatch.Dispa
     if resp_path.exists():
         if _has_uncited_line(req_path, resp_path):
             return "cited_line_not_in_diff"
-        if tag in ("A", "B", "D") and read_dict(resp_path).get("files") == [] and _batch_has_risky_file(hdir):
+        if tag in ("A", "B") and read_dict(resp_path).get("files") == [] and _batch_has_risky_file(hdir):
             return "empty_on_risky_file"
     return None
 
@@ -593,8 +656,6 @@ def stage_requests(target: str, hdir: Path, modes: tuple[str, ...] = DEFAULT_MOD
             if m not in modes:
                 for name in ("request.json", "request.md"):
                     (hdir / m / name).unlink(missing_ok=True)
-    if "D" in modes:
-        expect_ok(script("build_requests.py", target, "diff"), "build_requests diff")
 
 
 def effective_request(hdir: Path, tag: str) -> Path:
@@ -621,13 +682,15 @@ def _mark_escalation_checked(hdir: Path, tag: str, req_path: Path) -> None:
 
 
 def stage_dispatch(hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES, *,
-                   no_prompt_cache: bool | None = None) -> None:
+                   no_prompt_cache: bool | None = None,
+                   dispatch_cmd: str | None = None) -> None:
     active_tags = tuple(t for t in HUNTER_TAGS if t in modes)
     reqs = requests_present(hdir, active_tags)
     results: dict[str, tuple[Path, bool, dispatch.DispatchResult | None, dispatch.DispatchError | None]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(reqs))) as pool:
         futs = {
-            t: pool.submit(_call_dispatch, hdir, t, path, strict_schema=True, no_prompt_cache=no_prompt_cache)
+            t: pool.submit(_call_dispatch, hdir, t, path, strict_schema=True,
+                           no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd)
             for t, path in reqs
         }
         for t, _path in reqs:
@@ -635,6 +698,8 @@ def stage_dispatch(hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES, *,
             if ok and _path.name == "request.opus.json":
                 _promote_opus_response(hdir, t)
             results[t] = (_path, ok, res, err)
+    if dispatch_cmd is not None:
+        return
     for t in active_tags:
         if t not in results or not can_escalate(hdir):
             continue
@@ -673,18 +738,21 @@ def dispatched(hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES) -> bool:
     return set(modes) == {"R"} and _r_requests_done(hdir)
 
 
-def repair_round(target: str, hdir: Path, tag: str, *, no_prompt_cache: bool | None = None) -> bool:
+def repair_round(target: str, hdir: Path, tag: str, *, no_prompt_cache: bool | None = None,
+                 dispatch_cmd: str | None = None) -> bool:
     """One repair round after a COMPILE_ERROR (SKILL.md step 4): the failing files go back to the same hunter."""
     expect_ok(script("build_requests.py", target, "repair", tag), f"build_requests repair {tag}")
     ok, _, _ = _call_dispatch(hdir, f"{tag}:repair", hdir / tag / "request.repair.json",
-                              strict_schema=True, no_prompt_cache=no_prompt_cache)
+                              strict_schema=True, no_prompt_cache=no_prompt_cache,
+                              dispatch_cmd=dispatch_cmd)
     return ok
 
 
 def _run_with_repair(target: str, hdir: Path, tag: str, subcmd: str, label: str, *,
-                     no_prompt_cache: bool | None = None) -> subprocess.CompletedProcess[str] | None:
+                     no_prompt_cache: bool | None = None,
+                     dispatch_cmd: str | None = None) -> subprocess.CompletedProcess[str] | None:
     p = script("run.py", subcmd, target, tag)
-    if p.returncode == 3 and repair_round(target, hdir, tag, no_prompt_cache=no_prompt_cache):
+    if p.returncode == 3 and repair_round(target, hdir, tag, no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd):
         p = script("run.py", subcmd, target, tag)
     if p.returncode == 3:
         set_gap(hdir, f"run:{tag}", f"{tag} COMPILE_ERROR after one repair round")
@@ -710,10 +778,6 @@ def _run_committed(hdir: Path, tag: str) -> bool:
     if not isinstance(files, list):
         return False
     digest = run.fingerprint(files)
-    if tag == "D":
-        sha_path = hdir / "diff_D.response.sha256"
-        return ((hdir / "diff_D.json").is_file() and (hdir / "diff_D.examples.json").is_file()
-                and sha_path.is_file() and sha_path.read_text().strip() == digest)
     sha_path = hdir / f"run_{tag}.response.sha256"
     if not ((hdir / f"run_{tag}.json").is_file() and sha_path.is_file() and sha_path.read_text().strip() == digest):
         return False
@@ -744,7 +808,7 @@ def _retry_state(hdir: Path, tag: str, retry_req: Path, retry_meta: Path,
 
 
 def run_tag(target: str, hdir: Path, tag: str, *, retry_empty: bool = False,
-            no_prompt_cache: bool | None = None) -> None:
+            no_prompt_cache: bool | None = None, dispatch_cmd: str | None = None) -> None:
     retry_marker = hdir / tag / "retry.done"
     committed = _run_committed(hdir, tag)
     if committed and (not retry_empty or retry_marker.exists()):
@@ -757,7 +821,8 @@ def run_tag(target: str, hdir: Path, tag: str, *, retry_empty: bool = False,
         p_stdout = "EMPTY_RESPONSE\n" if read_dict(hdir / f"run_{tag}.json") == {} else ""
     else:
         retry_marker.unlink(missing_ok=True)
-        p = _run_with_repair(target, hdir, tag, "run", f"run.py run {tag}", no_prompt_cache=no_prompt_cache)
+        p = _run_with_repair(target, hdir, tag, "run", f"run.py run {tag}",
+                             no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd)
         if p is None:
             return
         p_stdout = p.stdout
@@ -788,7 +853,8 @@ def run_tag(target: str, hdir: Path, tag: str, *, retry_empty: bool = False,
                 dispatch.sidecar(retry_req).unlink(missing_ok=True)
                 dispatch.stop_reason_file(retry_req).unlink(missing_ok=True)
             ok, _, _ = _call_dispatch(hdir, f"{tag}:retry", retry_req,
-                                      strict_schema=True, no_prompt_cache=no_prompt_cache)
+                                      strict_schema=True, no_prompt_cache=no_prompt_cache,
+                                      dispatch_cmd=dispatch_cmd)
             if ok:
                 meta = read_dict(retry_meta)
                 if resp_path.is_file():
@@ -800,11 +866,11 @@ def run_tag(target: str, hdir: Path, tag: str, *, retry_empty: bool = False,
             (hdir / f"run_{tag}.json").unlink(missing_ok=True)
             (hdir / f"run_{tag}.response.sha256").unlink(missing_ok=True)
             p2 = _run_with_repair(target, hdir, tag, "run", f"run.py run {tag} after retry",
-                                  no_prompt_cache=no_prompt_cache)
+                                  no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd)
             if p2 is None:
                 return
             p_stdout = p2.stdout
-    if retry_empty and "EMPTY_RESPONSE" in p_stdout and not retry_unanswered and can_escalate(hdir):
+    if retry_empty and "EMPTY_RESPONSE" in p_stdout and not retry_unanswered and dispatch_cmd is None and can_escalate(hdir):
         req_tier = str(read_dict(effective_request(hdir, tag)).get("tier") or "sonnet").lower()
         if req_tier == "sonnet" and not (hdir / tag / "request.opus.json").exists():
             ok, _, _ = escalate_tag(hdir, tag, "empty_after_retry", no_prompt_cache=no_prompt_cache)
@@ -812,7 +878,7 @@ def run_tag(target: str, hdir: Path, tag: str, *, retry_empty: bool = False,
                 (hdir / f"run_{tag}.json").unlink(missing_ok=True)
                 (hdir / f"run_{tag}.response.sha256").unlink(missing_ok=True)
                 p2 = _run_with_repair(target, hdir, tag, "run", f"run.py run {tag} after opus escalation",
-                                      no_prompt_cache=no_prompt_cache)
+                                      no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd)
                 if p2 is None:
                     return
                 p_stdout = p2.stdout
@@ -824,27 +890,14 @@ def run_tag(target: str, hdir: Path, tag: str, *, retry_empty: bool = False,
         retry_marker.write_text("ok\n")
 
 
-def run_diff(target: str, hdir: Path, *, no_prompt_cache: bool | None = None) -> None:
-    if _run_committed(hdir, "D"):
-        set_gap(hdir, "run:D", None)
-        return
-    if not _has_accepted_response(hdir, "D"):
-        set_gap(hdir, "run:D", "hunter D wrote no accepted response")
-        return
-    if _run_with_repair(target, hdir, "D", "diff", "run.py diff D", no_prompt_cache=no_prompt_cache) is not None:
-        set_gap(hdir, "run:D", None)
-
-
 def stage_run(target: str, hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES, *,
-              no_prompt_cache: bool | None = None) -> None:
+              no_prompt_cache: bool | None = None, dispatch_cmd: str | None = None) -> None:
     if "A" in modes:
-        run_tag(target, hdir, "A", retry_empty=True, no_prompt_cache=no_prompt_cache)
+        run_tag(target, hdir, "A", retry_empty=True, no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd)
     if "B" in modes:
-        run_tag(target, hdir, "B", no_prompt_cache=no_prompt_cache)
-    if "D" in modes:
-        run_diff(target, hdir, no_prompt_cache=no_prompt_cache)
+        run_tag(target, hdir, "B", no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd)
     if "R" in modes and (hdir / "R" / "request.json").exists():
-        run_tag(target, hdir, "R", no_prompt_cache=no_prompt_cache)
+        run_tag(target, hdir, "R", no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd)
 
 
 def failing(hdir: Path, tag: str) -> list[str]:
@@ -867,7 +920,7 @@ def stage_base(target: str, hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES) 
 
 
 def candidates_ab(hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES) -> list[dict[str, Any]]:
-    """Mode A and B tests that fail 3 of 3 on head and pass on the merge-base: the ones Mode V diagnoses."""
+    """Mode A and B tests that fail 3 of 3 on head and pass on the merge-base."""
     out = []
     for tag in tuple(t for t in ("A", "B") if t in modes):
         for tid, v in read_dict(hdir / f"base_{tag}.json").items():
@@ -901,7 +954,7 @@ def _mode_r_repro_id(hdir: Path, item: dict[str, Any]) -> str:
 
 def candidates_all(hdir: Path, modes: tuple[str, ...] = MODE_ORDER) -> list[dict[str, Any]]:
     """Everything the skeptic may decide on: Mode A/B NEW_PR_BUG or NEW_API (head 3 of 3), Mode R PROVEN with a
-    NEW_PR_BUG base, Mode D DIFF."""
+    NEW_PR_BUG base."""
     out = candidates_ab(hdir, modes) + candidates_new_api(hdir, modes)
     if "R" in modes:
         for tid, item in read_dict(hdir / "review_verdicts.json").get("verdicts", {}).items():
@@ -909,179 +962,7 @@ def candidates_all(hdir: Path, modes: tuple[str, ...] = MODE_ORDER) -> list[dict
                     and item.get("base_verdict") == verdict.Verdict.NEW_PR_BUG:
                 out.append({"id": tid, "source": "R", "mechanical_verdict": verdict.Verdict.NEW_PR_BUG,
                             "repro_id": _mode_r_repro_id(hdir, item)})
-    if "D" in modes:
-        for tid, v in read_dict(hdir / "diff_D.json").items():
-            if v == verdict.Verdict.DIFF:
-                out.append({"id": tid, "source": "D", "mechanical_verdict": v})
     return out
-
-
-def _v_chunks(cands: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]]]]:
-    max_files = max(1, int(build_requests.HUNTER_SCHEMA.get("properties", {}).get("files", {}).get("maxItems") or 8))
-    return [
-        ("V" if i == 0 else f"V_{i // max_files + 1}", cands[i:i + max_files])
-        for i in range(0, len(cands), max_files)
-    ]
-
-
-def _v_inputs(hdir: Path, modes: tuple[str, ...]) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
-    ab_tags = tuple(t for t in ("A", "B") if t in modes)
-    files_by_tag: dict[str, str] = {}
-    for tag in ab_tags:
-        resp = read_dict(hdir / tag / "response.json")
-        files_by_tag[tag] = _capped_to("\n\n".join(f"// {f.get('path', '')}\n{f.get('content', '')}"
-                                                  for f in resp.get("files", []) if isinstance(f, dict)),
-                                        MAX_PAYLOAD_CHARS)
-    messages: dict[str, dict[str, Any]] = {tag: read_dict(hdir / f"run_{tag}.messages.json") for tag in ab_tags}
-    return files_by_tag, messages
-
-
-def _v_cand_digest(hdir: Path, cands: list[dict[str, Any]], modes: tuple[str, ...],
-                   files_by_tag: dict[str, str] | None = None,
-                   messages: dict[str, dict[str, Any]] | None = None) -> str:
-    if files_by_tag is None or messages is None:
-        files_by_tag, messages = _v_inputs(hdir, modes)
-    return run.fingerprint([{
-        "id": str(c["id"]),
-        "source": str(c["source"]),
-        "mv": str(c.get("mechanical_verdict", "")),
-        "head_failure": str(messages.get(c["source"], {}).get(c["id"], ""))[:1500],
-        "test_source": files_by_tag.get(c["source"], ""),
-    } for c in cands])
-
-
-def _clear_stale_v(hdir: Path) -> None:
-    for p in hdir.glob("V*"):
-        if p.is_dir():
-            shutil.rmtree(p, ignore_errors=True)
-        else:
-            p.unlink(missing_ok=True)
-    for pat in ("run_V*.json", "run_V*.messages.json", "run_V*.runtimes.json", "run_V*.log",
-                "run_V*.response.sha256", "base_V*.json", "base_V*.errors.json", "base_V*.response.sha256"):
-        for p in hdir.glob(pat):
-            p.unlink(missing_ok=True)
-    gaps = read_dict(hdir / "driver.json").get("gaps", {})
-    if isinstance(gaps, dict):
-        for k in list(gaps):
-            if str(k).startswith(("vet_v", "dispatch:V")):
-                set_gap(hdir, str(k), None)
-
-
-def stage_v(target: str, hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES, *,
-            no_prompt_cache: bool | None = None) -> None:
-    cands = candidates_ab(hdir, modes)
-    if not cands:
-        return
-    files_by_tag, messages = _v_inputs(hdir, modes)
-    digest = _v_cand_digest(hdir, cands, modes, files_by_tag, messages)
-    cand_sha = hdir / "V.candidates.sha256"
-    if cand_sha.is_file() and cand_sha.read_text().strip() != digest:
-        _clear_stale_v(hdir)
-    cand_sha.write_text(digest)
-    chunks = _v_chunks(cands)
-    if len(chunks) > 1:
-        (hdir / "V.aggregate.sha256").unlink(missing_ok=True)
-    merged_run: dict[str, Any] = {}
-    merged_base: dict[str, Any] = {}
-    for vtag, chunk in chunks:
-        gap_key = "vet_v" if vtag == "V" else f"vet_{vtag.lower()}"
-        chunk_done = (
-            len(chunks) > 1
-            and (hdir / vtag / "response.json").is_file()
-            and (hdir / vtag / "run.json").is_file()
-            and (not [k for k, v in read_dict(hdir / vtag / "run.json").items() if v == verdict.Verdict.FAIL_3_OF_3]
-                 or (hdir / vtag / "base.json").is_file())
-        )
-        if chunk_done:
-            if len(chunks) > 1:
-                merged_run.update({f"{vtag}:{k}": v for k, v in read_dict(hdir / vtag / "run.json").items()})
-                merged_base.update({f"{vtag}:{k}": v for k, v in read_dict(hdir / vtag / "base.json").items()})
-            continue
-        user = {"candidates": [{"id": c["id"], "tag": c["source"],
-                                "head_failure": str(messages.get(c["source"], {}).get(c["id"], ""))[:1500],
-                                "test_source": files_by_tag[c["source"]]} for c in chunk]}
-        opus_req = hdir / vtag / "request.opus.json"
-        req = opus_req if opus_req.exists() else build_requests.write_request(
-            hdir / vtag / "request.json", V_SYSTEM, user, build_requests.HUNTER_SCHEMA, hdir / vtag / "response.json")
-        ok, res, err = _call_dispatch(hdir, vtag, req, strict_schema=True, no_prompt_cache=no_prompt_cache)
-        if ok and req.name == "request.opus.json":
-            _promote_opus_response(hdir, vtag)
-        reason: str | None = None
-        if err is not None and err.schema_errors:
-            reason = "schema_validation_failed"
-        elif (res is not None and res.stop_reason in MAX_TOKENS_REASONS) or (
-                err is not None and err.stop_reason in MAX_TOKENS_REASONS):
-            reason = "max_tokens"
-        if reason and can_escalate(hdir):
-            esc_before = len(read_escalations(hdir))
-            esc_ok, _, _ = escalate_tag(hdir, vtag, reason, no_prompt_cache=no_prompt_cache)
-            if len(read_escalations(hdir)) > esc_before:
-                ok = esc_ok
-        if not ok:
-            continue
-        p = script("run.py", "run", target, vtag)
-        if p.returncode == 3:  # the diagnostic tests did not compile: vet the candidates on the A/B evidence alone
-            tail = (p.stdout + p.stderr).strip().splitlines()[-1:] or [""]
-            set_gap(hdir, gap_key, f"Mode {vtag} COMPILE_ERROR: {tail[0][:300]}")
-            continue
-        expect_ok(p, f"run.py run {vtag}")
-        set_gap(hdir, gap_key, None)
-        expect_ok(script("run.py", "base", target, vtag), f"run.py base {vtag}")
-        if len(chunks) > 1:
-            r_chunk = read_dict(hdir / f"run_{vtag}.json")
-            b_chunk = read_dict(hdir / f"base_{vtag}.json")
-            write_json(hdir / vtag / "run.json", r_chunk)
-            if b_chunk or (hdir / f"base_{vtag}.json").exists():
-                write_json(hdir / vtag / "base.json", b_chunk)
-            merged_run.update({f"{vtag}:{k}": v for k, v in r_chunk.items()})
-            merged_base.update({f"{vtag}:{k}": v for k, v in b_chunk.items()})
-    if len(chunks) > 1:
-        if merged_run or any((hdir / vt / "run.json").exists() for vt, _ in chunks):
-            write_json(hdir / "run_V.json", merged_run)
-        if merged_base or any((hdir / vt / "base.json").exists() for vt, _ in chunks):
-            write_json(hdir / "base_V.json", merged_base)
-        gaps = read_dict(hdir / "driver.json").get("gaps", {})
-        all_chunks_done = all(
-            ((hdir / vt / "run.json").exists()
-             and (not [k for k, v in read_dict(hdir / vt / "run.json").items() if v == verdict.Verdict.FAIL_3_OF_3]
-                  or (hdir / vt / "base.json").exists()))
-            or (("vet_v" if vt == "V" else f"vet_{vt.lower()}") in gaps)
-            for vt, _ in chunks
-        )
-        if all_chunks_done:
-            (hdir / "V.aggregate.sha256").write_text(digest)
-
-
-def v_done(hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES) -> bool:
-    cands = candidates_ab(hdir, modes)
-    if not cands:
-        return True
-    cand_sha = hdir / "V.candidates.sha256"
-    if cand_sha.is_file() and cand_sha.read_text().strip() != _v_cand_digest(hdir, cands, modes):
-        return False
-    chunks = _v_chunks(cands)
-    gaps = read_dict(hdir / "driver.json").get("gaps", {})
-    if len(chunks) == 1:
-        if not (hdir / "run_V.json").exists():
-            return "vet_v" in gaps
-        return not failing(hdir, "V") or (hdir / "base_V.json").exists()
-    if not cand_sha.is_file():
-        return False
-    agg_sha = hdir / "V.aggregate.sha256"
-    if not agg_sha.is_file() or agg_sha.read_text().strip() != cand_sha.read_text().strip():
-        return False
-    for vtag, _ in chunks:
-        if not (hdir / vtag / "run.json").exists():
-            gap_key = "vet_v" if vtag == "V" else f"vet_{vtag.lower()}"
-            if gap_key in gaps:
-                continue
-            return False
-        chunk_fail = [k for k, v in read_dict(hdir / vtag / "run.json").items() if v == verdict.Verdict.FAIL_3_OF_3]
-        if chunk_fail and not (hdir / vtag / "base.json").exists():
-            return False
-    if any((hdir / vtag / "run.json").exists() for vtag, _ in chunks) and not (hdir / "run_V.json").exists():
-        return False
-    return not any((hdir / vtag / "base.json").exists() for vtag, _ in chunks) or (hdir / "base_V.json").exists()
 
 
 SKEPTIC_DESCRIPTION_CHARS = 3000
@@ -1110,12 +991,9 @@ def _repro_tag_for(hdir: Path, tid: str) -> str:
     return "A"
 
 
-def repro_cmd(hdir: Path, tid: str, *, diff: bool = False, tag: str | None = None) -> str:
+def repro_cmd(hdir: Path, tid: str, *, tag: str | None = None) -> str:
     """The command that reruns one hunted test (restoring generated Go files via run.py repro, or running Jest)."""
     pr = str(read_dict(hdir / "state.json").get("pr") or hdir.name)
-    if diff:
-        return (f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPTS / 'run.py'))} "
-                f"diff {shlex.quote(pr)} D --only {shlex.quote(tid)}")
     rel, _, name = tid.partition("::")
     wt = Path(str(read_dict(hdir / "state.json").get("wt") or "."))
     if rel.endswith((".ts", ".tsx", ".js", ".jsx")):
@@ -1190,79 +1068,68 @@ def skeptic_context(hdir: Path) -> dict[str, Any]:
         if used > SKEPTIC_CALLERS_CHARS:
             break
         picked.append(item)
-    return {"pr": {"title": pr.get("title", ""), "description": _capped_to(str(pr.get("description", "")),
-                                                                            SKEPTIC_DESCRIPTION_CHARS)},
-            "diff_production_code": _capped_to(str(ctx.get("diff_production_code", "")), SKEPTIC_DIFF_CHARS),
-            "pr_tests_diff": _capped_to("\n".join(_pr_test_text(d) for d in ctx.get("pr_tests_diff") or []),
-                                        SKEPTIC_PR_TESTS_CHARS),
-            "callers": picked}
+    raw_title = str(pr.get("title", "") or "")
+    raw_desc = _capped_to(str(pr.get("description", "") or ""), SKEPTIC_DESCRIPTION_CHARS)
+    return {
+        "pr": {
+            "title": hunt_common.wrap_untrusted(raw_title, source="pr_title"),
+            "description": hunt_common.wrap_untrusted(raw_desc, source="pr_description"),
+        },
+        "diff_production_code": _capped_to(str(ctx.get("diff_production_code", "")), SKEPTIC_DIFF_CHARS),
+        "pr_tests_diff": _capped_to("\n".join(_pr_test_text(d) for d in ctx.get("pr_tests_diff") or []),
+                                    SKEPTIC_PR_TESTS_CHARS),
+        "callers": picked,
+    }
 
 
 def _vet_inputs(
     hdir: Path, modes: tuple[str, ...], cands: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], dict[str, Any], bool]:
-    has_ab = any(t in modes for t in ("A", "B"))
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     msg_tags = tuple(t for t in ("A", "B", "R") if t in modes)
     messages = {tag: read_dict(hdir / f"run_{tag}.messages.json") for tag in msg_tags}
-    examples = read_dict(hdir / "diff_D.examples.json") if "D" in modes else {}
-    ab_cands = candidates_ab(hdir, modes) if has_ab else []
-    v_chunks = _v_chunks(ab_cands) if ab_cands else []
-    chunk_by_cand = {(c["source"], str(c["id"])): vt for vt, ch in v_chunks for c in ch}
-    v_ready = bool(has_ab and ab_cands and v_done(hdir, modes))
-    v_results = {"run_V": read_dict(hdir / "run_V.json"), "base_V": read_dict(hdir / "base_V.json")} if v_ready else {
-        "run_V": {}, "base_V": {}}
     items = []
     for c in cands:
         repro_tid = str(c.get("repro_id") or "") if c["source"] == "R" else str(c["id"])
-        item: dict[str, Any] = {"id": c["id"], "source": c["source"],
-                                "mechanical_verdict": c["mechanical_verdict"],
-                                "repro_cmd": repro_cmd(hdir, repro_tid, diff=(c["source"] == "D"), tag=c["source"]) if repro_tid else ""}
-        if c["source"] == "D":
-            item["examples"] = (examples.get(c["id"]) or {}).get("examples", [])[:3]
-        else:
-            msg_key = repro_tid or str(c["id"])
-            src_msgs = messages.get(c["source"], {})
-            item["head_failure"] = str(src_msgs.get(msg_key, src_msgs.get(c["id"], "")))[:1200]
-            if len(v_chunks) > 1 and (vt := chunk_by_cand.get((c["source"], str(c["id"])))):
-                pref = f"{vt}:"
-                item["diagnostic_v_results"] = {
-                    "chunk": vt,
-                    "run_V": {k: v for k, v in v_results["run_V"].items() if k.startswith(pref)},
-                    "base_V": {k: v for k, v in v_results["base_V"].items() if k.startswith(pref)},
-                }
-            else:
-                item["diagnostic_v_results"] = v_results
-        if c["source"] in ("A", "B", "D"):
+        item: dict[str, Any] = {
+            "id": c["id"],
+            "source": c["source"],
+            "mechanical_verdict": c["mechanical_verdict"],
+            "repro_cmd": repro_cmd(hdir, repro_tid, tag=c["source"]) if repro_tid else "",
+        }
+        msg_key = repro_tid or str(c["id"])
+        src_msgs = messages.get(c["source"], {})
+        item["head_failure"] = str(src_msgs.get(msg_key, src_msgs.get(c["id"], "")))[:1200]
+        if c["source"] in ("A", "B"):
             item["test_source"] = _test_source(hdir, c["source"], c["id"])
         items.append(item)
-    return items, skeptic_context(hdir), v_ready
+    return items, skeptic_context(hdir)
 
 
-def _vet_v_inputs_digest(
+def _vet_inputs_digest(
     hdir: Path, modes: tuple[str, ...],
-    precomputed: tuple[list[dict[str, Any]], dict[str, Any], bool] | None = None,
+    precomputed: tuple[list[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> str:
-    items, context, v_ready = precomputed if precomputed is not None else _vet_inputs(
+    items, context = precomputed if precomputed is not None else _vet_inputs(
         hdir, modes, candidates_all(hdir, modes))
     return run.fingerprint([{
         "items": json.dumps(items, sort_keys=True),
         "context": json.dumps(context, sort_keys=True),
-        "v_ready": str(v_ready),
     }])
 
 
-def stage_vet(hdir: Path, modes: tuple[str, ...] = MODE_ORDER, *, no_prompt_cache: bool | None = None) -> None:
+def stage_vet(hdir: Path, modes: tuple[str, ...] = MODE_ORDER, *, no_prompt_cache: bool | None = None,
+              dispatch_cmd: str | None = None) -> None:
     cands = candidates_all(hdir, modes)
     if not cands:
         write_json(hdir / "vetted.json", {"rows": []})
         (hdir / "vet.partial").unlink(missing_ok=True)
-        (hdir / "vet.v_inputs.sha256").write_text(_vet_v_inputs_digest(hdir, modes))
+        (hdir / "vet.v_inputs.sha256").write_text(_vet_inputs_digest(hdir, modes))
         return
     precomputed = _vet_inputs(hdir, modes, cands)
-    items, context, _ = precomputed
+    items, context = precomputed
     schema = json.loads((SKILL_DIR / "vetted.schema.json").read_text())
     max_rows = max(1, int(schema.get("properties", {}).get("rows", {}).get("maxItems") or len(items)))
-    vet_digest = _vet_v_inputs_digest(hdir, modes, precomputed)
+    vet_digest = _vet_inputs_digest(hdir, modes, precomputed)
     by_key = {(item["source"], item["id"]): item for item in items}
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     bad = 0
@@ -1276,7 +1143,8 @@ def stage_vet(hdir: Path, modes: tuple[str, ...] = MODE_ORDER, *, no_prompt_cach
                                            hdir / sub / "response.json", tier="opus")
         use_cached = (dispatch_one is _ORIG_DISPATCH_ONE) and dispatch.is_answered(req)
         if not use_cached:
-            ok, _, _ = _call_dispatch(hdir, sub, req, strict_schema=False, no_prompt_cache=no_prompt_cache)
+            ok, _, _ = _call_dispatch(hdir, sub, req, strict_schema=False, no_prompt_cache=no_prompt_cache,
+                                      dispatch_cmd=dispatch_cmd)
             if not ok:
                 partial = True
                 break
@@ -1342,13 +1210,8 @@ def stage_vet(hdir: Path, modes: tuple[str, ...] = MODE_ORDER, *, no_prompt_cach
 def vet_done(hdir: Path, modes: tuple[str, ...] = MODE_ORDER) -> bool:
     if (hdir / "vet.partial").is_file() or not (hdir / "vetted.json").exists():
         return False
-    has_ab = any(t in modes for t in ("A", "B"))
-    if has_ab and candidates_ab(hdir, modes):
-        gaps = read_dict(hdir / "driver.json").get("gaps", {})
-        if isinstance(gaps, dict) and any(str(k).startswith("dispatch:V") for k in gaps):
-            return False
     v_sha = hdir / "vet.v_inputs.sha256"
-    if v_sha.is_file() and v_sha.read_text().strip() != _vet_v_inputs_digest(hdir, modes):
+    if v_sha.is_file() and v_sha.read_text().strip() != _vet_inputs_digest(hdir, modes):
         return False
     rows = verdict.load_vetted(hdir)
     if rows is None:
@@ -1378,16 +1241,12 @@ def stage_verdict(hdir: Path) -> None:
     adm = verdict.admissibility(hdir)
     hits = lessons.post_filter(hdir)
     print(lessons.counts_line(applied=len(hits), matched=len(adm["keep"]) + len(adm["held"])))
-    keep, held, applied_ids = verdict.apply_lessons(adm, hits)
-    if applied_ids:
-        # Applying a failure_regex lesson to hold an admissible KEEP row counts as active use for prune().
-        pr_ref = str(read_dict(hdir / "state.json").get("pr") or hdir.name)
-        lessons.log_hits(pr_ref, [{"id": lid} for lid in applied_ids])
+    keep, held, _applied_ids = verdict.apply_lessons(adm, hits)
     write_json(hdir / "verdict.json", {"vetted_present": adm["vetted_present"], "keep": keep, "held": held})
     print(f"[verdict] kept {len(keep)}, held {len(held)}")
 
 
-# ------------------------------------------------------------------ driver
+# ------------------------------------------------------------------ driver & consolidated entry pipeline
 
 def _completed_hunt_meta(hdir: Path, pv: str) -> dict[str, Any] | None:
     done_path = hdir / "hunt_done.json"
@@ -1445,7 +1304,7 @@ def _record_hunt_done(hdir: Path, target: str, pv: str, modes: tuple[str, ...]) 
 
 
 def _requests_done(hdir: Path, modes: tuple[str, ...]) -> bool:
-    for t in ("A", "B", "D"):
+    for t in ("A", "B"):
         if t in modes and not (hdir / t / "request.json").exists():
             return False
     if "R" in modes:
@@ -1459,8 +1318,6 @@ def _run_done(hdir: Path, modes: tuple[str, ...]) -> bool:
     if "A" in modes and (not (_run_committed(hdir, "A") and (hdir / "A" / "retry.done").exists()) or "run:A" in g):
         return False
     if "B" in modes and (not _run_committed(hdir, "B") or "run:B" in g):
-        return False
-    if "D" in modes and (not _run_committed(hdir, "D") or "run:D" in g):
         return False
     return not ("R" in modes and (hdir / "R" / "request.json").exists()
                 and (not _run_committed(hdir, "R") or "run:R" in g))
@@ -1498,8 +1355,6 @@ def _gap_for_active_modes(key: str, modes: tuple[str, ...]) -> bool:
     tag = key.split(":", 2)[1]
     if tag.startswith("vet"):
         return True
-    if tag.startswith("V"):
-        return any(m in modes for m in ("A", "B"))
     return bool(tag) and tag[0] in modes
 
 
@@ -1510,7 +1365,7 @@ def _hunt_complete(hdir: Path, modes: tuple[str, ...]) -> bool:
         return False
     if (hdir / "state.json").exists() and not ((hdir / "old_tests.json").is_file() and (hdir / "pr_tests.json").is_file()):
         return False
-    if not (v_done(hdir, modes) and vet_done(hdir, modes)):
+    if not vet_done(hdir, modes):
         return False
     if not all((hdir / f).is_file() for f in ("verdict.json", "findings.json", "audit.md")):
         return False
@@ -1532,7 +1387,7 @@ def _archived_batches_missing_modes(hdir: Path, modes: tuple[str, ...]) -> bool:
     for bdir in broot.iterdir():
         if not bdir.is_dir() or not bdir.name.startswith("batch_"):
             continue
-        for t in ("A", "B", "D"):
+        for t in ("A", "B"):
             if t in modes and not (bdir / t / "request.json").exists():
                 return True
     return False
@@ -1548,11 +1403,157 @@ def _ensure_review_verdicts(hdir: Path) -> None:
         review_threads.compute_verdicts(hdir)
 
 
+def _run_tag_in_process(
+    target: str,
+    hdir: Path,
+    state: dict[str, Any],
+    tag: str,
+    *,
+    dispatch_cmd: str | None = None,
+    no_prompt_cache: bool | None = None,
+) -> dict[str, Any]:
+    """Run one tag in-process (one repair round on CompileError when dispatching), then base-vet."""
+    repaired = False
+    try:
+        run_tbl = run.cmd_run(hdir, state, tag)
+    except run.CompileError as err:
+        if not dispatch_cmd and not (dispatch_one is not _ORIG_DISPATCH_ONE):
+            raise
+        (hdir / f"compile_{tag}.log").write_text(str(err))
+        build_requests.main(target, "repair", tag)
+        response = hdir / tag / "response.json"
+        prev_resp = hdir / tag / "response.prev.json"
+        response.unlink(missing_ok=True)
+        try:
+            repaired = True
+            ok, _, _ = _call_dispatch(
+                hdir,
+                f"{tag}:repair",
+                hdir / tag / "request.repair.json",
+                strict_schema=True,
+                no_prompt_cache=no_prompt_cache,
+                dispatch_cmd=dispatch_cmd,
+            )
+            if not ok:
+                raise InfraError(f"repair dispatch failed for {tag}")
+        except (InfraError, subprocess.TimeoutExpired):
+            if prev_resp.is_file():
+                response.write_text(prev_resp.read_text())
+            raise
+        run_tbl = run.cmd_run(hdir, state, tag)
+    base_tbl = run.cmd_base(hdir, state, tag)
+    return {"run": run_tbl, "base": base_tbl, **({"repaired": True} if repaired else {})}
+
+
+def run_entry_pipeline(
+    target: str,
+    hdir: Path,
+    state: dict[str, Any],
+    *,
+    modes: tuple[str, ...] = DEFAULT_MODES,
+    dispatch_cmd: str | None = None,
+    no_prompt_cache: bool | None = None,
+    in_process: bool = False,
+    pre_recorded: bool = False,
+    isolate_errors: bool = False,
+    vet: bool = True,
+    cover: bool = True,
+    write_report: bool = True,
+    whole_pr_step: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Orchestrate one batch/entry across A/B/R requests, dispatch, execution, base vetting, review verdicts,
+    skeptic vetting, coverage, admissibility, and report generation."""
+    base_tags = tuple(t for t in BASE_TAGS if t in modes)
+    out: dict[str, Any] = {"tag_results": {}, "report_written": False}
+
+    if in_process:
+        active_tags = tuple(t for t in HUNTER_TAGS if t in modes)
+        if not pre_recorded and dispatch_cmd is not None:
+            if "R" in modes and not _r_requests_done(hdir):
+                build_requests.main(target, "review")
+            if "A" in modes or "B" in modes:
+                build_requests.main(target, "hunters")
+                for m in ("A", "B"):
+                    if m not in modes:
+                        for name in ("request.json", "request.md"):
+                            (hdir / m / name).unlink(missing_ok=True)
+            for tag in active_tags:
+                req_path = hdir / tag / "request.json"
+                resp_path = hdir / tag / "response.json"
+                if req_path.is_file() and not resp_path.is_file():
+                    _call_dispatch(hdir, tag, req_path, strict_schema=True,
+                                   no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd)
+        for tag in active_tags:
+            if not (hdir / tag / "response.json").is_file():
+                continue
+            try:
+                out["tag_results"][tag] = _run_tag_in_process(
+                    target, hdir, state, tag,
+                    dispatch_cmd=dispatch_cmd, no_prompt_cache=no_prompt_cache,
+                )
+            except run.CompileError as err:
+                if not isolate_errors:
+                    raise
+                repaired = (hdir / tag / "request.repair.json").is_file()
+                row: dict[str, Any] = {"compile_error": str(err)[-400:]}
+                if repaired:
+                    row["repaired"] = True
+                out["tag_results"][tag] = row
+            except InfraError as err:
+                if not isolate_errors:
+                    raise
+                out["tag_results"][tag] = {"error": str(err)[-400:]}
+        if "R" in modes and (hdir / "R" / "threads.json").is_file() and (hdir / "R" / "response.json").is_file():
+            out["review"] = review_threads.compute_verdicts(hdir).get("verdicts", {})
+        if whole_pr_step is not None:
+            whole_pr_step()
+        if vet and not (pre_recorded and dispatch_cmd is None):
+            stage_vet(hdir, modes, no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd)
+        if cover and "A" in modes and (hdir / "run_A.json").is_file() and not cover_done(hdir, modes):
+            run.cmd_cover(hdir, state, "A")
+        if vet and (hdir / "vetted.json").is_file():
+            stage_verdict(hdir)
+        if write_report and (hdir / "state.json").is_file():
+            out["report"] = report.write(hdir, target)
+            out["report_written"] = True
+        return out
+
+    step(hdir, "requests", lambda: _requests_done(hdir, modes),
+         lambda: stage_requests(target, hdir, modes))
+    if not pre_recorded:
+        step(hdir, "dispatch", lambda: dispatched(hdir, modes),
+             lambda: stage_dispatch(hdir, modes, no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd))
+    step(hdir, "run", lambda: _run_done(hdir, modes),
+         lambda: stage_run(target, hdir, modes, no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd))
+    step(hdir, "base", lambda: not any(base_pending(hdir, t) for t in base_tags),
+         lambda: stage_base(target, hdir, modes))
+    if "R" in modes:
+        _ensure_review_verdicts(hdir)
+        if (hdir / "review_verdicts.json").is_file():
+            out["review"] = read_dict(hdir / "review_verdicts.json").get("verdicts", {})
+    if whole_pr_step is not None:
+        whole_pr_step()
+    if vet:
+        step(hdir, "vet", lambda: vet_done(hdir, modes),
+             lambda: stage_vet(hdir, modes, no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd))
+    if cover:
+        step(hdir, "cover", lambda: cover_done(hdir, modes), lambda: stage_cover(target, hdir))
+    over_budget(hdir)
+    if vet:
+        step(hdir, "verdict", lambda: False, lambda: stage_verdict(hdir))
+    if write_report:
+        def _do_report() -> None:
+            out["report"] = report.write(hdir, target)
+            out["report_written"] = True
+        step(hdir, "report", lambda: False, _do_report)
+    return out
+
+
 def drive(target: str, fresh: bool = False, *, force: bool = False, modes: tuple[str, ...] = DEFAULT_MODES,
           no_prompt_cache: bool | None = None, first_batch: bool = False) -> int:
     hdir = hunt_dir(target)
     with driver_lock(hdir, target):
-        print(trusted.check())
+        print(_base_trusted_check(SKILL_DIR))
         _require_pr_isolation(target)
         pv = build_requests.prompt_version(SKILL_DIR, SCHEMA_VERSION)
         step(hdir, "prepare", lambda: False, lambda: stage_prepare(target, hdir, fresh=fresh or force))
@@ -1593,30 +1594,26 @@ def drive(target: str, fresh: bool = False, *, force: bool = False, modes: tuple
             print("[hunt] skip: no huntable source files (docs-only/test-only diff; see skipped.log)")
             return 0
         base_tags = tuple(t for t in BASE_TAGS if t in modes)
-        while True:
-            _sync_modes_in_state(hdir, modes, first_batch=first_batch)
-            step(hdir, "requests", lambda: _requests_done(hdir, modes),
-                 lambda: stage_requests(target, hdir, modes))
-            step(hdir, "dispatch", lambda: dispatched(hdir, modes),
-                 lambda: stage_dispatch(hdir, modes, no_prompt_cache=no_prompt_cache))
-            step(hdir, "run", lambda: _run_done(hdir, modes),
-                 lambda: stage_run(target, hdir, modes, no_prompt_cache=no_prompt_cache))
-            step(hdir, "base", lambda: not any(base_pending(hdir, t) for t in base_tags),
-                 lambda: stage_base(target, hdir, modes))
-            if "R" in modes:
-                _ensure_review_verdicts(hdir)
+        report_written = False
+
+        def _whole_pr_steps() -> None:
             step(hdir, "old_tests", lambda: (hdir / "old_tests.json").exists(),
                  lambda: expect_ok(script("old_tests.py", target), "old_tests.py"))
             step(hdir, "pr_tests", lambda: (hdir / "pr_tests.json").exists(),
                  lambda: expect_ok(script("pr_tests.py", target), "pr_tests.py"))
-            step(hdir, "vet_v", lambda: v_done(hdir, modes),
-                 lambda: stage_v(target, hdir, modes, no_prompt_cache=no_prompt_cache))
-            step(hdir, "vet", lambda: vet_done(hdir, modes),
-                 lambda: stage_vet(hdir, modes, no_prompt_cache=no_prompt_cache))
-            step(hdir, "cover", lambda: cover_done(hdir, modes), lambda: stage_cover(target, hdir))
-            over_budget(hdir)
-            step(hdir, "verdict", lambda: False, lambda: stage_verdict(hdir))
-            step(hdir, "report", lambda: False, lambda: report.write(hdir, target))
+
+        while True:
+            _sync_modes_in_state(hdir, modes, first_batch=first_batch)
+            pipe = run_entry_pipeline(
+                target,
+                hdir,
+                read_dict(hdir / "state.json"),
+                modes=modes,
+                no_prompt_cache=no_prompt_cache,
+                whole_pr_step=_whole_pr_steps,
+            )
+            if pipe.get("report_written"):
+                report_written = True
             state = read_dict(hdir / "state.json")
             cur_batch = int(state.get("batch") or 1)
             total_batches = int(state.get("batches") or 1)
@@ -1629,7 +1626,173 @@ def drive(target: str, fresh: bool = False, *, force: bool = False, modes: tuple
                 expect_ok(script("ctx.py", target, "--batch", str(next_batch)), f"ctx.py --batch {next_batch}")
         if _hunt_complete(hdir, modes):
             _record_hunt_done(hdir, target, pv, modes)
+        if report_written:
+            ledger.record(target, hdir=hdir)
     return 0
+
+
+def _match_response_file(files: list[Any], unit: str, test_name: str) -> tuple[str, str] | None:
+    short_name = test_name.split(" ")[-1].split("/")[0]
+    matches: list[tuple[str, str]] = []
+    for f in files:
+        if not isinstance(f, dict) or not isinstance(f.get("path"), str):
+            continue
+        fpath = f["path"]
+        funit = fpath if fpath.endswith((".ts", ".tsx", ".js", ".jsx")) else Path(fpath).parent.as_posix()
+        if fpath == unit or funit == unit:
+            matches.append((fpath, str(f.get("content", ""))))
+    if not matches:
+        return None
+    if short_name:
+        for fpath, content in matches:
+            if short_name in content:
+                return fpath, content
+    return matches[0]
+
+
+def _resolve_kept_file(
+    row: dict[str, Any],
+    search_dirs: list[Path],
+) -> tuple[Path, str, str, str]:
+    source = str(row.get("source", ""))
+    rid = str(row.get("id", ""))
+    repro = str(row.get("repro_cmd", "")).strip()
+    tags = ("A2", "A") if source == "A" else (source,)
+    if source in ("A", "B"):
+        unit, _, test_name = rid.partition("::")
+        for require_base_match in (True, False):
+            for bdir in search_dirs:
+                for tag in tags:
+                    if require_base_match:
+                        base_doc = read_dict(bdir / f"base_{tag}.json")
+                        if base_doc.get(rid) != verdict.Verdict.NEW_PR_BUG.value:
+                            continue
+                    files = read_dict(bdir / tag / "response.json").get("files")
+                    if not isinstance(files, list):
+                        continue
+                    matched = _match_response_file(files, unit, test_name)
+                    if matched is not None:
+                        return bdir, tag, matched[0], matched[1]
+    elif source == "R":
+        for bdir in search_dirs:
+            resp = read_dict(bdir / "R" / "response.json")
+            files = resp.get("files")
+            if not isinstance(files, list) or not files:
+                continue
+            cand_tids: list[str] = []
+            rv_item = read_dict(bdir / "review_verdicts.json").get("verdicts", {}).get(rid)
+            if isinstance(rv_item, dict) and isinstance(rv_item.get("tests"), dict):
+                base_r = read_dict(bdir / "base_R.json")
+                failing_tids = [str(k) for k, v in rv_item["tests"].items() if v == verdict.Verdict.FAIL_3_OF_3.value]
+                for tid in failing_tids:
+                    if base_r.get(tid) == verdict.Verdict.NEW_PR_BUG.value:
+                        cand_tids.append(tid)
+                cand_tids.extend(tid for tid in failing_tids if tid not in cand_tids)
+                cand_tids.extend(str(k) for k in rv_item["tests"] if str(k) not in cand_tids)
+            for c in resp.get("claims") or []:
+                if isinstance(c, dict) and str(c.get("id", "")) == rid and isinstance(c.get("tests"), list):
+                    for t in c["tests"]:
+                        ts = str(t)
+                        if ts not in cand_tids:
+                            cand_tids.append(ts)
+            if "--only" in repro:
+                with suppress(ValueError):
+                    parts = shlex.split(repro)
+                    idx = parts.index("--only")
+                    if idx + 1 < len(parts) and parts[idx + 1] not in cand_tids:
+                        cand_tids.append(parts[idx + 1])
+            for tid in cand_tids:
+                if "::" in tid:
+                    unit, _, test_name = tid.partition("::")
+                    matched = _match_response_file(files, unit, test_name)
+                    if matched is not None:
+                        return bdir, "R", matched[0], matched[1]
+                else:
+                    for f in files:
+                        if isinstance(f, dict) and isinstance(f.get("path"), str) and tid in str(f.get("content", "")):
+                            return bdir, "R", f["path"], str(f.get("content", ""))
+    raise InfraError(f"cannot locate test file for kept NEW_PR_BUG finding {rid} ({source})")
+
+
+def export_tests(target: str, out_dir: Path | None = None, *, force: bool = False) -> dict[str, Any]:
+    """Materialize kept NEW_PR_BUG tests (A, B, R) into a target directory with export_manifest.json."""
+    hdir = hunt_dir(target)
+    keep, _ = ledger.resolved_verdicts(hdir, require_verdict_json=False)
+    kept_bugs = [
+        r for r in keep
+        if isinstance(r, dict)
+        and str(r.get("source", "")) in ("A", "B", "R")
+        and (r.get("mechanical_verdict") or verdict.mechanical_verdict(hdir, r)) == verdict.Verdict.NEW_PR_BUG.value
+    ]
+    if not kept_bugs:
+        print("[export] 0 kept NEW_PR_BUG tests")
+        return {"target": target, "count": 0, "files": []}
+
+    all_bdirs = ledger._batch_dirs(hdir)
+    archived_batches = [b for b in reversed(all_bdirs) if b != hdir]
+    search_dirs = [hdir, *archived_batches]
+    out_root = (out_dir or (hdir / "exported")).resolve()
+
+    groups: dict[tuple[Path, str, str], dict[str, Any]] = {}
+    for row in kept_bugs:
+        rid = str(row.get("id", ""))
+        bdir, tag, rel_path, content = _resolve_kept_file(row, search_dirs)
+        if not rel_path or not run.HUNT_FILE.match(Path(rel_path).name):
+            raise InfraError(f"invalid hunt test path {rel_path!r} for {rid}")
+        try:
+            dest = hunt_common.under(out_root, rel_path)
+        except ValueError as e:
+            raise InfraError(str(e)) from e
+        key = (bdir, tag, rel_path)
+        grp = groups.setdefault(key, {
+            "batch_dir": bdir,
+            "tag": tag,
+            "rel_path": rel_path,
+            "dest": dest,
+            "content": content,
+            "test_ids": [],
+            "repro_cmds": [],
+        })
+        if rid and rid not in grp["test_ids"]:
+            grp["test_ids"].append(rid)
+        rcmd = str(row.get("repro_cmd") or "").strip()
+        if rcmd and rcmd not in grp["repro_cmds"]:
+            grp["repro_cmds"].append(rcmd)
+
+    manifest_path = out_root / "export_manifest.json"
+    candidate_dests = {g["dest"] for g in groups.values()} | {manifest_path}
+    preexisting = sorted(p for p in candidate_dests if p.exists())
+    if preexisting and not force:
+        raise InfraError(
+            "refusing to overwrite existing exported file(s) without --force: "
+            + ", ".join(str(p) for p in preexisting[:5])
+        )
+
+    manifest_files: list[dict[str, Any]] = []
+    for key in sorted(groups, key=lambda k: (k[0].name, k[1], k[2])):
+        g = groups[key]
+        dest = g["dest"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        header = f"// Exported by MatterWolf hunt.py export for {target}: {', '.join(g['test_ids'])}\n"
+        dest.write_text(header + g["content"], encoding="utf-8")
+        manifest_files.append({
+            "path": g["rel_path"],
+            "exported_path": str(dest),
+            "source": g["tag"],
+            "batch": g["batch_dir"].name,
+            "test_ids": g["test_ids"],
+            "repro_cmds": g["repro_cmds"],
+        })
+
+    manifest = {
+        "target": target,
+        "count": len(manifest_files),
+        "files": manifest_files,
+    }
+    write_json(manifest_path, manifest)
+    total_tests = sum(len(f["test_ids"]) for f in manifest_files)
+    print(f"[export] exported {len(manifest_files)} file(s) ({total_tests} kept NEW_PR_BUG test(s)) to {out_root}")
+    return manifest
 
 
 def parse_modes(raw: str) -> tuple[str, ...] | None:
@@ -1640,8 +1803,47 @@ def parse_modes(raw: str) -> tuple[str, ...] | None:
     return tuple(m for m in MODE_ORDER if m in picked)
 
 
+def _export_main(args: list[str]) -> int:
+    if any(a in ("-h", "--help") for a in args):
+        print(__doc__)
+        return 0
+    out_dir: Path | None = None
+    force = False
+    target: str | None = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--force":
+            force = True
+        elif a == "--out" or a.startswith("--out="):
+            val = a.split("=", 1)[1] if "=" in a else (args[i + 1] if i + 1 < len(args) else "")
+            if "=" not in a:
+                i += 1
+            if not val:
+                print(__doc__)
+                return 1
+            out_dir = Path(val)
+        elif a.startswith("-") or target is not None:
+            print(__doc__)
+            return 1
+        else:
+            target = a
+        i += 1
+    if target is None:
+        print(__doc__)
+        return 1
+    try:
+        export_tests(target, out_dir=out_dir, force=force)
+        return 0
+    except InfraError as e:
+        print(f"INFRA_ERROR {e}")
+        return 2
+
+
 def main(argv: list[str]) -> int:
     args = argv[1:]
+    if args and args[0] == "export":
+        return _export_main(args[1:])
     if any(a in ("-h", "--help") for a in args):
         print(__doc__)
         return 0

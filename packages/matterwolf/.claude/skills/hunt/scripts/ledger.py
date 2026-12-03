@@ -36,7 +36,7 @@ from hunt_common import (
     under,
     write_json,
 )
-from verdict import admissibility, mechanical_fix, mechanical_verdict, row_errors
+from verdict import admissibility, disposition_for, mechanical_fix, mechanical_verdict, row_errors
 from verdicts import Verdict
 
 _BAD_RUN = frozenset({Verdict.FLAKY, Verdict.SKIP, "(package failed)"})
@@ -556,11 +556,18 @@ def _tier_and_gaps(hdir: Path, counts: dict[str, int],
     has_driver_gaps = isinstance(driver_gaps, dict) and bool(driver_gaps)
     driver_gap_lines = sorted(f"{k}: {v}" for k, v in driver_gaps.items()) if isinstance(driver_gaps, dict) and driver_gaps else []
 
+    verify_server = read_optional_dict(hdir / "verify_server.json")
+    raw_sub = verify_server.get("base_substitution")
+    base_sub = raw_sub.strip() if isinstance(raw_sub, str) and raw_sub.strip() else ""
+    sub_gap_lines = ([base_sub if base_sub.startswith("BASE_SUBSTITUTION") else f"BASE_SUBSTITUTION: {base_sub}"]
+                     if base_sub else [])
+
     gaps = (
         unvetted
         or has_held
         or mode_gaps
         or has_driver_gaps
+        or bool(base_sub)
         or has_pending_r
         or r_compile_gap
         or r_gaps
@@ -577,7 +584,7 @@ def _tier_and_gaps(hdir: Path, counts: dict[str, int],
         return "High-Confidence Clean", []
     unmeasured = [line for bdir in _batch_dirs(hdir) for line in _unmeasured(bdir)]
     return ("Partial or Unverified Coverage",
-            (["unvetted findings"] if unvetted else []) + driver_gap_lines + unmeasured + races + dismissed_gap)
+            (["unvetted findings"] if unvetted else []) + driver_gap_lines + sub_gap_lines + unmeasured + races + dismissed_gap)
 
 
 def _export_escapes(hdir: Path, state: dict[str, Any], pr_key: str,
@@ -700,6 +707,24 @@ def record(pr: str, hdir: Path | None = None, out_path: Path | None = None) -> d
     tier, tier_gaps = _tier_and_gaps(
         hdir, counts, reached, executable, deferred_count, batches_hunted, batches_total, mode_gaps, verdicts,
     )
+    dispositions: dict[str, int] = {"defect": 0, "environment": 0, "test": 0}
+    keep_rows, not_kept_rows = resolved_verdicts(hdir, require_verdict_json=False)
+    for r in keep_rows:
+        if isinstance(r, dict):
+            dispositions[disposition_for(r)] += 1
+    for h in not_kept_rows:
+        if not isinstance(h, dict):
+            continue
+        row = h.get("row")
+        if isinstance(row, dict):
+            reasons = h.get("reasons")
+            reason_list = [str(x) for x in reasons] if isinstance(reasons, list) else None
+            dispositions[disposition_for(row, reason_list)] += 1
+    driver_gaps = read_optional_dict(hdir / "driver.json").get("gaps")
+    if isinstance(driver_gaps, dict):
+        for gap_msg in driver_gaps.values():
+            if gap_msg:
+                dispositions["environment"] += 1
     usage_info, test_runtime_s = _collect_ledger_telemetry(hdir)
     entry: dict[str, Any] = {
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -713,6 +738,7 @@ def record(pr: str, hdir: Path | None = None, out_path: Path | None = None) -> d
         "deferred_count": deferred_count,
         "confidence_tier": tier,
         "gaps": tier_gaps,
+        "dispositions": dispositions,
         "modes": counts,
         "mode_a_reached": reached,
         "mode_a_executable": executable,

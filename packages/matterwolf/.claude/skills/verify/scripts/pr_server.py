@@ -3,9 +3,11 @@
 # See LICENSE.txt for license information.
 """A PR's server for /verify, from the mattermost repo's own e2e stack (e2e-tests/.ci): a published image, no build.
 
-usage: pr_server.py images <pr> [--pull]   print the enterprise image tags of the PR head and its merge-base;
+usage: pr_server.py images <pr> [--pull] [--hunt-dir <path>] [--json]
+                                           print the enterprise image tags of the PR head and its merge-base;
                                            --pull pulls both at once (start it in the background when the hunt starts:
-                                           a cold pull is 10-15 min, the check itself seconds)
+                                           a cold pull is 10-15 min, the check itself seconds); --json includes
+                                           "base_substitution"; --hunt-dir (or $HUNT_DIR) records verify_server.json
        pr_server.py up <image> [--e2e <dir>] [--flags A,B] [--flags-from-diff <base>..<head>] [--require-license]
                                            run the repo stack on that image (http://localhost:8065), replacing a server
                                            on another build (its volumes are dropped), check the running build is that image, then seed an admin for /verify
@@ -402,10 +404,27 @@ def down(e2e: Path) -> None:
         make(e2e, "stop-server", f"{IMAGE_REPO}:master")
 
 
+def record_verify_server(hdir: Path, substitution: str | None, imgs: dict[str, str] | None = None) -> Path:
+    """Persist BASE_SUBSTITUTION metadata into <hdir>/verify_server.json (clearing to null when None)."""
+    hdir.mkdir(parents=True, exist_ok=True)
+    path = hdir / "verify_server.json"
+    data: dict[str, Any] = {}
+    if path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            existing = json.loads(path.read_text())
+            if isinstance(existing, dict):
+                data = existing
+    data["base_substitution"] = substitution
+    if imgs is not None:
+        data["images"] = dict(imgs)
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    return path
+
+
 def main(argv: list[str]) -> None:
     argv = list(argv)
     opts: dict[str, str] = {}
-    for name in ("--e2e", "--flags", "--flags-from-diff"):
+    for name in ("--e2e", "--flags", "--flags-from-diff", "--hunt-dir"):
         if name in argv:
             i = argv.index(name)
             if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
@@ -414,16 +433,25 @@ def main(argv: list[str]) -> None:
             del argv[i:i + 2]
     e2e = Path(opts["--e2e"]) if "--e2e" in opts else default_e2e()
     require_license = "--require-license" in argv
-    argv = [a for a in argv if a != "--require-license"]
-    if (("--flags" in opts or "--flags-from-diff" in opts) or require_license) and argv[:1] != ["up"]:
-        sys.exit(__doc__)
     pull_too = "--pull" in argv
-    args = [a for a in argv if a != "--pull"]
-    if args[:1] == ["images"] and len(args) == 2:
+    json_out = "--json" in argv
+    args = [a for a in argv if a not in ("--require-license", "--pull", "--json")]
+    cmd = args[:1]
+    if (("--flags" in opts or "--flags-from-diff" in opts) or require_license) and cmd != ["up"]:
+        sys.exit(__doc__)
+    if (pull_too or "--hunt-dir" in opts or json_out) and cmd != ["images"]:
+        sys.exit(__doc__)
+    if cmd == ["images"] and len(args) == 2:
         imgs, substitution = substitute_base(pr_images(args[1]))
-        print(json.dumps(imgs))
-        if substitution:
-            print(substitution)
+        hunt_dir_raw = opts.get("--hunt-dir") or os.environ.get("HUNT_DIR")
+        if hunt_dir_raw:
+            record_verify_server(Path(hunt_dir_raw), substitution, imgs)
+        if json_out:
+            print(json.dumps({**imgs, "base_substitution": substitution}))
+        else:
+            print(json.dumps(imgs))
+            if substitution:
+                print(substitution)
         if pull_too:
             failed = []
             with ThreadPoolExecutor(2) as ex:
@@ -433,7 +461,7 @@ def main(argv: list[str]) -> None:
                         failed.append(f"{side} ({imgs[side]}): {err}")
             if failed:
                 raise InfraError(f"image pull failed: {'; '.join(failed)}")
-    elif args[:1] == ["up"] and len(args) == 2:
+    elif cmd == ["up"] and len(args) == 2:
         flags = parse_flags(opts.get("--flags", "")) if "--flags" in opts else []
         if "--flags-from-diff" in opts:
             flags = sorted({*flags, *flags_from_diff(opts["--flags-from-diff"])}, key=str.upper)
