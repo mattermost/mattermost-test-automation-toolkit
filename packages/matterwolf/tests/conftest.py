@@ -1,6 +1,6 @@
 # Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
 # See LICENSE.txt for license information.
-"""Shared pytest fixtures, path constants, and test helpers for diff-bug-hunter."""
+"""Shared pytest fixtures, path constants, and test helpers for MatterWolf."""
 from __future__ import annotations
 
 import http.server
