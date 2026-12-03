@@ -51,7 +51,7 @@
               "DROP",
               "HELD"
             ],
-            "description": "Model decision. KEEP is necessary but not sufficient for the author, except for a NEW_PR_BUG whose fix verdict is STRONG: that row is admitted regardless of the skeptic decision."
+            "description": "Model decision. KEEP is necessary for author admission (a STRONG fix-commit verdict never overrides DROP/HELD). STRONG is still used by the ledger/eval for the Bug Proven tier on rows that already KEEP."
           },
           "reason": {
             "type": "string",

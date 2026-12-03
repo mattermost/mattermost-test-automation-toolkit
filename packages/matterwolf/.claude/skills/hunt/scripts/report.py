@@ -4,15 +4,16 @@
 """Driver output: findings.json (author-facing KEEP items only), audit.md (tiers, gaps, HELD, telemetry), and PR comments.
 
 usage: report.py <pr | base..head | base...head>
-       report.py comment <pr | base..head | base...head>        the sticky PR comment, empty when not high-signal
+       report.py comment <pr | base..head | base...head>        sticky PR comment (post lane only), empty when not high-signal
+       report.py comment --triage <pr | ...>                    offline triage draft for author confirm (never sticky by default)
        report.py comment-clear <pr | base..head | base...head>  the note that replaces it after a later clean hunt
 
 findings.json is a JSON array; each item matches finding.schema.json. It is built from the rows verdict.json keeps, so
 every item already passed verdict.admissibility(). Kept rows are grouped by root cause before they reach the author:
 rows that name the exact same file_line are one bug. The group's most severe row is the item; the others go in its
 `related` list. Rows on different lines are never merged, so a duplicate can remain but a distinct bug is never
-hidden. The skeptic's `reason` is the impact sentence, except on a row admitted by its STRONG fix over the skeptic's
-decision, whose impact is the mechanical result; NOT_CHECKED lists what the driver does not verify.
+hidden. The skeptic's `reason` is the impact sentence (live admission always requires decision KEEP; a STRONG fix is
+eval/ledger evidence for the "Bug Proven" tier only); NOT_CHECKED lists what the driver does not verify.
 audit.md keeps everything else: the confidence tier with its gaps, HELD rows with reasons, coverage floor, and the
 telemetry summary (wall seconds, tokens and cost per stage and in total).
 """
@@ -31,18 +32,29 @@ from typing import Any
 
 import ledger
 import telemetry
-from hunt_common import hunt_dir, read_dict, read_optional_json, read_state, write_json
+from hunt_common import hunt_dir, read_dict, read_optional_json, read_state, scratch, write_json
 from verdict import disposition_counts, disposition_for
 from verdicts import Verdict
 
-FINDING_KEYS = ("impact", "severity", "disposition", "actor_roles", "entry_point", "repro_cmd", "base_result",
+FINDING_KEYS = ("impact", "severity", "disposition", "lane", "actor_roles", "entry_point", "repro_cmd", "base_result",
                 "head_result", "contradicts", "file_line", "checked", "not_checked", "root_cause")
+LANE_POST = "post"
+LANE_TRIAGE = "triage"
 _SEVERITY_RANK = {"critical": 0, "major": 1, "minor": 2}
 NOT_CHECKED = ["actor roles: the role matrix is not run by the driver",
                "PR text: no check of the description or commit message (contradicts is null)"]
 _HIGH_SIGNAL_TIERS = frozenset({"Bug Proven", "Regression, needs review", "Behaviour change, needs review"})
 COMMENT_MARKER = "<!-- matterwolf-report -->"
+REACTION_FEEDBACK_MARKER = "react with 👍 or 👎"
 _TIER_LINE_RE = re.compile(r"^- Confidence tier:\s+\*\*(.+?)\*\*", re.M)
+_MAX_POSTED_FINDINGS = 3  # author-facing sticky comment only; findings.json keeps the full keep list
+
+
+def posting_blocked() -> bool:
+    """True when HUNT_SHADOW_ONLY=1 or a POSTING_DISABLED marker exists under HUNT_SCRATCH (auto-demote after a confirmed FP)."""
+    if os.environ.get("HUNT_SHADOW_ONLY", "").strip() == "1":
+        return True
+    return (scratch() / "POSTING_DISABLED").is_file()
 
 
 def _impact(row: dict[str, Any]) -> str:
@@ -60,10 +72,12 @@ def finding(row: dict[str, Any]) -> dict[str, Any]:
                f"caller: {row.get('caller')}", f"evidence: {row.get('evidence_path')}"]
     if row.get("fix_check"):
         checked.append(f"fix check: {row['fix_check']}")
+    lane = LANE_TRIAGE if base_result in (Verdict.NEW_API.value, "DIFF") else LANE_POST
     return {
         "impact": _impact(row),
         "severity": row["severity"],
         "disposition": disposition_for(row),
+        "lane": lane,
         "actor_roles": [],
         "entry_point": row["entry_point"],
         "repro_cmd": row["repro_cmd"],
@@ -74,6 +88,47 @@ def finding(row: dict[str, Any]) -> dict[str, Any]:
         "checked": checked,
         "not_checked": list(NOT_CHECKED),
     }
+
+
+def collect_triage(hdir: Path, held: list[dict[str, Any]], triage_findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build triage lane items: NEW_API keeps, HELD, old_tests breaks, Stage0 promises / gaps."""
+    items: list[dict[str, Any]] = list(triage_findings)
+    for h in held:
+        row = h.get("row") if isinstance(h, dict) else None
+        if not isinstance(row, dict):
+            continue
+        items.append({
+            "kind": "held",
+            "lane": LANE_TRIAGE,
+            "id": row.get("id"),
+            "source": row.get("source"),
+            "reasons": h.get("reasons") or [],
+            "disposition": disposition_for(row, [str(x) for x in (h.get("reasons") or [])]),
+        })
+    old = read_dict(hdir / "old_tests.json")
+    for row in old.get("results") or old.get("tests") or []:
+        if not isinstance(row, dict):
+            continue
+        verdict = str(row.get("verdict") or row.get("result") or "")
+        if verdict in (Verdict.OLD_TEST_BREAKS.value, Verdict.OLD_TEST_SOMETIMES_BREAKS.value,
+                       "OLD_TEST_BREAKS", "OLD_TEST_SOMETIMES_BREAKS"):
+            items.append({"kind": "old_test", "lane": LANE_TRIAGE, "verdict": verdict,
+                          "id": row.get("id") or row.get("name"), "path": row.get("path") or row.get("file")})
+    stage0 = read_dict(hdir / "breakers" / "stage0.json")
+    for p in stage0.get("promises") or []:
+        if isinstance(p, dict):
+            items.append({"kind": "promise", "lane": LANE_TRIAGE, **p})
+    for g in stage0.get("gaps") or []:
+        items.append({"kind": "stage0_gap", "lane": LANE_TRIAGE, "gap": g})
+    pr = read_dict(hdir / "pr_tests.json")
+    for row in pr.get("results") or pr.get("tests") or []:
+        if not isinstance(row, dict):
+            continue
+        v = str(row.get("verdict") or row.get("result") or "")
+        if "FAIL" in v:
+            items.append({"kind": "pr_test", "lane": LANE_TRIAGE, "verdict": v,
+                          "id": row.get("id") or row.get("name")})
+    return items
 
 
 def group_root_causes(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -152,14 +207,26 @@ def write(hdir: Path, target: str) -> dict[str, Any]:
         is_drop = str(h.get("row", {}).get("decision", "")).upper() == Verdict.DROP.value
         (dropped if is_drop else held).append(h)
     driver_gaps = sorted(f"{k}: {v}" for k, v in read_dict(hdir / "driver.json").get("gaps", {}).items())
-    findings = grouped_findings(keep)
-    for f in findings:
+    all_findings = grouped_findings(keep)
+    for f in all_findings:
         if set(FINDING_KEYS) - set(f):
             raise ValueError("finding is missing keys")
+    post_findings = [f for f in all_findings if f.get("lane") == LANE_POST]
+    triage_from_keep = [f for f in all_findings if f.get("lane") == LANE_TRIAGE]
+    # Sticky / export surface is post lane only (precision).
+    findings = post_findings
     write_json(hdir / "findings.json", findings)
+    triage_items = collect_triage(hdir, held, triage_from_keep)
+    write_json(hdir / "triage.json", triage_items)
     tier, gaps, reached, executable = _tier(hdir, state, keep, driver_gaps, held=len(held))
+    if not findings and triage_items and tier == "No finding survived vetting":
+        tier = "Partial or Unverified Coverage"
+        gaps = list(dict.fromkeys([*gaps, f"{len(triage_items)} triage-lane item(s) (not posted)"]))
     disp_counts = disposition_counts(keep, not_kept, read_dict(hdir / "driver.json").get("gaps"))
+    funnel = ledger.hunt_funnel(hdir)
     rows, wall, tokens, cost = _telemetry_table(hdir)
+    cache_hit = funnel.get("cache_hit_pct")
+    cache_line = f"- Cache hit %: {cache_hit}" if cache_hit is not None else "- Cache hit %: n/a"
     lines = [
         f"# Hunt audit: {target}", "",
         f"- Head: `{prep.get('head', state.get('head', ''))}`",
@@ -167,14 +234,24 @@ def write(hdir: Path, target: str) -> dict[str, Any]:
         f"- Schema: {prep.get('schema_version', 'unversioned')}",
         f"- Confidence tier: **{tier}**", "",
         "## Summary",
-        f"- Findings kept: {len(findings)} root cause(s) from {len(keep)} test(s)",
+        f"- Findings kept (post lane): {len(findings)} root cause(s) from {len(keep)} test(s)",
+        f"- Triage lane: {len(triage_items)} item(s) (see triage.json; not sticky-commented)",
         f"- Held: {len(held)}, Dropped: {len(dropped)}, Gaps: {len(gaps)}",
         f"- Dispositions: defect={disp_counts['defect']}, environment={disp_counts['environment']}, test={disp_counts['test']}",
         "",
+        "## Funnel",
+        f"- generated: {funnel['generated']}, compiled: {funnel['compiled']}, fail_3_of_3: {funnel['fail_3_of_3']}",
+        f"- base_new_pr_bug: {funnel['base_new_pr_bug']}, kept: {funnel['kept']}",
+        cache_line,
+        "",
         f"## Gaps ({len(gaps)})", *([f"- {g}" for g in gaps] or ["- none"]), "",
-        f"## Findings kept: {len(findings)} root cause(s) from {len(keep)} test(s) (see findings.json)",
-        *[f"- `{f['root_cause']}` ({f['severity']}, disposition={f['disposition']}): {len(f.get('related', [])) + 1} test(s)"
+        f"## Findings kept (post): {len(findings)} root cause(s) (see findings.json)",
+        *[f"- `{f['root_cause']}` ({f['severity']}, disposition={f['disposition']}, lane={f.get('lane')}): "
+          f"{len(f.get('related', [])) + 1} test(s)"
           for f in findings], "",
+        f"## Triage lane ({len(triage_items)})",
+        *([f"- `{i.get('kind', 'item')}`: {i.get('id') or i.get('gap') or i.get('text') or i}"
+           for i in triage_items[:50]] or ["- none"]), "",
         f"## HELD ({len(held)})",
     ]
     for h in held:
@@ -196,12 +273,13 @@ def write(hdir: Path, target: str) -> dict[str, Any]:
               "## Telemetry", f"- Wall seconds (steps): {wall:.1f}", f"- Tokens in (cache write / cache read) / out: {tokens}",
               f"- Cost USD: {cost:.4f}", "", *rows, ""]
     (hdir / "audit.md").write_text("\n".join(lines) + "\n")
-    print(f"[report] {len(findings)} finding(s) ({len(keep)} kept tests), {len(held)} held, {len(dropped)} dropped, "
-          f"tier: {tier}")
+    print(f"[report] {len(findings)} post finding(s) ({len(keep)} kept tests), triage={len(triage_items)}, "
+          f"{len(held)} held, {len(dropped)} dropped, tier: {tier}")
     print(f"[report] {hdir / 'findings.json'}")
+    print(f"[report] {hdir / 'triage.json'}")
     print(f"[report] {hdir / 'audit.md'}")
-    return {"tier": tier, "findings": len(findings), "kept_tests": len(keep), "held": len(held),
-            "dropped": len(dropped)}
+    return {"tier": tier, "findings": len(findings), "triage": len(triage_items), "kept_tests": len(keep),
+            "held": len(held), "dropped": len(dropped)}
 
 
 def _comment_tier(hdir: Path, findings: list[dict[str, Any]]) -> str:
@@ -258,23 +336,59 @@ def _run_footer() -> str:
     return "_Full audit (`audit.md`, `findings.json`, and run logs) is available in the workflow artifacts._"
 
 
+def format_triage_comment(hdir: Path, target: str) -> str:
+    """Offline draft asking the author to confirm triage-lane items. Never used as the sticky high-signal post."""
+    items = read_optional_json(hdir / "triage.json")
+    if not isinstance(items, list) or not items:
+        return ""
+    lines = [
+        COMMENT_MARKER,
+        f"## MatterWolf triage (author confirm) — `{target}`",
+        "",
+        "These items are **not** auto-posted as proven bugs. Please confirm whether each is a real regression;",
+        "if yes, fix and add a regression test (export via `hunt.py export`).",
+        "",
+    ]
+    for i, item in enumerate(items[:20], 1):
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind") or item.get("lane") or "item"
+        label = item.get("id") or item.get("gap") or item.get("text") or item.get("root_cause") or ""
+        lines.append(f"{i}. **{kind}**: {label}")
+        if item.get("impact"):
+            lines.append(f"   - {_clip(item.get('impact'), 400)}")
+        if item.get("reasons"):
+            lines.append(f"   - reasons: {_clip(item.get('reasons'), 400)}")
+    lines += ["", "_Triage draft only — not a sticky MatterWolf Bug Hunt report._", ""]
+    return "\n".join(lines)
+
+
 def format_pr_comment(hdir: Path, target: str) -> str:
     """Format a sticky high-signal PR comment, or empty string when findings are absent or tier is low-signal."""
+    if posting_blocked():
+        return ""
     raw = read_optional_json(hdir / "findings.json")
     if not isinstance(raw, list) or not raw:
         return ""
-    findings = [item for item in raw if isinstance(item, dict)]
+    findings = [item for item in raw if isinstance(item, dict) and item.get("lane", LANE_POST) == LANE_POST]
     if not findings:
         return ""
     tier = _comment_tier(hdir, findings)
     if tier not in _HIGH_SIGNAL_TIERS:
         return ""
+    # Rank by severity then root_cause; post at most top N so authors are not flooded.
+    total_findings = len(findings)
+    findings = sorted(findings, key=lambda f: (_SEVERITY_RANK.get(str(f.get("severity")), 9),
+                                               str(f.get("root_cause") or "")))[:_MAX_POSTED_FINDINGS]
+    omitted = total_findings - len(findings)
 
     head = [
         COMMENT_MARKER,
         f"## MatterWolf Bug Hunt ({_code_span(target)}): **{tier}**",
         "",
-        f"Found **{len(findings)}** kept finding(s):",
+        f"Found **{len(findings)}** kept finding(s)"
+        + (f" (top {_MAX_POSTED_FINDINGS} by severity; {omitted} more finding(s) in audit.md)" if omitted else "")
+        + ":",
         "",
     ]
     footer = _run_footer()
@@ -292,7 +406,8 @@ def format_pr_comment(hdir: Path, target: str) -> str:
             break
         budget -= len(block)
         blocks.append(block)
-    return "\n".join(head) + "\n" + "".join(blocks) + footer + "\n"
+    feedback = f"\n_{REACTION_FEEDBACK_MARKER} on this comment (feedback is not harvested yet)._"
+    return "\n".join(head) + "\n" + "".join(blocks) + feedback + "\n" + footer + "\n"
 
 
 def format_clear_comment(hdir: Path, target: str) -> str:
@@ -313,6 +428,12 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args in (["-h"], ["--help"]):
         print(__doc__)
+        return 0
+    if len(args) >= 2 and args[0] == "comment" and args[1] == "--triage":
+        if len(args) != 3:
+            print(__doc__, file=sys.stderr)
+            return 1
+        sys.stdout.write(format_triage_comment(hunt_dir(args[2]), args[2]))
         return 0
     if len(args) == 2 and args[0] == "comment":
         sys.stdout.write(format_pr_comment(hunt_dir(args[1]), args[1]))

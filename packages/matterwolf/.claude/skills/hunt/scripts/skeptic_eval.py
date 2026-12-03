@@ -75,7 +75,9 @@ def run_fixture(fixture: Path, out: Path) -> dict[str, Any]:
     rows = [r for r in (answer.get("rows") if isinstance(answer, dict) else None) or [] if isinstance(r, dict)]
     tests = {str(c.get("id")): str(c.get("test_source", "")) for c in user.get("candidates", []) if isinstance(c, dict)}
     for r in rows:
-        verdict.check_drop(r, verdict.drop_corpus(user, tests.get(str(r.get("id")), "")))
+        test_src = tests.get(str(r.get("id")), "")
+        verdict.check_drop(r, verdict.drop_corpus(user, test_src))
+        verdict.check_keep(r, verdict.keep_corpus(user, test_src))
     scored = score({str(k): str(v) for k, v in data["labels"].items()}, rows)
     return {"fixture": fixture.name, "pr": data.get("pr"), "cost_usd": res.cost_usd, "rows": scored,
             "decisions": [{"id": r.get("id"), "decision": r.get("decision"), "reason_code": r.get("reason_code"),

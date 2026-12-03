@@ -177,7 +177,7 @@ def test_stage_vet_holds_conflicting_duplicate_rows_and_vet_done_rejects_dups(tm
     (wt / "pkg").mkdir(parents=True)
     (wt / "go.mod").write_text("module x\n")
     write_json(hdir / "state.json", {"pr": "1", "wt": str(wt), "batches": 1})
-    write_json(hdir / "ctx.json", {"pr": {"title": "t", "description": "d"}, "diff_production_code": "+x", "callers": []})
+    write_json(hdir / "ctx.json", {"pr": {"title": "t", "description": "d"}, "diff_production_code": "+func Evaluate() {}", "callers": []})
     tid = "pkg::TestHuntA_X"
     write_json(hdir / "run_A.json", {tid: "FAIL_3_OF_3"})
     write_json(hdir / "base_A.json", {tid: "NEW_PR_BUG"})
@@ -249,7 +249,7 @@ def test_stage_vet_scopes_messages_by_source(tmp_path, monkeypatch):
     (wt / "calc").mkdir(parents=True)
     (wt / "go.mod").write_text("module x\n")
     write_json(hdir / "state.json", {"pr": "1", "wt": str(wt), "batches": 1})
-    write_json(hdir / "ctx.json", {"pr": {"title": "t", "description": "d"}, "diff_production_code": "+x", "callers": []})
+    write_json(hdir / "ctx.json", {"pr": {"title": "t", "description": "d"}, "diff_production_code": "+func Evaluate() {}", "callers": []})
     tid = "calc::(package failed)"
     write_json(hdir / "run_A.json", {tid: "FAIL_3_OF_3"})
     write_json(hdir / "base_A.json", {tid: "NEW_PR_BUG"})
@@ -738,7 +738,7 @@ def test_stage_vet_chunks_over_30_candidates_to_respect_vetted_schema(tmp_path, 
     (wt / "pkg").mkdir(parents=True)
     (wt / "go.mod").write_text("module x\n")
     write_json(hdir / "state.json", {"pr": "1", "wt": str(wt), "batches": 1})
-    write_json(hdir / "ctx.json", {"pr": {"title": "t", "description": "d"}, "diff_production_code": "+x", "callers": []})
+    write_json(hdir / "ctx.json", {"pr": {"title": "t", "description": "d"}, "diff_production_code": "+func Evaluate() {}", "callers": []})
     base_a = {f"pkg::TestHuntA_{i}": "NEW_PR_BUG" for i in range(35)}
     write_json(hdir / "base_A.json", base_a)
     write_json(hdir / "A" / "response.json", {"files": []})
@@ -1076,7 +1076,7 @@ def test_ledger_supersedes_same_finding_across_changed_sets_and_applies_driver_g
     keep, held = ledger.resolved_verdicts(hdir)
     assert keep == [] and len(held) == 1
 
-    # driver.json gap prevents High-Confidence Clean in ledger._tier_and_gaps.
+    # driver.json gap prevents No finding survived vetting in ledger._tier_and_gaps.
     hgap = tmp_path / "h_drv_gap"
     write_json(hgap / "run_A.json", {"pkg::Test1": Verdict.PASS})
     write_json(hgap / "verdict.json", {"vetted_present": True, "keep": [], "held": []})
@@ -1099,7 +1099,7 @@ def test_ledger_and_eval_reconcile_located_and_locationless_decisions(tmp_path, 
     assert keep == [] and len(held) == 1
     assert held[0]["row"]["decision"] == Verdict.DROP
     tier, _ = ledger._tier_and_gaps(hdir, {"mode_a_empty": 0}, 1, 1, 0, 2, 2, False, {})
-    assert tier == "High-Confidence Clean"
+    assert tier == "No finding survived vetting"
 
     # 2. vet_signal clears earlier located KEEP when later batch records locationless HELD on overlapping file.
     h_vet = tmp_path / "h_vet_reconcile"
@@ -1729,7 +1729,7 @@ def test_round13_hunt_batch_settled_with_active_gaps(tmp_path, monkeypatch):
 def test_round14_ledger_a2_invalid_drop_and_pr_server_profile(tmp_path, monkeypatch):
     import importlib.util
 
-    # 1. A2 strengthen-round NEW_PR_BUG maps to Mode A source; a skeptic DROP of it no longer yields High-Confidence Clean
+    # 1. A2 strengthen-round NEW_PR_BUG maps to Mode A source; a skeptic DROP of it no longer yields No finding survived vetting
     h_a2 = tmp_path / "h_a2"
     write_json(h_a2 / "state.json", {"pr": "1", "batch": 1, "batches": 1, "changed": ["p/a.go"], "modes": ["A"]})
     write_json(h_a2 / "A" / "response.json", {"files": [{"path": "p/hunt_hunta_test.go", "content": "x"}]})
@@ -1797,7 +1797,7 @@ def test_round15_archived_r_unvetted_and_verify_ui_edge_cases(tmp_path):
         {"vetted_present": True, "keep": [], "held": [{"row": vetted_row(id="CR1", source="R", decision="DROP"), "reasons": ["decision=DROP"]}]},
     )
     rec2 = ledger.record("1", hdir=h_arch, out_path=tmp_path / "l_r15_2.jsonl")
-    assert rec2["confidence_tier"] == "High-Confidence Clean"
+    assert rec2["confidence_tier"] == "No finding survived vetting"
 
     # 2-5. verify_ui.mjs: cookie path boundary, empty save freeze, framenavigated rf !== null, live-server connection reset
     class _OkHandler(JsonHandler):
@@ -2999,7 +2999,7 @@ def test_round24_coderabbit_fixes(tmp_path, monkeypatch):
     # 3. dispatch + hunt: persist stop_reason across resume until escalation.checked; retry clears stale stop_reason
     h_mt = tmp_path / "h_mt"
     write_json(h_mt / "state.json", {"pr": "1", "batches": 1, "changed": []})
-    write_json(h_mt / "ctx.json", {"pr": {"title": "t", "description": "d"}, "diff_production_code": "+x", "callers": []})
+    write_json(h_mt / "ctx.json", {"pr": {"title": "t", "description": "d"}, "diff_production_code": "+func Evaluate() {}", "callers": []})
     req_mt = build_requests.write(h_mt, "A", "sys", {"x": 1}, build_requests.HUNTER_SCHEMA)
     cnt_mt = tmp_path / "cnt_mt"
     fake_claude = tmp_path / "fake_claude.py"

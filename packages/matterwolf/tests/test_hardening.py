@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -119,6 +120,72 @@ def test_intended_drop_must_quote_the_diff_not_the_pr_description(quote, support
     assert row["decision"] == ("DROP" if supported else "HELD")
 
 
+def _keep_row(code: str, quote: str) -> dict:
+    return {"decision": "KEEP", "reason_code": code, "evidence_quote": quote, "reason": "r",
+            "id": "p::T", "source": "A", "file_line": "a.go:1", "caller": "c", "entry_point": "e",
+            "repro_cmd": "go test", "evidence_path": "run_A.json", "severity": "major", "fix_check": None}
+
+
+def test_drop_with_strong_fix_no_longer_admits(tmp_path):
+    h = tmp_path / "h"
+    h.mkdir()
+    (h / "base_A.json").write_text(json.dumps({"p::T": "NEW_PR_BUG"}))
+    (h / "fix_A.json").write_text(json.dumps({"p::T": "STRONG"}))
+    row = {**_drop("INTENDED", "x" * 40), "id": "p::T", "source": "A", "file_line": "a.go:1", "caller": "c",
+           "entry_point": "e", "repro_cmd": "go test", "evidence_path": "run_A.json", "severity": "major",
+           "fix_check": None}
+    (h / "vetted.json").write_text(json.dumps({"rows": [row]}))
+    adm = verdict.admissibility(h)
+    assert adm["keep"] == [] and adm["held"][0]["reasons"] == ["decision=DROP"]
+
+
+@pytest.mark.parametrize("quote", ["", "short"])
+def test_keep_without_valid_evidence_quote_becomes_held(quote):
+    ctx = {"diff_production_code": "if err != nil { return err }", "callers": []}
+    row = _keep_row("BUG", quote)
+    assert verdict.check_keep(row, verdict.keep_corpus(ctx, "func TestX(t *testing.T) {}")) is False
+    assert row["decision"] == "HELD" and row["reason"].startswith("unverified KEEP (")
+
+
+def test_keep_with_valid_bug_quote_passes_check_keep():
+    snippet = "return nil, model.NewAppError"
+    ctx = {"diff_production_code": snippet, "callers": [{"source": "api4/user.go", "permission_checks": "Session"}]}
+    row = _keep_row("BUG", snippet)
+    assert verdict.check_keep(row, verdict.keep_corpus(ctx, "")) is True
+    assert row["decision"] == "KEEP"
+
+
+def test_keep_entry_point_not_in_callers_becomes_held():
+    ctx = {"diff_production_code": "func Foo() {}", "callers": [{"source": "api4/user.go", "name": "createUser"}]}
+    row = _keep_row("BUG", "func Foo() {}")
+    row["entry_point"] = "POST /api/v4/does-not-exist"
+    assert verdict.check_reachability(row, ctx) is False
+    assert row["decision"] == "HELD" and "unverified reachability" in row["reason"]
+
+
+def test_keep_entry_point_in_callers_passes_reachability():
+    ctx = {"diff_production_code": "func Foo() {}", "callers": [{"source": "api4/user.go", "name": "createUser",
+                                                                "entry_point": "POST /api/v4/users"}]}
+    row = _keep_row("BUG", "func Foo() {}")
+    row["entry_point"] = "POST /api/v4/users"
+    assert verdict.check_reachability(row, ctx) is True
+    assert row["decision"] == "KEEP"
+
+
+def test_shadow_only_blocks_pr_comment(tmp_path, monkeypatch):
+    import report as report_mod
+    h = tmp_path / "h"
+    h.mkdir()
+    (h / "findings.json").write_text(json.dumps([{
+        "impact": "x", "severity": "major", "disposition": "defect", "actor_roles": [],
+        "entry_point": "e", "repro_cmd": "go test", "base_result": "NEW_PR_BUG", "head_result": "FAIL_3_OF_3",
+        "contradicts": None, "file_line": "a.go:1", "checked": [], "not_checked": [], "root_cause": "a.go:1",
+    }]))
+    (h / "audit.md").write_text("- Confidence tier: **Regression, needs review**\n")
+    monkeypatch.setenv("HUNT_SHADOW_ONLY", "1")
+    assert report_mod.format_pr_comment(h, "1") == ""
+
+
 def test_mode_r_pass_reason_uses_recorded_counts_never_a_hardcoded_3_of_3(tmp_path):
     def thread(hdir: Path, counts: dict | None) -> str:
         (hdir / "R").mkdir(parents=True)
@@ -159,9 +226,12 @@ def test_pr_server_images_json_reports_and_records_base_substitution(server_cli,
     assert json.loads((tmp_path / "h" / "verify_server.json").read_text())["base_substitution"] == sub
 
 
-def test_pr_server_json_with_up_exits_with_usage():
+def test_pr_server_json_with_up_exits_with_usage(monkeypatch, tmp_path):
+    started: list[tuple] = []
+    monkeypatch.setattr(pr_server, "up", lambda *a, **k: started.append(a))  # without the guard, `up` would just run
     with pytest.raises(SystemExit):
-        pr_server.main(["up", "img:1", "--json"])
+        pr_server.main(["up", "img:1", "--json", "--e2e", str(tmp_path)])
+    assert not started
 
 
 @pytest.mark.parametrize("row, expected", [
@@ -351,3 +421,51 @@ def test_match_response_file_matches_whole_test_names():
     files = [{"path": "p/hunt_hunta_test.go", "content": "func TestHuntA_X2(t *testing.T) {}"},
              {"path": "p/hunt_huntb_test.go", "content": "func TestHuntA_X(t *testing.T) {}"}]
     assert hunt._match_response_file(files, "p", "TestHuntA_X")[0] == "p/hunt_huntb_test.go"
+
+
+def test_flags_from_diff_and_fix_descends_run_git_without_fsmonitor_or_hooks(monkeypatch, tmp_path):
+    import eval_bugs
+
+    seen: list[list[str]] = []
+
+    def fake(args, *a, **k):
+        seen.append(list(args))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(pr_server.subprocess, "run", fake)
+    monkeypatch.setattr(eval_bugs, "sh", fake)
+    assert pr_server.flags_from_diff("a..b", tmp_path) == []
+    assert eval_bugs.fix_descends(tmp_path, "a", "b") is True
+    assert [a[0] for a in seen] == ["git", "git"]
+    for argv in seen:
+        assert "core.fsmonitor=false" in argv and "core.hooksPath=/dev/null" in argv
+
+
+@pytest.mark.parametrize("role_exists", [True, False])
+def test_start_pg_makes_mmuser_a_non_superuser_and_refuses_postgres_on_the_socket(tmp_path, role_exists):
+    """The host-Postgres fallback must match prepare._docker_services: sandboxed tests reach the socket as mmuser."""
+    data, bin_dir, log = tmp_path / "data", tmp_path / "bin", tmp_path / "psql.log"
+    data.mkdir()
+    bin_dir.mkdir()
+    (data / "PG_VERSION").write_text("16\n")
+    (data / "pg_hba.conf").write_text("local all all trust\nhost all all 127.0.0.1/32 trust\n")
+    (bin_dir / "su").write_text("#!/bin/sh\nexit 0\n")  # pg_ctl status: the server is already running
+    (bin_dir / "psql").write_text(
+        "#!/bin/sh\necho \"$*\" >> \"$PSQL_LOG\"\n"
+        "case \"$*\" in\n  *pg_roles*) echo \"$ROLE_EXISTS\";;\n  *pg_database*) echo 1;;\n"
+        "  *version*) echo 'PostgreSQL 16';;\nesac\n")
+    for f in bin_dir.iterdir():
+        f.chmod(0o755)
+    env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "PGDATA_DIR": str(data), "PSQL_LOG": str(log),
+           "ROLE_EXISTS": "1" if role_exists else ""}
+    script = hunt_common.SKILL_DIR / "scripts" / "start_pg.sh"
+    for _ in range(2):  # idempotent: a second run adds no second reject line
+        p = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+        assert p.returncode == 0, p.stderr
+    sql = log.read_text()
+    assert "SUPERUSER" not in sql.replace("NOSUPERUSER", "")
+    assert "ALTER ROLE mmuser NOSUPERUSER CREATEDB" in sql  # a role an older script made is downgraded
+    assert ("CREATE ROLE mmuser LOGIN NOSUPERUSER CREATEDB" in sql) is not role_exists
+    assert "pg_reload_conf()" in sql
+    hba = (data / "pg_hba.conf").read_text().splitlines()
+    assert hba == ["local all postgres reject", "local all all trust", "host all all 127.0.0.1/32 trust"]

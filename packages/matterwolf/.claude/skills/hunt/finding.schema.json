@@ -110,6 +110,13 @@
       ],
       "description": "Classification of the finding: defect, environment, or test."
     },
+    "lane": {
+      "enum": [
+        "post",
+        "triage"
+      ],
+      "description": "post = precision sticky-comment eligible (NEW_PR_BUG through FP gates); triage = recall / author-confirm only."
+    },
     "related": {
       "type": "array",
       "items": {

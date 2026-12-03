@@ -93,6 +93,11 @@ class GoBuildError(CompileError):
         self.pkg_dir = pkg_dir
 
 
+class SandboxEnvError(InfraError):
+    """The sandbox's Go toolchain or module cache is broken. Every unit would fail the same way, so a caller that
+    turns one unit's InfraError into NOT_RUN must let this one through: the hunt stops with INFRA_ERROR."""
+
+
 # The sandbox (toolchain older than go.mod, module missing from the offline cache, memory limit), not the hunter's
 # test, broke the build: no repair round can fix that, so it is an INFRA_ERROR.
 GO_ENV_FAILURE = re.compile(r"^go: .*(?:requires go >= |dial tcp |no such host)|module lookup disabled|"
@@ -101,7 +106,7 @@ GO_ENV_FAILURE = re.compile(r"^go: .*(?:requires go >= |dial tcp |no such host)|
 
 def go_build_failure(pkg: str, out: str, d: str) -> Exception:
     if GO_ENV_FAILURE.search(out):
-        return InfraError(f"sandbox Go environment failed building {pkg}:\n{out[-2500:]}")
+        return SandboxEnvError(f"sandbox Go environment failed building {pkg}:\n{out[-2500:]}")
     return GoBuildError(f"{pkg}:\n{out[-2500:]}", d)
 
 
@@ -2094,7 +2099,7 @@ def cmd_fuzz(hdir: Path, state: dict[str, Any], tag: str) -> dict[str, Any]:
                         out = p.stdout + p.stderr
                         if "[build failed]" in out or "[setup failed]" in out:
                             if GO_ENV_FAILURE.search(out):
-                                raise InfraError(f"sandbox Go environment failed building {name}:\n{out[-2500:]}")
+                                raise SandboxEnvError(f"sandbox Go environment failed building {name}:\n{out[-2500:]}")
                             raise CompileError(f"{name}:\n{out[-2500:]}")
                         return i, name, "ERROR " + normalize_failure(out[-1500:], wt), None, None
                     args = corpus_args(entries[0].read_text())

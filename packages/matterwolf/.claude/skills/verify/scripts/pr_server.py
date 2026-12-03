@@ -105,8 +105,10 @@ def flags_from_diff(target: str, cwd: Path | None = None) -> list[str]:
     """Feature flags a diff range touches: `FeatureFlags.<Name>` on its added lines."""
     if not RANGE_RE.match(target) or target.startswith("-"):
         raise InfraError(f"invalid range {target!r}: expected <base>..<head> or <base>...<head>")
-    p = subprocess.run(["git", "diff", "--no-ext-diff", "--no-color", target, "--"], cwd=cwd, capture_output=True,
-                       text=True, check=False)
+    # No fsmonitor and no hooks, as hunt_common.git_cmd (not imported: /verify installs without /hunt): the checkout
+    # may hold files PR code wrote.
+    p = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "diff", "--no-ext-diff",
+                        "--no-color", target, "--"], cwd=cwd, capture_output=True, text=True, check=False)
     if p.returncode:
         raise InfraError(f"git diff {target}: {p.stderr.strip()[-300:]}")
     found = {m for line in p.stdout.splitlines() if line.startswith("+") and not line.startswith("+++")

@@ -307,8 +307,11 @@ def test_report_writes_only_kept_findings_in_the_schema_shape_and_gaps_in_the_au
                      tokens_out=20, cost_usd=0.25)
     out = report.write(hdir, "x")
     findings = json.loads((hdir / "findings.json").read_text())
-    assert out == {"tier": "Regression, needs review", "findings": 1, "kept_tests": 1, "held": 1, "dropped": 0}
+    assert out["tier"] == "Regression, needs review"
+    assert out["findings"] == 1 and out["kept_tests"] == 1 and out["held"] == 1 and out["dropped"] == 0
+    assert "triage" in out
     assert set(findings[0]) == set(report.FINDING_KEYS)
+    assert findings[0]["lane"] == "post"
     assert findings[0]["base_result"] == "NEW_PR_BUG" and findings[0]["head_result"] == "FAIL_3_OF_3"
     assert findings[0]["contradicts"] is None and findings[0]["actor_roles"] == []
     audit = (hdir / "audit.md").read_text()
@@ -328,7 +331,7 @@ def test_report_without_keeps_is_partial_when_a_driver_gap_exists(tmp_path):
 
 
 def test_a_held_candidate_without_keeps_is_partial_and_a_drop_is_listed_apart(tmp_path):
-    """PR 40364: one Mode D candidate was HELD (no entry point) and the audit still said High-Confidence Clean.
+    """PR 40364: one Mode D candidate was HELD (no entry point) and the audit still said No finding survived vetting.
     PR 39683: a skeptic DROP was listed under HELD."""
     hdir = tmp_path / "hunt"
     write_json(hdir / "state.json", {"pr": "x", "batches": 1})
@@ -337,7 +340,9 @@ def test_a_held_candidate_without_keeps_is_partial_and_a_drop_is_listed_apart(tm
         {"row": {"id": "t_drop", "source": "D", "decision": "DROP", "reason": "intended permission check"},
          "reasons": ["decision=DROP"]}]})
     out = report.write(hdir, "x")
-    assert out == {"tier": "Partial or Unverified Coverage", "findings": 0, "kept_tests": 0, "held": 1, "dropped": 1}
+    assert out["tier"] == "Partial or Unverified Coverage"
+    assert out["findings"] == 0 and out["kept_tests"] == 0 and out["held"] == 1 and out["dropped"] == 1
+    assert "triage" in out
     audit = (hdir / "audit.md").read_text()
     assert "1 candidate(s) HELD: unresolved, not reported" in audit
     assert "## Dropped by the skeptic (1)" in audit and "intended permission check" in audit
@@ -485,8 +490,10 @@ def test_the_skeptic_gets_intent_diff_entry_point_callers_test_source_and_a_mech
         seen["user"] = json.loads(req["user"]) if isinstance(req["user"], str) else req["user"]
         row = {"id": tid, "source": "B", "decision": "KEEP", "reason": "contradicts the description",
                "file_line": "server/channels/app/scope.go:10", "caller": "api4 bookmark handler",
-               "entry_point": "PATCH /api/v4/channels/{id}/bookmarks", "repro_cmd": "", "evidence_path": "run_B.json",
-               "severity": "major", "fix_check": None}
+               # entry_point must appear in ctx callers (check_reachability); api4/scope.go is the entry_point caller.
+               "entry_point": "api4/scope.go", "repro_cmd": "", "evidence_path": "run_B.json",
+               "severity": "major", "fix_check": None, "reason_code": "BUG",
+               "evidence_quote": "+func Evaluate() {}"}
         write_json(Path(req["response_path"]), {"rows": [row]})
         return True
 
@@ -908,7 +915,9 @@ def test_report_keeps_archived_batch_findings_after_batch_switch(tmp_path):
     write_json(hdir / "verdict.json", {"vetted_present": True, "keep": [], "held": [drop_r]})
 
     res = report.write(hdir, "1")
-    assert res == {"tier": "Regression, needs review", "findings": 1, "kept_tests": 1, "held": 1, "dropped": 1}
+    assert res["tier"] == "Regression, needs review"
+    assert res["findings"] == 1 and res["kept_tests"] == 1 and res["held"] == 1 and res["dropped"] == 1
+    assert "triage" in res
     findings = json.loads((hdir / "findings.json").read_text())
     assert len(findings) == 1 and findings[0]["root_cause"] == "a.go:10"
 
@@ -946,7 +955,7 @@ def test_ledger_resolves_numeric_batches_supersedes_lesson_holds_and_archived_r(
     write_json(h2 / "verdict.json", {"vetted_present": True, "keep": [], "held": [drop_r]})
     base_counts = {"mode_a_empty": 0, "new_pr_bug": 0}
     tier2, _ = ledger._tier_and_gaps(h2, base_counts, 1, 1, 0, 2, 2, False, {})
-    assert tier2 == "High-Confidence Clean"
+    assert tier2 == "No finding survived vetting"
 
     # 3. Lesson-filtered verdict.json hold overrides archived vetted.json KEEP
     h3 = tmp_path / "h_lesson"

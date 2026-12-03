@@ -248,7 +248,7 @@ def test_review_signal_verdicts_do_not_leak_into_hunter_metrics(tmp_path, monkey
 
 
 def test_audit_hardening_ledger_tiers_review_edges_and_empty_archive(tmp_path):
-    # Empty A with run_A.json == {} still counts mode_a_empty -> Partial or Unverified Coverage; full clean run -> High-Confidence Clean.
+    # Empty A with run_A.json == {} still counts mode_a_empty -> Partial or Unverified Coverage; full clean run -> No finding survived vetting.
     h_empty = tmp_path / "h_empty"
     (h_empty / "A").mkdir(parents=True)
     (h_empty / "state.json").write_text(json.dumps({"pr": "10", "head": "h", "merge_base": "b", "batches": 1}))
@@ -265,7 +265,7 @@ def test_audit_hardening_ledger_tiers_review_edges_and_empty_archive(tmp_path):
     (h_clean / "run_B.json").write_text('{"p::T": "PASS"}')
     (h_clean / "diff_D.json").write_text('{"p::D": "SAME"}')
     (h_clean / "run_A.coverage.json").write_text('{"reached": 3, "executable": 5}')
-    assert ledger.record("11", hdir=h_clean, out_path=tmp_path / "l2.jsonl")["confidence_tier"] == "High-Confidence Clean"
+    assert ledger.record("11", hdir=h_clean, out_path=tmp_path / "l2.jsonl")["confidence_tier"] == "No finding survived vetting"
 
     (h_clean / "diff_D.json").write_text('{"p::D": "NONDETERMINISTIC"}')
     assert ledger.record("11", hdir=h_clean, out_path=tmp_path / "l2.jsonl")["confidence_tier"] == "Partial or Unverified Coverage"

@@ -31,7 +31,16 @@ from typing import Any
 
 from ctx import changed_go_tests, changed_test_files
 from hunt_common import InfraError, clean_untracked, git, hunt_dir, pg_pool_lock, read_state, run_locked_cli, write_json
-from run import PACKAGE_FAILED, CompileError, Outcome, classify, ensure_clean, go_compile_binary, go_run
+from run import (
+    PACKAGE_FAILED,
+    CompileError,
+    Outcome,
+    SandboxEnvError,
+    classify,
+    ensure_clean,
+    go_compile_binary,
+    go_run,
+)
 from verdicts import Verdict
 
 _REAL_GO_RUN = go_run
@@ -151,6 +160,8 @@ def cmd_pr(hdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         for unit in units:
             try:
                 t, m = _run_unit(wt, unit)
+            except SandboxEnvError:  # not this unit's problem: stop the hunt (INFRA_ERROR)
+                raise
             except InfraError as e:  # e.g. a test behind a build tag ran 0 tests: lose this unit, keep the others
                 t, m = {f"{unit['key']}::*": Verdict.NOT_RUN}, {f"{unit['key']}::*": str(e)[-800:]}
             table.update(t)

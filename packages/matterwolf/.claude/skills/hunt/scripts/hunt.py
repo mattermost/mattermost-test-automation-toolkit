@@ -4,23 +4,27 @@
 """Unattended driver: a deterministic state machine over the hunt scripts. The model answers only the requests it is
 given (hunters, review claims, the skeptic); every other step is a script.
 
-usage: hunt.py <pr | base..head | base...head> [--fresh] [--force] [--first-batch] [--modes A,B,R] [--no-prompt-cache]
+usage: hunt.py <pr | base..head | base...head> [--fresh] [--force] [--first-batch] [--breakers-only]
+              [--modes A,B,R] [--no-prompt-cache]
        hunt.py export <pr | base..head | base...head> [--out <dir>] [--force]
        hunt.py --help
 
 Stages. A stage whose output exists is skipped, so running again resumes at the first missing output:
   prepare    prepare.py (exit 4 = results for this head exist: resume; exit 5 = SCHEMA_MISMATCH: stop, or --fresh)
   ctx        ctx.py                                     -> ctx.json
+  stage0     model-free breakers (reliability/sibling/promises) -> breakers/stage0.json
+  old_tests  old_tests.py                                -> old_tests.json   (before LLM)
+  pr_tests   pr_tests.py                                 -> pr_tests.json
   requests   build_requests.py review, hunters          -> A/, B/ (and R/ when it qualifies)
   dispatch   dispatch.py for each request, in parallel  -> <tag>/response.json (idempotent per request)
   run        run.py run A (EMPTY retry, COMPILE repair), run.py run B, run.py run R
   base       run.py base <tag> for each tag with FAIL_3_OF_3 tests
-  old_tests  old_tests.py                                -> old_tests.json
-  pr_tests   pr_tests.py                                 -> pr_tests.json
   vet        the skeptic decides KEEP/DROP/HELD per candidate                 -> vetted.json
   cover      run.py cover A                                                   -> run_A.coverage.json
   verdict    verdict.admissibility + lessons.post_filter                      -> verdict.json
   report     report.py                                                         -> findings.json, audit.md
+
+`--breakers-only` or `HUNT_LLM=0` skips requests/dispatch/run/vet (Stage0 + old/pr tests + report only).
 
 Every stage runs inside telemetry.stage (telemetry.jsonl); dispatch rows carry tokens and cost. Gaps (a hunter that
 wrote no response, a COMPILE_ERROR after its repair round) are kept in driver.json and degrade the confidence tier.
@@ -92,6 +96,13 @@ MAX_PAYLOAD_CHARS = 20000  # per request: a candidate's test source and failure 
 _CITED_LINE_RE = re.compile(r"(?<![A-Za-z0-9_./:-])([A-Za-z0-9_./-]+\.(?:go|tsx?|jsx?|sql)):(\d+)\b")
 
 DEFAULT_BUDGET_USD = 8.0
+
+
+def llm_enabled(*, breakers_only: bool = False) -> bool:
+    """False when Stage1 hunters must not run (`--breakers-only` or HUNT_LLM=0)."""
+    if breakers_only:
+        return False
+    return os.environ.get("HUNT_LLM", "1").strip() not in ("0", "false", "False", "no", "NO")
 
 
 class Stop(RuntimeError):
@@ -1052,6 +1063,25 @@ def _row_key(row: dict[str, Any]) -> tuple[str, str] | None:
     return (src, cid) if isinstance(src, str) and isinstance(cid, str) else None
 
 
+def _vet_held_placeholder(src: str, cid: str, reason: str, by_key: dict[tuple[str, str], dict[str, Any]]) -> dict[str, Any]:
+    item = by_key.get((src, cid), {})
+    return {"id": cid, "source": src, "decision": verdict.Verdict.HELD.value, "reason": reason, "file_line": "",
+            "caller": "", "entry_point": None, "repro_cmd": str(item.get("repro_cmd", "")),
+            "evidence_path": "vet/response.json", "severity": "minor", "fix_check": None, "reason_code": "NEEDS_INPUT",
+            "evidence_quote": ""}
+
+
+def _vet_bad_row_key(row: dict[str, Any], chunk_keys: set[tuple[str, str]]) -> tuple[str, str] | None:
+    rk = _row_key(row)
+    if rk in chunk_keys:
+        return rk
+    cid = row.get("id")
+    if not isinstance(cid, str):
+        return None
+    matches = [k for k in chunk_keys if k[1] == cid]
+    return matches[0] if len(matches) == 1 else None
+
+
 def skeptic_context(hdir: Path) -> dict[str, Any]:
     """What a reviewer needs to place a failure: the PR's intent, the production diff and who calls the changed code.
     Entry-point callers first, then the shallowest."""
@@ -1117,6 +1147,15 @@ def _vet_inputs_digest(
     }])
 
 
+def judge_votes() -> int:
+    """How many independent skeptic calls must agree. Default 1 (unit tests); Cursor automation sets 3 for unanimous KEEP."""
+    try:
+        n = int(os.environ.get("HUNT_JUDGE_VOTES", "1"))
+    except ValueError:
+        return 1
+    return max(1, min(n, 5))
+
+
 def stage_vet(hdir: Path, modes: tuple[str, ...] = MODE_ORDER, *, no_prompt_cache: bool | None = None,
               dispatch_cmd: str | None = None) -> None:
     cands = candidates_all(hdir, modes)
@@ -1134,32 +1173,57 @@ def stage_vet(hdir: Path, modes: tuple[str, ...] = MODE_ORDER, *, no_prompt_cach
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     bad = 0
     partial = False
+    votes = judge_votes()
     for idx in range(0, len(items), max_rows):
         chunk = items[idx:idx + max_rows]
         chunk_keys = {(item["source"], item["id"]) for item in chunk}
-        sub = "vet" if idx == 0 else f"vet_{idx // max_rows + 1}"
-        req = build_requests.write_request(hdir / sub / "request.json", SKEPTIC_SYSTEM,
-                                           {**context, "candidates": chunk}, schema,
-                                           hdir / sub / "response.json", tier="opus")
-        use_cached = (dispatch_one is _ORIG_DISPATCH_ONE) and dispatch.is_answered(req)
-        if not use_cached:
-            ok, _, _ = _call_dispatch(hdir, sub, req, strict_schema=False, no_prompt_cache=no_prompt_cache,
-                                      dispatch_cmd=dispatch_cmd)
-            if not ok:
+        base_sub = "vet" if idx == 0 else f"vet_{idx // max_rows + 1}"
+        chunk_rows_all: list[Any] = []
+        for vote in range(votes):
+            sub = base_sub if votes == 1 else f"{base_sub}_j{vote + 1}"
+            system = SKEPTIC_SYSTEM if votes == 1 else (
+                SKEPTIC_SYSTEM + f"\nYou are independent judge {vote + 1} of {votes}. Decide from this request alone; "
+                "do not assume other judges agree.")
+            # Multi-judge: never reuse a cached single-judge answer across frames.
+            force_fresh = votes > 1 or no_prompt_cache
+            req = build_requests.write_request(hdir / sub / "request.json", system,
+                                               {**context, "candidates": chunk}, schema,
+                                               hdir / sub / "response.json", tier="opus")
+            use_cached = (votes == 1) and (dispatch_one is _ORIG_DISPATCH_ONE) and dispatch.is_answered(req)
+            if not use_cached:
+                ok, _, _ = _call_dispatch(hdir, sub, req, strict_schema=False, no_prompt_cache=force_fresh,
+                                          dispatch_cmd=dispatch_cmd)
+                if not ok:
+                    partial = True
+                    break
+            data = read_dict(hdir / sub / "response.json")
+            chunk_rows = data.get("rows")
+            if not isinstance(chunk_rows, list):
+                dispatch.sidecar(req).unlink(missing_ok=True)
+                dispatch.stop_reason_file(req).unlink(missing_ok=True)
+                set_gap(hdir, "vet", "skeptic response has no rows array")
                 partial = True
                 break
-        data = read_dict(hdir / sub / "response.json")
-        chunk_rows = data.get("rows")
-        if not isinstance(chunk_rows, list):
-            dispatch.sidecar(req).unlink(missing_ok=True)
-            dispatch.stop_reason_file(req).unlink(missing_ok=True)
-            set_gap(hdir, "vet", "skeptic response has no rows array")
-            partial = True
+            chunk_rows_all.extend(chunk_rows)
+        if partial:
             break
-        for r in chunk_rows:
-            rk = _row_key(r) if isinstance(r, dict) else None
-            if not isinstance(r, dict) or verdict.row_errors(r) or rk not in chunk_keys:
+        for r in chunk_rows_all:
+            if not isinstance(r, dict):
                 bad += 1
+                continue
+            rk = _row_key(r)
+            errs = verdict.row_errors(r)
+            if errs or rk not in chunk_keys:
+                bad += 1
+                ck = _vet_bad_row_key(r, chunk_keys)
+                if ck is not None:
+                    if errs:
+                        why = f"invalid row: {'; '.join(errs)}"
+                    elif rk not in chunk_keys:
+                        why = "skeptic row source/id does not match this candidate"
+                    else:
+                        why = "skeptic row could not be matched to this chunk"
+                    grouped.setdefault(ck, []).append(_vet_held_placeholder(ck[0], ck[1], why, by_key))
                 continue
             r["repro_cmd"] = by_key[rk]["repro_cmd"]
             grouped.setdefault(rk, []).append(r)
@@ -1192,7 +1256,11 @@ def stage_vet(hdir: Path, modes: tuple[str, ...] = MODE_ORDER, *, no_prompt_cach
     # A DROP is a model claim. It stands only when its evidence is found verbatim in what the skeptic was shown.
     tests = {(item["source"], item["id"]): str(item.get("test_source", "")) for item in items}
     for r in good:
-        verdict.check_drop(r, verdict.drop_corpus(context, tests.get((str(r.get("source")), str(r.get("id"))), "")))
+        key = (str(r.get("source")), str(r.get("id")))
+        test_src = tests.get(key, "")
+        verdict.check_drop(r, verdict.drop_corpus(context, test_src))
+        verdict.check_keep(r, verdict.keep_corpus(context, test_src))
+        verdict.check_reachability(r, context)
     if not partial:
         write_json(hdir / "vetted.json", {"rows": good})
         (hdir / "vet.partial").unlink(missing_ok=True)
@@ -1549,9 +1617,28 @@ def run_entry_pipeline(
     return out
 
 
+def _run_stage0(hdir: Path) -> None:
+    from breakers.stage0 import run_stage0
+    ctx_doc = read_dict(hdir / "ctx.json")
+    pr_body = str((ctx_doc.get("pr") or {}).get("description") or "")
+    run_stage0(hdir, pr_body=pr_body, ctx=ctx_doc)
+
+
+def _stage0_and_model_free(target: str, hdir: Path) -> None:
+    """Stage0 breakers + old_tests + pr_tests before any LLM dispatch."""
+    step(hdir, "stage0", lambda: (hdir / "breakers" / "stage0.json").is_file(),
+         lambda: _run_stage0(hdir))
+    step(hdir, "old_tests", lambda: (hdir / "old_tests.json").exists(),
+         lambda: expect_ok(script("old_tests.py", target), "old_tests.py"))
+    step(hdir, "pr_tests", lambda: (hdir / "pr_tests.json").exists(),
+         lambda: expect_ok(script("pr_tests.py", target), "pr_tests.py"))
+
+
 def drive(target: str, fresh: bool = False, *, force: bool = False, modes: tuple[str, ...] = DEFAULT_MODES,
-          no_prompt_cache: bool | None = None, first_batch: bool = False) -> int:
+          no_prompt_cache: bool | None = None, first_batch: bool = False,
+          breakers_only: bool = False) -> int:
     hdir = hunt_dir(target)
+    use_llm = llm_enabled(breakers_only=breakers_only)
     with driver_lock(hdir, target):
         print(_base_trusted_check(SKILL_DIR))
         _require_pr_isolation(target)
@@ -1593,14 +1680,14 @@ def drive(target: str, fresh: bool = False, *, force: bool = False, modes: tuple
         if read_dict(hdir / "state.json").get("batches") == 0:
             print("[hunt] skip: no huntable source files (docs-only/test-only diff; see skipped.log)")
             return 0
+        _stage0_and_model_free(target, hdir)
+        if not use_llm:
+            print("[hunt] Stage1 skipped (breakers-only / HUNT_LLM=0)")
+            report.write(hdir, target)
+            ledger.record(target, hdir=hdir)
+            return 0
         base_tags = tuple(t for t in BASE_TAGS if t in modes)
         report_written = False
-
-        def _whole_pr_steps() -> None:
-            step(hdir, "old_tests", lambda: (hdir / "old_tests.json").exists(),
-                 lambda: expect_ok(script("old_tests.py", target), "old_tests.py"))
-            step(hdir, "pr_tests", lambda: (hdir / "pr_tests.json").exists(),
-                 lambda: expect_ok(script("pr_tests.py", target), "pr_tests.py"))
 
         while True:
             _sync_modes_in_state(hdir, modes, first_batch=first_batch)
@@ -1610,7 +1697,7 @@ def drive(target: str, fresh: bool = False, *, force: bool = False, modes: tuple
                 read_dict(hdir / "state.json"),
                 modes=modes,
                 no_prompt_cache=no_prompt_cache,
-                whole_pr_step=_whole_pr_steps,
+                whole_pr_step=None,  # old_tests/pr_tests already ran in Stage0
             )
             if pipe.get("report_written"):
                 report_written = True
@@ -1624,6 +1711,10 @@ def drive(target: str, fresh: bool = False, *, force: bool = False, modes: tuple
             next_batch = cur_batch + 1
             with telemetry.stage(hdir, "step:ctx"):
                 expect_ok(script("ctx.py", target, "--batch", str(next_batch)), f"ctx.py --batch {next_batch}")
+            # Re-run Stage0 emitters for the new batch context (promises stay; reliability/sibling refresh).
+            (hdir / "breakers" / "stage0.json").unlink(missing_ok=True)
+            step(hdir, "stage0", lambda: (hdir / "breakers" / "stage0.json").is_file(),
+                 lambda: _run_stage0(hdir))
         if _hunt_complete(hdir, modes):
             _record_hunt_done(hdir, target, pv, modes)
         if report_written:
@@ -1853,7 +1944,7 @@ def main(argv: list[str]) -> int:
     if any(a in ("-h", "--help") for a in args):
         print(__doc__)
         return 0
-    fresh = force = first_batch = False
+    fresh = force = first_batch = breakers_only = False
     no_prompt_cache: bool | None = None
     modes: tuple[str, ...] = DEFAULT_MODES
     target: str | None = None
@@ -1866,6 +1957,8 @@ def main(argv: list[str]) -> int:
             force = True
         elif a == "--first-batch":
             first_batch = True
+        elif a == "--breakers-only":
+            breakers_only = True
         elif a == "--no-prompt-cache":
             no_prompt_cache = True
         elif a == "--modes" or a.startswith("--modes="):
@@ -1890,7 +1983,7 @@ def main(argv: list[str]) -> int:
         signal.signal(sig, terminate_handler)
     try:
         return drive(target, fresh=fresh, force=force, modes=modes, no_prompt_cache=no_prompt_cache,
-                     first_batch=first_batch)
+                     first_batch=first_batch, breakers_only=breakers_only)
     except InfraError as e:
         print(f"INFRA_ERROR {e}")
         return 2

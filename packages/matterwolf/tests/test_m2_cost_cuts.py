@@ -259,14 +259,14 @@ def test_escalation_schema_fail_capped_at_one_and_preserves_clean_tier(tmp_path,
     assert (hdir / "A" / "request.opus.json").exists()
     assert hunt.dispatched(hdir, ("A",)) is True
 
-    # Escalations alone NEVER degrade High-Confidence Clean.
+    # Escalations alone NEVER degrade No finding survived vetting.
     write_json(hdir / "driver.json", {"gaps": {}, "escalations": drv["escalations"], "modes": ["A", "B"]})
     write_json(hdir / "run_A.json", {"calc::TestA": "PASS"})
     write_json(hdir / "run_B.json", {"calc::TestB": "PASS"})
     write_json(hdir / "run_A.coverage.json", {"reached": 1, "executable": 1})
     write_json(hdir / "verdict.json", {"vetted_present": True, "keep": [], "held": []})
     out = report.write(hdir, "1")
-    assert out["tier"] == "High-Confidence Clean"
+    assert out["tier"] == "No finding survived vetting"
 
 
 def test_escalation_triggers_max_tokens_uncited_line_and_risky_empty(tmp_path, monkeypatch):
@@ -394,12 +394,20 @@ def test_skeptic_eval_uses_opus_and_scores_9_of_9(tmp_path, monkeypatch):
             cid = c["id"]
             dec = "DROP" if cid in drop_ids else "KEEP"
             quote = " ".join(str(user.get("diff_production_code", "")).split())[:200]
+            if len(quote) < 8:
+                quote = (quote + " keep_quote").strip()
+            ep = quote[:40]
+            for caller in user.get("callers") or []:
+                if isinstance(caller, dict) and caller.get("entry_point"):
+                    ep = str(caller.get("file") or caller.get("symbol") or ep)
+                    break
             row = {
                 "id": cid, "source": c["source"], "decision": dec, "reason": "ok",
-                "file_line": "a.go:1", "caller": "c", "entry_point": "e", "repro_cmd": c["repro_cmd"],
+                "file_line": "a.go:1", "caller": "c", "entry_point": ep, "repro_cmd": c["repro_cmd"],
                 "evidence_path": "run_A.json", "severity": "major", "fix_check": None,
                 "reason_code": "INTENDED" if dec == "DROP" else "BUG",
-                "evidence_quote": quote if dec == "DROP" else "",
+                # KEEP also needs a verbatim quote in the request (check_keep); reuse the diff snippet.
+                "evidence_quote": quote,
             }
             rows.append(row)
         assert dispatch.validate_schema({"rows": rows}, req["schema"]) == []

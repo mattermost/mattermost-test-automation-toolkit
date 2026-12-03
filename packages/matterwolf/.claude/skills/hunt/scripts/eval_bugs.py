@@ -42,6 +42,9 @@ missing pr_tests module is recorded as "signal not available"). --signals picks 
 (default hunters,diff,old,pr; review runs only when named). --controls appends the controls mined by mine_controls.py
 (ids must stay unique).
 
+Stage0 / dual-lane smoke (no LLM): after a `--breakers-only` hunt, run
+`python3 breakers/scorecard.py <hunt_dir>` — `post_fp_proxy` must stay 0 on clean controls; triage_items may be >0.
+
 Signals, per entry:
   hunters_vetted    a NEW_PR_BUG verdict (fails 3/3 on head, passes 3/3 on base)
   hunters_new_api   a NEW_API verdict (fails on head, cannot compile on base: it calls an API the commit adds)
@@ -115,7 +118,7 @@ import review_threads
 import run
 import telemetry
 import verdict
-from hunt_common import InfraError, git, load_json, read_optional_dict, require_disk, sh, write_json
+from hunt_common import InfraError, git, git_cmd, load_json, read_optional_dict, require_disk, sh, write_json
 from verdicts import Verdict
 
 CASE_KEYS = ("id", "bug_sha", "fix_sha", "area", "bug", "source")
@@ -335,7 +338,7 @@ def cmd_fix(hdir: Path, state: dict[str, Any], tag: str, wt_fix: Path) -> dict[s
 
 def fix_descends(repo: Path, bug: str, fix: str) -> bool:
     """A fix check is valid only when fix_sha has bug_sha in its history: a fix on an unrelated line proves nothing."""
-    p = sh(["git", "merge-base", "--is-ancestor", bug, fix], repo, check=False)
+    p = sh(git_cmd("merge-base", "--is-ancestor", bug, fix), repo, check=False)
     if p.returncode == 0:
         return True
     if p.returncode == 1:

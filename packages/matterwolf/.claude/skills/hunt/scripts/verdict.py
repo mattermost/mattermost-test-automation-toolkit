@@ -5,8 +5,8 @@
 `vetted.json` (schema: ../vetted.schema.json) is the model's decision per candidate. This module decides what the
 author sees. A row is admitted (`keep`) only when ALL of these hold:
 
-  1. decision == KEEP, or the mechanical verdict is NEW_PR_BUG and the fix verdict (fix_<tag>.json) is STRONG: both
-     are mechanical, so that row is admitted regardless of the skeptic decision;
+  1. decision == KEEP (the skeptic must affirm the bug; mechanical_fix() is still read for ledger/eval signals such
+     as keep_tier "Bug Proven" but never admits a DROP or HELD row);
   2. the mechanical verdict for the row's test is NEW_PR_BUG; or it is a Mode A/B row whose mechanical verdict is
      NEW_API and whose head run is FAIL_3_OF_3; or it is a Mode D row whose mechanical verdict is DIFF;
   3. entry_point is set (a real entry point the second test reproduces through);
@@ -14,16 +14,15 @@ author sees. A row is admitted (`keep`) only when ALL of these hold:
   5. the fix-commit check is not STRICTLY_WEAK. The mechanical result (fix_<tag>.json, fix_D.json, written by
      eval_bugs.py when a fix exists) decides; the model's fix_check can only add a STRICTLY_WEAK, never clear one.
 
-Every other row goes to `held` with the failing conditions named. The model can downgrade a row (DROP, HELD), except
-one rule 1 admits on its STRONG fix, and can never upgrade one: rule 2 reads the mechanical files, not the model's
-words.
+Every other row goes to `held` with the failing conditions named. The model can downgrade a row (DROP, HELD) and can
+never upgrade one: rule 2 reads the mechanical files, not the model's words.
 
 A missing vetted.json makes the result empty with `vetted_present` False; the ledger then reports "Partial".
 
-The skeptic's DROP is checked too (check_drop): its `reason_code` names the kind of evidence and `evidence_quote`
-must be found verbatim (whitespace-normalised, at least MIN_QUOTE_CHARS) in the text that kind of evidence comes
-from. A DROP that fails the check becomes HELD, so an unsupported model claim can cost coverage but never hides a
-candidate silently.
+The skeptic's DROP and KEEP are checked at vet time (check_drop, check_keep): each `reason_code` names the kind of
+evidence and `evidence_quote` must be found verbatim (whitespace-normalised, at least MIN_QUOTE_CHARS) in the text
+that kind of evidence comes from. A DROP or KEEP that fails its check becomes HELD, so an unsupported model claim can
+cost coverage but never hides a candidate silently.
 Stdlib only, like the rest of the skill.
 """
 from __future__ import annotations
@@ -198,8 +197,7 @@ def _held_reasons(hdir: Path, row: dict[str, Any]) -> list[str]:
     if errs:
         return [f"invalid row: {'; '.join(errs)}"]
     mech, mech_tag = _mechanical_verdict_and_tag(hdir, row)
-    fix_strong = mech == Verdict.NEW_PR_BUG.value and mechanical_fix(hdir, row, tag=mech_tag) == Verdict.STRONG.value
-    if row["decision"] != Verdict.KEEP.value and not fix_strong:
+    if row["decision"] != Verdict.KEEP.value:
         reasons.append(f"decision={row['decision']}")
     if mech is None:
         reasons.append("no mechanical verdict for this id")
@@ -349,4 +347,59 @@ def check_drop(row: dict[str, Any], corpus: dict[str, str]) -> bool:
         return True
     row["decision"] = Verdict.HELD.value
     row["reason"] = f"unverified DROP ({why}): {row.get('reason', '')}"
+    return False
+
+
+def keep_corpus(context: dict[str, Any], test_source: str) -> dict[str, str]:
+    """Where each KEEP reason code may quote from, built from the skeptic's own request."""
+    callers = "\n".join(str(c.get("source", "")) + " " + str(c.get("permission_checks", ""))
+                        for c in context.get("callers", []) if isinstance(c, dict))
+    diff = str(context.get("diff_production_code", ""))
+    return {
+        "BUG": "\n".join([diff, callers, test_source]),
+    }
+
+
+def check_keep(row: dict[str, Any], corpus: dict[str, str]) -> bool:
+    """True when the row is not a KEEP or its KEEP is supported. An unsupported KEEP is turned into HELD in place."""
+    if row.get("decision") != Verdict.KEEP.value:
+        return True
+    code = row.get("reason_code")
+    quote = _norm(str(row.get("evidence_quote") or ""))
+    if code != "BUG":
+        why = f"reason_code {code!r} is not BUG"
+    elif len(quote) < MIN_QUOTE_CHARS:
+        why = f"evidence_quote shorter than {MIN_QUOTE_CHARS} characters"
+    elif quote not in _norm(corpus["BUG"]):
+        why = "BUG quote not found verbatim in the request"
+    else:
+        return True
+    row["decision"] = Verdict.HELD.value
+    row["reason"] = f"unverified KEEP ({why}): {row.get('reason', '')}"
+    return False
+
+
+def check_reachability(row: dict[str, Any], context: dict[str, Any]) -> bool:
+    """True when the row is not a KEEP or its entry_point appears in the ctx callers/diff the skeptic saw.
+
+    Model-asserted entry points that are not in the mechanical caller pack become HELD: they never reach the author.
+    """
+    if row.get("decision") != Verdict.KEEP.value:
+        return True
+    ep = str(row.get("entry_point") or "").strip()
+    if not ep:
+        return True  # admissibility holds for a missing entry_point
+    raw_callers = context.get("callers")
+    callers: list[Any] = raw_callers if isinstance(raw_callers, list) else []
+    parts: list[str] = [str(context.get("diff_production_code") or "")]
+    for c in callers:
+        if not isinstance(c, dict):
+            continue
+        parts.append(" ".join(str(c.get(k, "")) for k in ("file", "path", "name", "symbol", "source", "entry_point",
+                                                          "permission_checks")))
+    blob = _norm("\n".join(parts))
+    if _norm(ep) in blob or any(tok and tok in blob for tok in _norm(ep).split() if len(tok) >= 4):
+        return True
+    row["decision"] = Verdict.HELD.value
+    row["reason"] = f"unverified reachability (entry_point not in ctx callers/diff): {row.get('reason', '')}"
     return False

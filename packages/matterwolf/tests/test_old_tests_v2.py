@@ -8,9 +8,11 @@ import json
 import os
 from pathlib import Path
 
+import hunt_common
 import old_tests
 import pr_tests
 import pytest
+import run
 from conftest import _git, make_hunt
 from conftest import wts_clean as _clean
 
@@ -305,3 +307,28 @@ def test_old_break_needs_the_base_to_pass_three_times(tmp_path, monkeypatch):
     out = old_tests.cmd_old(hdir, state)
     assert out["tests"]["sv::TestBreaks"] == "FLAKY"
     assert _clean(state["wt"], state["wt_base"])
+
+
+GO_ENV_BROKEN = "go: go.mod requires go >= 1.27.3 (running go 1.24.5; GOTOOLCHAIN=local)\nFAIL\tp [setup failed]"
+
+
+@pytest.mark.parametrize("mod, cmd, fixture", [(pr_tests, "cmd_pr", "pr_ci_flag"), (old_tests, "cmd_old", "old_layer")])
+def test_a_broken_go_environment_stops_the_step_with_infra_error_instead_of_not_run(tmp_path, monkeypatch, capsys,
+                                                                                   mod, cmd, fixture):
+    """Every unit would fail the same way: NOT_RUN per unit would let the hunt finish as if it had looked."""
+    hdir, state = make_hunt(tmp_path, fixture)
+
+    def env_broken(*a, **k):
+        raise run.go_build_failure("./p", GO_ENV_BROKEN, "p")
+
+    monkeypatch.setattr(mod, "go_run", env_broken)
+    assert hunt_common.run_locked_cli("1", hdir, lambda: 0 if getattr(mod, cmd)(hdir, state) else 0) == 2
+    assert "INFRA_ERROR sandbox Go environment failed" in capsys.readouterr().out
+    assert not (hdir / f"{mod.__name__}.json").exists()
+    assert _clean(state["wt"], state["wt_base"])
+
+    def one_unit_broken(*a, **k):  # a failure of one unit only still costs just that unit
+        raise hunt_common.InfraError("0 tests executed in ./p (exit 1)")
+
+    monkeypatch.setattr(mod, "go_run", one_unit_broken)
+    assert set(getattr(mod, cmd)(hdir, state)["tests"].values()) == {"NOT_RUN"}

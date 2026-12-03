@@ -129,6 +129,12 @@ def _comment_hdir(tmp_path: Path, findings: list[dict[str, str]]) -> Path:
     return hdir
 
 
+def test_pr_comment_includes_reaction_feedback_marker(tmp_path):
+    f = dict.fromkeys(("root_cause", "severity", "disposition", "entry_point", "impact", "repro_cmd"), "x")
+    body = report.format_pr_comment(_comment_hdir(tmp_path, [f]), "1")
+    assert report.REACTION_FEEDBACK_MARKER in body
+
+
 def test_pr_comment_neutralises_hostile_model_text(tmp_path, monkeypatch):
     for k in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"):
         monkeypatch.delenv(k, raising=False)

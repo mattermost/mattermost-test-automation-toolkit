@@ -12,7 +12,10 @@ on a live PR (no fix commit to check it against) it is also the skeptic model's 
 ## /hunt
 
 `hunt.py` is the single runtime orchestrator for `/hunt`. Both `/hunt` (`SKILL.md`) and `eval_bugs.py` delegate the core
-`A` / `B` / `R` hunting, running, vetting, reporting, and ledger pipeline to `hunt.py`.
+`A` / `B` / `R` hunting, running, vetting, reporting, and ledger pipeline to `hunt.py`. Multi-PR fan-out with isolated
+clones is `scripts/orchestrate.py`. Stage0 model-free breakers run before any LLM (`--breakers-only` / `HUNT_LLM=0`).
+Provider-agnostic dispatch: set `HUNT_DISPATCH_CMD` to `scripts/adapters/claude_dispatch.sh`, `openai_dispatch.sh`, or
+`stub_dispatch.py`. Reports split **post** (`findings.json`, sticky) vs **triage** (`triage.json`, author-confirm draft).
 
 - **Mode A (caller invariants):** blind subagents infer what callers rely on and write property tests.
   Every invariant must be backed by concrete `file:line` references from callers, neighbours applying the same guard (S1),
@@ -80,7 +83,7 @@ on a live PR (no fix commit to check it against) it is also the skeptic model's 
   `NEW_PR_BUG` without that fix, where the skeptic's KEEP stands behind it), `Behaviour change, needs review` (a kept
   `NEW_API` or Mode D `DIFF` with no merge-base `NEW_PR_BUG`), `Partial or Unverified Coverage` (listing every deferred batch,
   `EMPTY` hunter, `NOT_RUN`, `UNPROVABLE_DYNAMICALLY` claim, `BASE_SUBSTITUTION` gap, race report or unmeasured changed lines),
-  or `High-Confidence Clean`.
+  or `No finding survived vetting`.
 - **Restart safety:** `prepare.py` will not wipe a hunt that already has results for the PR's current head (`ALREADY_HUNTED`,
   exit 4), so a restarted session resumes instead of paying for the hunters again. `--fresh` starts over.
 - **Resource discipline:** `prepare.py` and every Go `-race` run stop with `INFRA_ERROR` when less than 2 GiB is free

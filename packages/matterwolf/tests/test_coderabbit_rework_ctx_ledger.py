@@ -229,7 +229,7 @@ def test_callers_keeps_entry_point_ranking_and_allows_other_same_file_callers(tm
 def test_empty_verdict_json_does_not_clear_unvetted_pr_old_or_r_failures(tmp_path):
     empty_verdict = {"vetted_present": True, "keep": [], "held": []}
 
-    # 1. Unvetted PR_TEST_FAILS_UNDER_CI + empty verdict.json -> Partial, not High-Confidence Clean.
+    # 1. Unvetted PR_TEST_FAILS_UNDER_CI + empty verdict.json -> Partial, not No finding survived vetting.
     h_pr = _base_hunt(tmp_path, "h_pr")
     write_json(h_pr / "pr_tests.json", {"tests": {"ci::TestPR": "PR_TEST_FAILS_UNDER_CI"}})
     write_json(h_pr / "vetted.json", {"rows": []})

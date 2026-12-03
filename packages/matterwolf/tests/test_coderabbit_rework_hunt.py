@@ -481,9 +481,10 @@ def test_stage_vet_matches_skeptic_rows_by_source_and_id(tmp_path, monkeypatch):
     hunt.stage_vet(hdir, ("A",))
     rows = json.loads((hdir / "vetted.json").read_text())["rows"]
     assert [(r["source"], r["id"], r["decision"]) for r in rows] == [("A", tid, "HELD")]
+    assert "skeptic row source/id does not match" in rows[0]["reason"]
     gap = json.loads((hdir / "driver.json").read_text())["gaps"]["vet"]
     assert "1 skeptic row(s) malformed or for unknown ids, ignored" in gap
-    assert "1 candidate(s) with no skeptic row, held" in gap
+    assert "no skeptic row, held" not in gap
 
 
 # ------------------------------------------------------------------ #8: pr_tests_diff passes text, not dict repr
@@ -535,8 +536,22 @@ def test_mode_r_repro_cmd_uses_proving_test_id_and_keeps_claim_id(tmp_path, monk
         user = json.loads(data["user"]) if isinstance(data["user"], str) else data["user"]
         seen_cands.extend(user["candidates"])
         c = user["candidates"][0]
+        diff = str(user.get("diff_production_code") or "")
+        quote = " ".join(diff.split())[:120]
+        if len(quote) < 8:
+            quote = (quote + " mode_r_keep_quote").strip()
+        ep = ""
+        for caller in user.get("callers") or []:
+            if isinstance(caller, dict) and caller.get("entry_point"):
+                ep = str(caller.get("file") or caller.get("symbol") or "")
+                if ep:
+                    break
+        # No callers in this fixture: entry_point must still appear in the diff for check_reachability.
+        if not ep:
+            ep = quote[:40]
         write_json(Path(data["response_path"]), {"rows": [
-            vetted_row(id=c["id"], source="R", repro_cmd="model-guess", evidence_path="review_verdicts.json"),
+            vetted_row(id=c["id"], source="R", repro_cmd="model-guess", evidence_path="review_verdicts.json",
+                       evidence_quote=quote, entry_point=ep),
         ]})
         return True, dispatch.DispatchResult(status="ok", model="opus"), None
 

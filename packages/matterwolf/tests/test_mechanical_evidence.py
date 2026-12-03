@@ -30,7 +30,7 @@ def _tier(hdir: Path, verdicts: dict | None = None) -> tuple[str, list[str]]:
 
 
 def test_a_race_report_on_head_blocks_clean_and_is_named(tmp_path):
-    assert _tier(tmp_path) == ("High-Confidence Clean", [])
+    assert _tier(tmp_path) == ("No finding survived vetting", [])
     (tmp_path / "run_A.messages.json").write_text(json.dumps({TID: RACE_TEXT}))
     tier, gaps = _tier(tmp_path)
     assert tier == "Partial or Unverified Coverage"
@@ -40,12 +40,12 @@ def test_a_race_report_on_head_blocks_clean_and_is_named(tmp_path):
 def test_a_race_the_merge_base_also_reports_is_not_this_prs(tmp_path):
     (tmp_path / "run_A.messages.json").write_text(json.dumps({TID: RACE_TEXT}))
     (tmp_path / "base_A.json").write_text(json.dumps({TID: "PRE_EXISTING"}))
-    assert _tier(tmp_path) == ("High-Confidence Clean", [])
+    assert _tier(tmp_path) == ("No finding survived vetting", [])
 
 
 def test_a_failure_without_a_race_report_adds_no_race_gap(tmp_path):
     (tmp_path / "run_A.messages.json").write_text(json.dumps({TID: "    a_test.go:9: got 3, want 2"}))
-    assert _tier(tmp_path) == ("High-Confidence Clean", [])
+    assert _tier(tmp_path) == ("No finding survived vetting", [])
 
 
 def _card(errors: list[str], verdict: str) -> dict:
@@ -123,7 +123,7 @@ def test_a_mode_a_run_without_changed_line_coverage_blocks_clean(tmp_path):
     row = _record(tmp_path, {"p::T": "PASS"}, {"p::T": "PRE_EXISTING"}, [], coverage=False)
     assert row["confidence_tier"] == "Partial or Unverified Coverage"
     row = _record(tmp_path / "again", {"p::T": "PASS"}, {"p::T": "PRE_EXISTING"}, [], coverage=True)
-    assert row["confidence_tier"] == "High-Confidence Clean"
+    assert row["confidence_tier"] == "No finding survived vetting"
 
 
 def test_the_driver_measures_changed_lines_unless_a_bug_is_kept(tmp_path):
@@ -156,7 +156,7 @@ def test_a_model_drop_of_a_mode_d_diff_is_partial_not_clean(tmp_path):
 
 def test_a_drop_of_a_non_mechanical_row_stays_clean(tmp_path):
     row = _record(tmp_path, {"p::T": "PASS"}, {"p::T": "PRE_EXISTING"}, [_drop("A", "p::T")])
-    assert row["confidence_tier"] == "High-Confidence Clean" and row["gaps"] == []
+    assert row["confidence_tier"] == "No finding survived vetting" and row["gaps"] == []
 
 
 def test_a_drop_in_an_archived_batch_is_counted_against_that_batch(tmp_path):
@@ -235,7 +235,7 @@ def test_an_unmeasured_mode_a_test_is_a_gap_not_clean(tmp_path):
 def test_a_comment_only_cover_with_no_unmeasured_test_stays_clean(tmp_path):
     cov = {"tests": {"p::T": {"verdict": "VACUOUS", "hit": {}}}, "reached": 0, "executable": 0, "unreached": {}}
     row = _record(tmp_path / "vacuous", {"p::T": "PASS"}, {"p::T": "PRE_EXISTING"}, [], cov=json.dumps(cov))
-    assert row["confidence_tier"] == "High-Confidence Clean"
+    assert row["confidence_tier"] == "No finding survived vetting"
 
 
 def _scripted_base(monkeypatch, statuses: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -287,14 +287,14 @@ def _drop(source: str, rid: str) -> dict:
             "reason_code": "INTENDED", "evidence_quote": "x" * 40}
 
 
-def test_strong_fix_is_admitted_when_the_skeptic_dropped(tmp_path):
+def test_strong_fix_does_not_admit_when_the_skeptic_dropped(tmp_path):
     h = tmp_path / "h"
     h.mkdir()
     (h / "base_A.json").write_text(json.dumps({"p::T": "NEW_PR_BUG"}))
     (h / "fix_A.json").write_text(json.dumps({"p::T": "STRONG"}))
     (h / "vetted.json").write_text(json.dumps({"rows": [_drop("A", "p::T")]}))
     adm = verdict.admissibility(h)
-    assert [r["id"] for r in adm["keep"]] == ["p::T"]
+    assert adm["keep"] == [] and adm["held"][0]["reasons"] == ["decision=DROP"]
 
 
 def test_drop_without_a_strong_fix_stays_out_of_the_keep_list(tmp_path):
@@ -357,25 +357,25 @@ def test_a_kept_row_of_an_earlier_batch_keeps_its_own_fix_verdict(tmp_path, monk
     assert ledger.keep_tier(h, keep) == "Bug Proven"
 
 
-def test_a_strong_bug_the_skeptic_dropped_reports_the_mechanical_result(tmp_path):
+def test_a_strong_bug_the_skeptic_dropped_stays_held(tmp_path):
     h = tmp_path / "h"
     _strong_bug(h, _drop("A", "p::T"))
-    row = verdict.admissibility(h)["keep"][0]
-    impact = report.finding(row)["impact"]
-    assert row["reason"] not in impact and "STRONG" in impact
+    adm = verdict.admissibility(h)
+    assert adm["keep"] == [] and adm["held"][0]["reasons"] == ["decision=DROP"]
 
 
 def test_a_strong_bug_with_no_entry_point_is_held_for_it(tmp_path):
     h = tmp_path / "h"
     _strong_bug(h, {**_drop("A", "p::T"), "entry_point": None})
     adm = verdict.admissibility(h)
-    assert adm["keep"] == [] and [x["reasons"] for x in adm["held"]] == [["entry_point missing"]]
+    assert adm["keep"] == [] and adm["held"][0]["reasons"] == ["decision=DROP", "entry_point missing"]
 
 
-def test_a_strong_bug_the_skeptic_held_is_admitted(tmp_path):
+def test_a_strong_bug_the_skeptic_held_stays_out_of_keep(tmp_path):
     h = tmp_path / "h"
     _strong_bug(h, {**_keep("A", "p::T"), "decision": "HELD"})
-    assert [r["id"] for r in verdict.admissibility(h)["keep"]] == ["p::T"]
+    adm = verdict.admissibility(h)
+    assert adm["keep"] == [] and adm["held"][0]["reasons"] == ["decision=HELD"]
 
 
 def test_a_kept_new_pr_bug_without_a_strong_fix_still_needs_an_entry_point(tmp_path):

@@ -69,6 +69,7 @@ from run import (
     PACKAGE_FAILED,
     CompileError,
     Outcome,
+    SandboxEnvError,
     base_passes,
     classify,
     ensure_clean,
@@ -485,6 +486,8 @@ def cmd_old(hdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     for unit in units:
         try:
             t, m = _run_unit(wt, wt_base, unit, swap, base_swap)
+        except SandboxEnvError:  # not this unit's problem: stop the hunt (INFRA_ERROR)
+            raise
         except InfraError as e:  # e.g. a test behind a build tag ran 0 tests: lose this unit, keep the others
             t, m = {f"{unit['key']}::*": Verdict.NOT_RUN}, {f"{unit['key']}::*": str(e)[-800:]}
         table.update(t)

@@ -28,6 +28,7 @@ NON_VERDICT_CAPS = frozenset({
     "RELIABILITY",  # file name
     "BASE_SUBSTITUTION", "SCHEMA_MISMATCH",  # ledger gap label and prepare exit status, not verdicts
     "DISABLE_PROMPT_CACHING", "HUNT_ALLOW_UNSANDBOXED", "HUNT_BUDGET_USD", "HUNT_DISPATCH_CMD", "HUNT_SANDBOX_IMAGE", "HUNT_SCRATCH",  # env vars
+    "HUNT_JUDGE_VOTES", "HUNT_SHADOW_ONLY", "POSTING_DISABLED",  # posting / unanimous-judge env and demote marker
 })
 
 

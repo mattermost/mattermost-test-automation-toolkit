@@ -44,6 +44,8 @@ def _no_user_git_config(monkeypatch, tmp_path):
 @pytest.fixture(autouse=True)
 def _allow_unsandboxed_host_tests(monkeypatch):
     monkeypatch.setenv("HUNT_ALLOW_UNSANDBOXED", "1")
+    # Production Cursor automation sets HUNT_JUDGE_VOTES=3; unit tests keep a single skeptic call.
+    monkeypatch.setenv("HUNT_JUDGE_VOTES", "1")
 
 
 _GIT_BASE_ENV = {
@@ -292,12 +294,15 @@ def cli_json(
     return json.dumps(payload)
 
 
+_VETTED_KEEP_QUOTE = "+func Evaluate() {}"
+
+
 def vetted_row(**over: Any) -> dict[str, Any]:
     row: dict[str, Any] = {
         "id": "p::TestHuntA_X", "source": "A", "decision": "KEEP", "reason": "real",
         "file_line": "server/x.go:10", "caller": "api4 POST /x", "entry_point": "api4 POST /api/v4/x",
         "repro_cmd": "go test ./server/x -run TestHuntA_X", "evidence_path": "run_A.json",
-        "severity": "major", "fix_check": None,
+        "severity": "major", "fix_check": None, "reason_code": "BUG", "evidence_quote": _VETTED_KEEP_QUOTE,
     }
     row.update(over)
     return row
@@ -314,10 +319,36 @@ with Path(os.environ["FAKE_LOG"]).open("a") as fh:
 src = Path(os.environ["FAKE_RESPONSES"]) / tag / "response.json"
 if src.exists():
     text = src.read_text()
-elif tag == "vet":
+elif tag == "vet" or tag.startswith("vet"):
     text = json.dumps({"rows": []})
 else:
     text = json.dumps({"files": [], "tests": []})
+# KEEP rows must pass check_keep + check_reachability: quote from this request's diff/callers, and an entry_point
+# that appears there (static canned quotes from other fixtures would silently HELD every e2e finding).
+if tag == "vet" or tag.startswith("vet"):
+    user = data.get("user")
+    user = json.loads(user) if isinstance(user, str) else (user or {})
+    diff = str(user.get("diff_production_code") or "")
+    callers = user.get("callers") if isinstance(user.get("callers"), list) else []
+    quote = " ".join(diff.split())
+    if len(quote) < 8:
+        quote = (quote + " fixture_keep_quote").strip()
+    quote = quote[:120]
+    ep = ""
+    for c in callers:
+        if isinstance(c, dict) and c.get("entry_point"):
+            ep = str(c.get("file") or c.get("symbol") or c.get("source") or "")
+            if ep:
+                break
+    if not ep:
+        ep = quote[:40] if len(quote) >= 8 else "fixture_entry_point"
+    doc = json.loads(text)
+    for r in doc.get("rows") or []:
+        if isinstance(r, dict) and str(r.get("decision", "")).upper() == "KEEP":
+            r["reason_code"] = "BUG"
+            r["evidence_quote"] = quote
+            r["entry_point"] = ep
+    text = json.dumps(doc)
 Path(data["response_path"]).write_text(text)
 '''
 

@@ -70,7 +70,19 @@ def test_clean_hunt_stays_clean(tmp_path):
     (h / "base_A.json").write_text("{}")
     (h / "run_A.json").write_text('{"p::T": "PASS"}')
     row = _rec(h, tmp_path)
-    assert row["confidence_tier"] == "High-Confidence Clean" and row["gaps"] == []
+    assert row["confidence_tier"] == ledger.CLEAN_TIER and row["gaps"] == []
+
+
+def test_ledger_record_includes_funnel_keys(tmp_path):
+    h = tmp_path / "h"
+    h.mkdir()
+    (h / "state.json").write_text(json.dumps({"pr": "1", "head": "h", "merge_base": "b", "batches": 1}))
+    row = _rec(h, tmp_path)
+    funnel = row["funnel"]
+    for key in ("generated", "compiled", "fail_3_of_3", "base_new_pr_bug", "kept", "cache_hit_pct"):
+        assert key in funnel
+    assert funnel["generated"] == funnel["compiled"] == funnel["fail_3_of_3"] == funnel["base_new_pr_bug"] == funnel["kept"] == 0
+    assert funnel["cache_hit_pct"] is None
 
 
 def _clean(h: Path) -> None:
@@ -98,7 +110,7 @@ def test_nonempty_d_response_is_not_gap(tmp_path):
     _clean(h)
     (h / "D").mkdir()
     (h / "D" / "response.json").write_text('{"files": [{"path": "a", "content": "b"}]}')
-    assert _rec(h, tmp_path)["confidence_tier"] == "High-Confidence Clean"
+    assert _rec(h, tmp_path)["confidence_tier"] == "No finding survived vetting"
 
 
 def test_omitted_mode_d_is_not_gap_and_requested_missing_mode_d_is_gap(tmp_path):
@@ -106,7 +118,7 @@ def test_omitted_mode_d_is_not_gap_and_requested_missing_mode_d_is_gap(tmp_path)
     _clean(h_omit)
     (h_omit / "diff_D.json").unlink()
     (h_omit / "driver.json").write_text(json.dumps({"modes": ["A", "B", "R"]}))
-    assert _rec(h_omit, tmp_path)["confidence_tier"] == "High-Confidence Clean"
+    assert _rec(h_omit, tmp_path)["confidence_tier"] == "No finding survived vetting"
 
     h_req = _hunt(tmp_path, "req_d")
     _clean(h_req)

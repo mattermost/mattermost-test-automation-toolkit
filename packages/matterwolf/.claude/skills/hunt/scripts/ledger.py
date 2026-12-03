@@ -44,6 +44,10 @@ GO_RACE_MARK = "race detected during execution of test"
 _BAD_BASE = frozenset({Verdict.NEW_API, Verdict.BASE_UNCOMPILABLE, Verdict.BASE_FAILS_DIFFERENTLY, Verdict.NOT_RUN_ON_BASE, Verdict.UNVETTED,
                        Verdict.FLAKY})
 _BAD_DIFF = frozenset({Verdict.RECORDER_FAILED, Verdict.BASE_FAILED, Verdict.BASE_UNCOMPILABLE, Verdict.NO_RECORDS, Verdict.NONDETERMINISTIC})
+CLEAN_TIER = "No finding survived vetting"
+_FUNNEL_META = frozenset({"*", "detail", "new_api"})
+_RESPONSE_TAGS = ("A", "A2", "B", "D", "R")
+_RUN_TAGS = ("A", "A2", "B", "R")
 
 
 def ledger_path(override: Path | None = None) -> Path:
@@ -431,9 +435,10 @@ def _archived_r_bugs(bdir: Path, root_verdicts: dict[str, Any]) -> set[tuple[str
 
 
 def keep_tier(hdir: Path, keep: list[dict[str, Any]]) -> str:
-    """Bug Proven needs a merge-base NEW_PR_BUG and a STRONG fix verdict, both mechanical, so no skeptic vote is in it. A
-    kept NEW_PR_BUG without that fix is a regression for the author to review. A kept Mode D DIFF or Mode A/B NEW_API has
-    no such oracle: the skeptic's KEEP alone stands behind it, a behaviour change for the author to review."""
+    """Bug Proven needs a kept NEW_PR_BUG (admission already required skeptic KEEP) plus a STRONG fix verdict.
+    Live PRs without a fix commit never reach Bug Proven. A kept NEW_PR_BUG without that fix is a regression for the author
+    to review. A kept Mode D DIFF or Mode A/B NEW_API has no fix oracle: the skeptic's KEEP alone stands behind it, a
+    behaviour change for the author to review."""
     tier = "Behaviour change, needs review"
     for row in keep:
         if (row.get("mechanical_verdict") or mechanical_verdict(hdir, row)) != Verdict.NEW_PR_BUG:
@@ -577,10 +582,79 @@ def _tier_and_gaps(hdir: Path, counts: dict[str, int],
     dismissed = sum(1 for h in resolved_held if _is_valid_drop(h) and _dismissed_mechanical(hdir, h["row"]))
     dismissed_gap = [f"{dismissed} mechanical failure(s) dismissed by the skeptic"] if dismissed else []
     if not gaps and not races and not dismissed_gap:
-        return "High-Confidence Clean", []
+        return CLEAN_TIER, []
     unmeasured = [line for bdir in _batch_dirs(hdir) for line in _unmeasured(bdir)]
     return ("Partial or Unverified Coverage",
             (["unvetted findings"] if unvetted else []) + driver_gap_lines + sub_gap_lines + unmeasured + races + dismissed_gap)
+
+
+def _response_generated_count(tag: str, files: Any) -> int:
+    if not isinstance(files, list):
+        return 0
+    mode = tag[0]
+    n = 0
+    jest_re = re.compile(rf"(?:it|test)\s*\(\s*['\"`](Hunt{mode}_)", re.M)
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        content = str(f.get("content", ""))
+        path = str(f.get("path", ""))
+        if path.endswith(".go"):
+            if tag == "A":
+                n += len(re.findall(rf"^func (?:TestHunt{mode}_\w*|FuzzHunt{mode}_\w*)\(", content, re.M))
+            else:
+                n += len(re.findall(rf"^func TestHunt{mode}_\w*\(", content, re.M))
+        elif path.endswith((".tsx", ".ts", ".jsx", ".js", ".mjs")):
+            n += len(jest_re.findall(content))
+    return n
+
+
+def _funnel_cache_hit_pct(hdir: Path) -> float | None:
+    summaries = [telemetry.summarize(bdir) for bdir in _batch_dirs(hdir) if (bdir / telemetry.LEDGER).is_file()]
+    if not summaries:
+        return None
+    merged = telemetry.merge_summaries(summaries)
+    cache_read = telemetry.valid_nonneg_int(merged.get("cache_read")) or 0
+    cache_write = telemetry.valid_nonneg_int(merged.get("cache_write")) or 0
+    tokens_in = telemetry.valid_nonneg_int(merged.get("tokens_in")) or 0
+    uncached = max(0, tokens_in - cache_write - cache_read)
+    denom = cache_read + cache_write + uncached
+    if denom == 0:
+        return None
+    return round(100.0 * cache_read / denom, 2)
+
+
+def hunt_funnel(hdir: Path) -> dict[str, Any]:
+    """Compact hunt-stage counts for scorecards; missing artifacts yield zeros (cache_hit_pct may be null)."""
+    generated = compiled = fail_3 = base_npb = 0
+    for bdir in _batch_dirs(hdir):
+        for tag in _RESPONSE_TAGS:
+            resp = read_optional_dict(bdir / tag / "response.json")
+            generated += _response_generated_count(tag, resp.get("files"))
+        for tag in _RUN_TAGS:
+            run_data = read_optional_json(bdir / f"run_{tag}.json")
+            if not isinstance(run_data, dict):
+                continue
+            for k, v in run_data.items():
+                if k in _FUNNEL_META or "(package failed)" in str(k):
+                    continue
+                compiled += 1
+                if v == Verdict.FAIL_3_OF_3:
+                    fail_3 += 1
+            base_data = read_optional_json(bdir / f"base_{tag}.json")
+            if isinstance(base_data, dict):
+                for tname, v in base_data.items():
+                    if tname not in _FUNNEL_META and v == Verdict.NEW_PR_BUG:
+                        base_npb += 1
+    kept = len(resolved_verdicts(hdir)[0])
+    return {
+        "generated": generated,
+        "compiled": compiled,
+        "fail_3_of_3": fail_3,
+        "base_new_pr_bug": base_npb,
+        "kept": kept,
+        "cache_hit_pct": _funnel_cache_hit_pct(hdir),
+    }
 
 
 def base_substitution_gap(hdir: Path) -> list[str]:
@@ -745,6 +819,7 @@ def record(pr: str, hdir: Path | None = None, out_path: Path | None = None) -> d
         "escapes": escapes,
         "usage": usage_info,
         "test_runtime_s": test_runtime_s,
+        "funnel": hunt_funnel(hdir),
     }
     out_file.parent.mkdir(parents=True, exist_ok=True)
     with out_file.open("a") as fh:
