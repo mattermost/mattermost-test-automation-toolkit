@@ -4,7 +4,8 @@
 """Driver output: findings.json (author-facing KEEP items only), audit.md (tiers, gaps, HELD, telemetry), and PR comments.
 
 usage: report.py <pr | base..head | base...head>
-       report.py comment <pr | base..head | base...head>
+       report.py comment <pr | base..head | base...head>        the sticky PR comment, empty when not high-signal
+       report.py comment-clear <pr | base..head | base...head>  the note that replaces it after a later clean hunt
 
 findings.json is a JSON array; each item matches finding.schema.json. It is built from the rows verdict.json keeps, so
 every item already passed verdict.admissibility(). Kept rows are grouped by root cause before they reach the author:
@@ -30,8 +31,8 @@ from typing import Any
 
 import ledger
 import telemetry
-from hunt_common import hunt_dir, read_dict, read_optional_dict, read_optional_json, read_state, write_json
-from verdict import disposition_for
+from hunt_common import hunt_dir, read_dict, read_optional_json, read_state, write_json
+from verdict import disposition_counts, disposition_for
 from verdicts import Verdict
 
 FINDING_KEYS = ("impact", "severity", "disposition", "actor_roles", "entry_point", "repro_cmd", "base_result",
@@ -40,6 +41,7 @@ _SEVERITY_RANK = {"critical": 0, "major": 1, "minor": 2}
 NOT_CHECKED = ["actor roles: the role matrix is not run by the driver",
                "PR text: no check of the description or commit message (contradicts is null)"]
 _HIGH_SIGNAL_TIERS = frozenset({"Bug Proven", "Regression, needs review", "Behaviour change, needs review"})
+COMMENT_MARKER = "<!-- matterwolf-report -->"
 _TIER_LINE_RE = re.compile(r"^- Confidence tier:\s+\*\*(.+?)\*\*", re.M)
 
 
@@ -100,15 +102,6 @@ def grouped_findings(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def _base_substitution_gaps(hdir: Path) -> list[str]:
-    verify_server = read_optional_dict(hdir / "verify_server.json")
-    raw_sub = verify_server.get("base_substitution")
-    if isinstance(raw_sub, str) and raw_sub.strip():
-        sub = raw_sub.strip()
-        return [sub if sub.startswith("BASE_SUBSTITUTION") else f"BASE_SUBSTITUTION: {sub}"]
-    return []
-
-
 def _tier(hdir: Path, state: dict[str, Any], keep: list[dict[str, Any]], driver_gaps: list[str],
           held: int = 0) -> tuple[str, list[str], int, int]:
     """(tier, gaps, changed lines reached, executable changed lines)."""
@@ -119,7 +112,7 @@ def _tier(hdir: Path, state: dict[str, Any], keep: list[dict[str, Any]], driver_
                                        int(state.get("batches") or 1), mode_gaps,
                                        verdicts if isinstance(verdicts, dict) else {},
                                        require_verdict_json=True)
-    sub_gaps = _base_substitution_gaps(hdir)
+    sub_gaps = ledger.base_substitution_gap(hdir)
     if keep:
         return (ledger.keep_tier(hdir, keep),
                 list(dict.fromkeys([*driver_gaps, *sub_gaps, *ledger.keep_gaps(hdir, keep)])),
@@ -148,23 +141,6 @@ def _telemetry_table(hdir: Path) -> tuple[list[str], float, str, float]:
     return rows, wall, tokens, s["total_cost_usd"]
 
 
-def _disposition_counts(hdir: Path, keep: list[dict[str, Any]], not_kept: list[dict[str, Any]]) -> dict[str, int]:
-    counts: dict[str, int] = {"defect": 0, "environment": 0, "test": 0}
-    for r in keep:
-        counts[disposition_for(r)] += 1
-    for h in not_kept:
-        row = h.get("row", {})
-        reasons = h.get("reasons")
-        reason_list = [str(x) for x in reasons] if isinstance(reasons, list) else None
-        counts[disposition_for(row, reason_list)] += 1
-    gaps = read_dict(hdir / "driver.json").get("gaps")
-    if isinstance(gaps, dict):
-        for v in gaps.values():
-            if v:
-                counts["environment"] += 1
-    return counts
-
-
 def write(hdir: Path, target: str) -> dict[str, Any]:
     state = read_state(hdir)
     prep = read_dict(hdir / "prepare.json")
@@ -182,7 +158,7 @@ def write(hdir: Path, target: str) -> dict[str, Any]:
             raise ValueError("finding is missing keys")
     write_json(hdir / "findings.json", findings)
     tier, gaps, reached, executable = _tier(hdir, state, keep, driver_gaps, held=len(held))
-    disp_counts = _disposition_counts(hdir, keep, not_kept)
+    disp_counts = disposition_counts(keep, not_kept, read_dict(hdir / "driver.json").get("gaps"))
     rows, wall, tokens, cost = _telemetry_table(hdir)
     lines = [
         f"# Hunt audit: {target}", "",
@@ -244,6 +220,44 @@ def _comment_tier(hdir: Path, findings: list[dict[str, Any]]) -> str:
     return "Behaviour change, needs review"
 
 
+# The comment is posted under a bot identity on someone else's PR, and every field below is model text that may echo the
+# untrusted PR. Each one goes into a code span or a fenced block whose backtick run is longer than any inside it, so
+# nothing it says renders: no @mention, link, image, HTML, heading or early end of the comment.
+_COMMENT_LIMIT = 60_000  # GitHub refuses bodies over 65,536 characters
+_FIELD_LIMIT = 1_500
+
+
+def _clip(text: object, limit: int) -> str:
+    s = str(text)
+    return s if len(s) <= limit else s[:limit] + " [truncated]"
+
+
+def _fence_for(s: str, minimum: int) -> str:
+    return "`" * max(minimum, max((len(r) for r in re.findall(r"`+", s)), default=0) + 1)
+
+
+def _code_span(text: object, limit: int = 200) -> str:
+    s = " ".join(_clip(text, limit).split()) or "unknown"
+    tick, pad = _fence_for(s, 1), " " if s[0] == "`" or s[-1] == "`" else ""
+    return f"{tick}{pad}{s}{pad}{tick}"
+
+
+def _code_block(text: object, limit: int = _FIELD_LIMIT) -> str:
+    s = _clip(text, limit)
+    fence = _fence_for(s, 3)
+    return f"{fence}text\n{s}\n{fence}"
+
+
+def _run_footer() -> str:
+    server_url = os.environ.get("GITHUB_SERVER_URL", "").strip()
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if server_url and repo and run_id:
+        run_url = f"{server_url.rstrip('/')}/{repo}/actions/runs/{run_id}"
+        return f"_Full audit (`audit.md`, `findings.json`, and run logs) is attached to [this workflow run]({run_url})._"
+    return "_Full audit (`audit.md`, `findings.json`, and run logs) is available in the workflow artifacts._"
+
+
 def format_pr_comment(hdir: Path, target: str) -> str:
     """Format a sticky high-signal PR comment, or empty string when findings are absent or tier is low-signal."""
     raw = read_optional_json(hdir / "findings.json")
@@ -256,37 +270,43 @@ def format_pr_comment(hdir: Path, target: str) -> str:
     if tier not in _HIGH_SIGNAL_TIERS:
         return ""
 
-    lines = [
-        "<!-- matterwolf-report -->",
-        f"## MatterWolf Bug Hunt (`{target}`): **{tier}**",
+    head = [
+        COMMENT_MARKER,
+        f"## MatterWolf Bug Hunt ({_code_span(target)}): **{tier}**",
         "",
         f"Found **{len(findings)}** kept finding(s):",
         "",
     ]
+    footer = _run_footer()
+    budget = _COMMENT_LIMIT - sum(len(x) + 1 for x in head) - len(footer) - 200
+    blocks: list[str] = []
     for idx, f in enumerate(findings, 1):
-        rc = str(f.get("root_cause") or "unknown")
-        sev = str(f.get("severity") or "unknown")
-        disp = str(f.get("disposition") or "defect")
-        ep = str(f.get("entry_point") or "")
-        imp = str(f.get("impact") or "")
-        repro = str(f.get("repro_cmd") or "")
-        lines.extend([
-            f"### {idx}. `{rc}` ({sev}, disposition: `{disp}`)",
-            f"- **Entry point:** `{ep}`",
-            f"- **Impact:** {imp}",
-            f"- **Reproduce:** `{repro}`",
-            "",
-        ])
+        block = "\n".join([
+            (f"### {idx}. {_code_span(f.get('root_cause'))} ({_code_span(f.get('severity'), 20)}, "
+             f"disposition: {_code_span(f.get('disposition') or 'defect', 20)})"),
+            f"**Entry point:** {_code_span(f.get('entry_point'), 300)}",
+            "", "**Impact:**", _code_block(f.get("impact") or ""),
+            "", "**Reproduce:**", _code_block(f.get("repro_cmd") or ""), "", ""])
+        if len(block) > budget:
+            blocks.append(f"_...and {len(findings) - idx + 1} more finding(s) in the workflow artifacts._\n\n")
+            break
+        budget -= len(block)
+        blocks.append(block)
+    return "\n".join(head) + "\n" + "".join(blocks) + footer + "\n"
 
-    server_url = os.environ.get("GITHUB_SERVER_URL", "").strip()
-    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
-    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
-    if server_url and repo and run_id:
-        run_url = f"{server_url.rstrip('/')}/{repo}/actions/runs/{run_id}"
-        lines.append(f"_Full audit (`audit.md`, `findings.json`, and run logs) is attached to [this workflow run]({run_url})._")
-    else:
-        lines.append("_Full audit (`audit.md`, `findings.json`, and run logs) is available in the workflow artifacts._")
-    return "\n".join(lines) + "\n"
+
+def format_clear_comment(hdir: Path, target: str) -> str:
+    """What replaces an earlier sticky comment when this hunt has nothing high-signal to say. It names the head that was
+    hunted (prepare.json), not the PR's current head, and does not call the PR clean: low-signal gaps may remain."""
+    sha = str(read_dict(hdir / "prepare.json").get("head") or read_dict(hdir / "state.json").get("head") or "unknown")
+    return "\n".join([
+        COMMENT_MARKER,
+        f"## MatterWolf Bug Hunt ({_code_span(target)})",
+        "",
+        f"No high-signal findings as of {_code_span(sha[:10], 40)}; the earlier report on this PR no longer applies.",
+        "",
+        _run_footer(),
+    ]) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -296,6 +316,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if len(args) == 2 and args[0] == "comment":
         sys.stdout.write(format_pr_comment(hunt_dir(args[1]), args[1]))
+        return 0
+    if len(args) == 2 and args[0] == "comment-clear":
+        sys.stdout.write(format_clear_comment(hunt_dir(args[1]), args[1]))
         return 0
     if len(args) != 1 or args[0].startswith("-"):
         print(__doc__, file=sys.stderr)

@@ -70,9 +70,11 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    permissions:
+    concurrency:  # one hunt per target: a second dispatch waits instead of paying for the same hunters twice
+      group: matterwolf-pr-hunt-${{ inputs.target_repo }}-${{ inputs.pr_number }}
+      cancel-in-progress: false
+    permissions:  # PR comments use MATTERWOLF_COMMENT_TOKEN (see ci/comment-pr), never github.token
       contents: read
-      pull-requests: write
     env:
       HUNT_REPO: ${{ inputs.target_repo }}
       PR_REF: ${{ inputs.pr_number }}
@@ -87,7 +89,7 @@ jobs:
             {
               echo "## MatterWolf PR Hunt Skipped"
               echo ""
-              echo "Skipped hunt for \`${PR_REF}\` in \`${HUNT_REPO}\` because \`ANTHROPIC_API_KEY\` is not available (e.g. untrusted fork pull request)."
+              echo "Skipped hunt for \`${PR_REF}\` in \`${HUNT_REPO}\` because \`ANTHROPIC_API_KEY\` is not configured for this repository."
             } >> "$GITHUB_STEP_SUMMARY"
             echo "run_hunt=false" >> "$GITHUB_OUTPUT"
           else
@@ -114,9 +116,11 @@ jobs:
       - name: ci/setup-runtime
         if: steps.gate.outputs.run_hunt == 'true'
         run: |
-          npm install -g @anthropic-ai/claude-code
+          npm install -g @anthropic-ai/claude-code@2.1.335
           claude --version
-          docker build -f packages/matterwolf/Dockerfile.sandbox -t matterwolf-sandbox:local packages/matterwolf
+          # No image build here: prepare.py builds matterwolf-sandbox:go<version> from Dockerfile.sandbox to match the
+          # target's server/go.mod, and downloads its Go modules into the sandbox module cache.
+          docker version --format '{{.Server.Version}}'
       - name: ci/run-hunt
         id: hunt
         if: steps.gate.outputs.run_hunt == 'true'
@@ -156,11 +160,19 @@ jobs:
             ${{ env.HUNT_SCRATCH }}/hunt*/base_*.json
             ${{ env.HUNT_SCRATCH }}/hunt*/batches/*/run_*.json
             ${{ env.HUNT_SCRATCH }}/hunt*/batches/*/base_*.json
+      # github.token is scoped to this repository and cannot comment on HUNT_REPO. Comments need a dedicated token
+      # (PAT or GitHub App token with issues/pull-requests write on HUNT_REPO); without one the step summary is the
+      # report. An App installation token cannot read /user: set vars.MATTERWOLF_COMMENT_LOGIN to its "<slug>[bot]".
       - name: ci/comment-pr
         if: steps.gate.outputs.run_hunt == 'true' && steps.hunt.outcome == 'success'
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
+          GH_TOKEN: ${{ secrets.MATTERWOLF_COMMENT_TOKEN }}
+          COMMENT_LOGIN: ${{ vars.MATTERWOLF_COMMENT_LOGIN }}
         run: |
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "MATTERWOLF_COMMENT_TOKEN is not set; the report is in the step summary only."
+            exit 0
+          fi
           if [[ ! "$PR_REF" =~ ^[0-9]+$ ]]; then
             echo "Target '$PR_REF' is not a numeric PR; skipping PR comment."
             exit 0
@@ -169,13 +181,23 @@ jobs:
             echo "No findings.json found; skipping PR comment."
             exit 0
           fi
-          COMMENT_BODY="$(python3 packages/matterwolf/.claude/skills/hunt/scripts/report.py comment "$PR_REF")"
-          if [ -z "$COMMENT_BODY" ]; then
-            echo "No high-signal findings to post; skipping PR comment."
+          report=packages/matterwolf/.claude/skills/hunt/scripts/report.py
+          COMMENT_BODY="$(python3 "$report" comment "$PR_REF")"
+          login="${COMMENT_LOGIN:-$(gh api user --jq .login 2>/dev/null || true)}"
+          if [ -z "$login" ]; then
+            echo "::warning::Cannot resolve the comment token's login; set vars.MATTERWOLF_COMMENT_LOGIN. Skipping PR comment."
             exit 0
           fi
+          # Only a comment this login wrote is ever edited; the first one wins if a race left two.
           EXISTING_ID="$(gh api "repos/${HUNT_REPO}/issues/${PR_REF}/comments" --paginate \
-            --jq '[.[] | select(.body | contains("<!-- matterwolf-report -->"))] | first | .id // empty')"
+            | jq -rs --arg l "$login" '[.[][] | select(.user.login == $l and ((.body // "") | contains("<!-- matterwolf-report -->")))][0].id // empty')"
+          if [ -z "$COMMENT_BODY" ]; then
+            if [ -z "$EXISTING_ID" ]; then
+              echo "No high-signal findings to post; skipping PR comment."
+              exit 0
+            fi
+            COMMENT_BODY="$(python3 "$report" comment-clear "$PR_REF")"
+          fi
           if [ -n "$EXISTING_ID" ]; then
             gh api "repos/${HUNT_REPO}/issues/comments/${EXISTING_ID}" \
               -X PATCH -f body="$COMMENT_BODY"

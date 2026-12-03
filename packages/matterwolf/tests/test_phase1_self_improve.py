@@ -2,7 +2,7 @@
 # See LICENSE.txt for license information.
 """Self-tests for MatterWolf Self-Improvement Phase 1:
 - ledger.py (hunt_ledger.jsonl telemetry + Mode R verified escape exporter)
-- lessons.py (path+keyword AND scoring, diff-only scanning, monorepo overbroad(), target-keyed prune, Mode D opt-out)
+- lessons.py (path+keyword AND scoring, diff-only scanning, matched lessons reach the Mode A prompt)
 - prefilter.py (calibrated weights for server/public/model/, cmd/mmctl/, webapp components & utils)
 - old_tests.py (language-balanced Go/Jest water-filling quotas + production risk prioritization)
 - eval_bugs.py (multi-kind manifests, --skip-missing, regression locks, monotonic diff_scorecards)

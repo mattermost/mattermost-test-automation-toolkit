@@ -38,16 +38,19 @@ verdict.admissibility: a control with a keep row counts toward admissibility_fp_
 
 Each entry also runs two model-free signals once: old_tests.py (the base version of every existing test the commit
 edits or deletes, run on the commit) and pr_tests.py (the tests the commit itself adds or edits, run as CI would; a
-missing pr_tests module is recorded as "signal not available"). --signals picks among hunters, old and pr (default
-all). --controls appends the controls mined by mine_controls.py (ids must stay unique).
+missing pr_tests module is recorded as "signal not available"). --signals picks among hunters, diff, old, pr and review
+(default hunters,diff,old,pr; review runs only when named). --controls appends the controls mined by mine_controls.py
+(ids must stay unique).
 
 Signals, per entry:
   hunters_vetted    a NEW_PR_BUG verdict (fails 3/3 on head, passes 3/3 on base)
   hunters_new_api   a NEW_API verdict (fails on head, cannot compile on base: it calls an API the commit adds)
+  diff              a Mode D DIFF verdict (eval/diff_mode.py: head and base recorded different outputs)
   old               an OLD_TEST_BREAKS verdict
   old_sometimes     an OLD_TEST_SOMETIMES_BREAKS verdict
   pr_ci             a PR_TEST_FAILS_UNDER_CI verdict (fails with the CI flag, passes without it)
   pr_fails          a PR_TEST_FAILS verdict (fails either way: a broken commit, or this machine lacks something)
+  review_proven     a Mode R PROVEN thread verdict (--signals review)
 
 Scorecard (deterministic for the same responses):
   raw recall          cases with any test failing 3/3 on head / cases

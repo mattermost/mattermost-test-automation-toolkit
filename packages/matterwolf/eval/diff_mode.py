@@ -22,7 +22,6 @@ if not sys.pycache_prefix:
 from pathlib import Path
 
 EVAL_DIR = Path(__file__).resolve().parent
-PROMPTS_DIR = EVAL_DIR / "prompts"
 SCRIPTS_DIR = EVAL_DIR.parent / ".claude" / "skills" / "hunt" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -48,6 +47,7 @@ from hunt_common import (
     scratch,
     write_json,
 )
+from mutants import eval_prompt
 from verdicts import Verdict
 
 DIFF_EXAMPLES = 5
@@ -58,18 +58,11 @@ NO_RECORD = "<no record>"
 TARGET_MISSING = re.compile(r"target missing", re.I)
 
 
-def _prompt(name: str) -> str:
-    path = PROMPTS_DIR / f"{name}.md"
-    if not path.is_file():
-        raise InfraError(f"eval prompt missing: {path}")
-    return path.read_text(encoding="utf-8")
-
-
 def diff_system(state: dict[str, Any]) -> str:
     """System prompt for Mode D: loads mode_d.md from eval/prompts and shared rules via build_requests.prompt."""
     lang_rules = "".join(build_requests.prompt(f"lang_{lang}") for lang in build_requests.langs(state))
     common = build_requests.prompt("common").replace("{lang_rules}", lang_rules).replace("{lessons}", "")
-    return _prompt("mode_d") + common
+    return eval_prompt("mode_d") + common
 
 
 def build_request(pr: str) -> Path:

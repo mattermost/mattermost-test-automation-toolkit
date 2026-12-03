@@ -93,6 +93,18 @@ class GoBuildError(CompileError):
         self.pkg_dir = pkg_dir
 
 
+# The sandbox (toolchain older than go.mod, module missing from the offline cache, memory limit), not the hunter's
+# test, broke the build: no repair round can fix that, so it is an INFRA_ERROR.
+GO_ENV_FAILURE = re.compile(r"^go: .*(?:requires go >= |dial tcp |no such host)|module lookup disabled|"
+                            r"missing go\.sum entry|signal: killed", re.M)
+
+
+def go_build_failure(pkg: str, out: str, d: str) -> Exception:
+    if GO_ENV_FAILURE.search(out):
+        return InfraError(f"sandbox Go environment failed building {pkg}:\n{out[-2500:]}")
+    return GoBuildError(f"{pkg}:\n{out[-2500:]}", d)
+
+
 @dataclass
 class Suite:
     """What to run in one worktree: Go packages with a -run pattern, and/or Jest test files with a title prefix."""
@@ -386,8 +398,7 @@ def go_compile_binary(wt: Path, d: str, race: bool, out_bin: Path) -> Path:
     args = ["go", "test", "-c", "-vet=off"] + (["-race"] if race else []) + ["-o", str(out_bin), pkg]
     p = _sandbox_run(args, root, check=False, timeout=1800, env=go_env(), rw_paths=[wt, out_bin.parent])
     if p.returncode != 0 or not out_bin.exists():
-        out = p.stdout + p.stderr
-        raise GoBuildError(f"{pkg}:\n{out[-2500:]}", d)
+        raise go_build_failure(pkg, p.stdout + p.stderr, d)
     return out_bin
 
 
@@ -465,7 +476,7 @@ def go_run(wt: Path, patterns: dict[str, str], race: bool, into: Outcome,
         got = {f"{d}::{m.group(2)}": m.group(1) for m in RESULT_GO.finditer(out) if "/" not in m.group(2)}
         if not got:
             if "[build failed]" in out or "[setup failed]" in out:
-                raise GoBuildError(f"{pkg}:\n{out[-2500:]}", d)
+                raise go_build_failure(pkg, out, d)
             if p.returncode != 0 and "=== RUN" in out:
                 # A test started and the binary died before any result line (panic in a goroutine, timeout):
                 # that is a test failure, not an environment problem.
@@ -850,14 +861,6 @@ def _merge_phase_tables(
         runtimes[d] = max(t, runtimes.get(d, t))
 
 
-def _unpack_lazy_phase(res: tuple[Any, ...]) -> tuple[dict[str, str], dict[str, str], dict[str, float], set[str], list[Outcome], dict[str, int]]:
-    if len(res) == 6:
-        table, messages, runtimes, full_pkgs, outcomes, run_counts = res
-        return table, messages, runtimes, full_pkgs, outcomes, run_counts
-    table, messages, runtimes, full_pkgs, outcomes = res
-    return table, messages, runtimes, full_pkgs, outcomes, {}
-
-
 def cmd_run(hdir: Path, state: dict[str, Any], tag: str, runs: int = 3) -> dict[str, Any]:
     if tag not in VALID_TAGS:
         raise InfraError(f"unsupported tag {tag!r}: expected one of {', '.join(sorted(VALID_TAGS))}")
@@ -903,16 +906,15 @@ def cmd_run(hdir: Path, state: dict[str, Any], tag: str, runs: int = 3) -> dict[
             if tag == "R"
             else _run_lazy_phase(hdir, wt, state, tag, files, runs)
         )
-        table, messages, runtimes, full_pkgs, outcomes, run_counts = _unpack_lazy_phase(phase_res)
+        table, messages, runtimes, full_pkgs, outcomes, run_counts = phase_res
     frozen = set(persisted_frozen)
     if has_fuzz:
         rep = cmd_fuzz(hdir, state, tag)
         files = load_json(hdir / tag / "response.json")["files"]
         frozen |= set(rep.get("frozen") or [])
     if frozen:
-        f_table, f_messages, f_runtimes, f_pkgs, f_outcomes, f_counts = _unpack_lazy_phase(
-            _run_lazy_phase(hdir, wt, state, tag, files, runs, frozen_only=frozen),
-        )
+        f_table, f_messages, f_runtimes, f_pkgs, f_outcomes, f_counts = _run_lazy_phase(
+            hdir, wt, state, tag, files, runs, frozen_only=frozen)
         _merge_phase_tables(table, messages, runtimes, f_table, f_messages, f_runtimes)
         run_counts.update(f_counts)
         full_pkgs |= f_pkgs
@@ -2091,6 +2093,8 @@ def cmd_fuzz(hdir: Path, state: dict[str, Any], tag: str) -> dict[str, Any]:
                     if not entries:
                         out = p.stdout + p.stderr
                         if "[build failed]" in out or "[setup failed]" in out:
+                            if GO_ENV_FAILURE.search(out):
+                                raise InfraError(f"sandbox Go environment failed building {name}:\n{out[-2500:]}")
                             raise CompileError(f"{name}:\n{out[-2500:]}")
                         return i, name, "ERROR " + normalize_failure(out[-1500:], wt), None, None
                     args = corpus_args(entries[0].read_text())

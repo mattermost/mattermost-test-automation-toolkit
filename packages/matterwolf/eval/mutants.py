@@ -57,11 +57,13 @@ MUTANT_TIMEOUT_FACTOR = 5
 MUTANT_TIMEOUT_MIN_S = 60
 
 
-def _prompt(name: str) -> str:
+def eval_prompt(name: str) -> str:
+    """eval/prompts/<name>.md, read from disk (shared with diff_mode.py). Missing or empty is an InfraError."""
     path = PROMPTS_DIR / f"{name}.md"
-    if not path.is_file():
-        raise InfraError(f"eval prompt missing: {path}")
-    return path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    if not text.strip():
+        raise InfraError(f"eval prompt missing or empty: {path}")
+    return text
 
 
 def mutant_user(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -76,7 +78,7 @@ def mutant_user(ctx: dict[str, Any]) -> dict[str, Any]:
 def mutant_system(state: dict[str, Any], count: int, ids: str, avoid: str = "") -> str:
     lang_name = " / ".join({"go": "valid Go", "jest": "valid TypeScript"}[lang] for lang in build_requests.langs(state))
     return (
-        _prompt("mutants")
+        eval_prompt("mutants")
         .replace("{count}", str(count))
         .replace("{ids}", ids)
         .replace("{lang_name}", lang_name)
@@ -118,7 +120,7 @@ def build_strengthen(pr: str, ids: str) -> Path:
     return build_requests.write(
         hdir,
         "A2",
-        build_requests.hunter_system("A", state, ctx) + _prompt("strengthen"),
+        build_requests.hunter_system("A", state, ctx) + eval_prompt("strengthen"),
         user,
         build_requests.HUNTER_SCHEMA,
     )
@@ -185,19 +187,17 @@ def _ordered_mutant_units(suite: run.Suite, m_file: str, covering: dict[str, set
     return sorted(units, key=lambda u: 0 if u[0] == m_dir else (1 if u[0] in cov_locs else 2))
 
 
+def _base_verdict(m: dict[str, Any]) -> dict[str, Any]:
+    return {"id": m["id"], "held_back": m["held_back"], "file": m["file"], "what_breaks": m["what_breaks"],
+            "killers": [], "mutant": m}
+
+
 def score_mutant(
     wt: Path, state: dict[str, Any], suite: run.Suite, base: run.Outcome,
     m: dict[str, Any], vacuous: frozenset[str] = frozenset(),
     covering: dict[str, set[str]] | None = None,
 ) -> dict[str, Any]:
-    v: dict[str, Any] = {
-        "id": m["id"],
-        "held_back": m["held_back"],
-        "file": m["file"],
-        "what_breaks": m["what_breaks"],
-        "killers": [],
-        "mutant": m,
-    }
+    v = _base_verdict(m)
     if m["file"] not in state["changed"]:
         return {
             **v,
@@ -262,19 +262,8 @@ def cmd_mutants(hdir: Path, state: dict[str, Any], tag: str) -> list[dict[str, A
         placed = run.place(wt, files, {t["dir"] for t in state["targets"]})
         suite = run.suite_for(tag, state, placed, wt)
         if suite.empty():
-            verdicts = [
-                {
-                    "id": m["id"],
-                    "held_back": m["held_back"],
-                    "file": m["file"],
-                    "what_breaks": m["what_breaks"],
-                    "killers": [],
-                    "mutant": m,
-                    "verdict": Verdict.SURVIVED,
-                    "detail": "no tests to score",
-                }
-                for m in all_mutants(hdir)
-            ]
+            verdicts = [{**_base_verdict(m), "verdict": Verdict.SURVIVED, "detail": "no tests to score"}
+                        for m in all_mutants(hdir)]
         else:
             base = run.run_suite(wt, suite, race=False)
             vacuous = frozenset(run.vacuous_tests(hdir, tag))

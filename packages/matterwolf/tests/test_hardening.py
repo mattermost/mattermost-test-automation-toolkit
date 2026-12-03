@@ -233,3 +233,121 @@ def test_base_trusted_check_runs_the_trusted_ref_copy_not_the_worktree_copy(monk
     for k, v in git_test_env().items():
         monkeypatch.setenv(k, v)
     assert hunt._base_trusted_check(repo / "skill") == "BASE-COPY"
+
+
+def test_sandbox_run_mounts_git_read_only_and_pins_offline_go(monkeypatch, tmp_path):
+    calls = _fake_sandbox(monkeypatch)
+    monkeypatch.setattr(hunt_common, "docker_usable", lambda: True)
+    monkeypatch.delenv("HUNT_SANDBOX_IMAGE", raising=False)
+    monkeypatch.setenv("TEST_DATABASE_POSTGRESQL_DSN", "postgres://mmuser@localhost:5432/x")
+    wt, other = (tmp_path / "wt").resolve(), (tmp_path / "other").resolve()
+    (wt / "server").mkdir(parents=True)
+    (wt / ".git").write_text("gitdir: /elsewhere\n")
+    (wt / "server" / "go.mod").write_text("module m\n\ngo 1.27.3\n")
+    (other / ".git").mkdir(parents=True)
+    hunt_common.sandbox_socket_dir().mkdir(parents=True)
+    hunt_common.sandbox_run(["go", "test"], other, rw_paths=[wt])  # cwd outside rw_paths: mounted rw, its .git ro
+    argv = next(c for c in calls if c[:2] == ["docker", "run"])
+    mounts = [argv[i + 1] for i, a in enumerate(argv) if a == "-v"]
+    for root in (wt, other):
+        assert f"{root}:{root}:rw" in mounts and f"{root}/.git:{root}/.git:ro" in mounts
+        assert mounts.index(f"{root}/.git:{root}/.git:ro") > mounts.index(f"{root}:{root}:rw")
+    assert any(m.endswith(":/go/pkg/mod:ro") for m in mounts)
+    assert "--network=none" in argv and "GOPROXY=off" in argv and "GOTOOLCHAIN=local" in argv
+    sock = hunt_common._DEFAULT_SOCKET_DATASOURCE
+    assert f"TEST_DATABASE_POSTGRESQL_DSN={sock}" in argv and f"MM_SQLSETTINGS_DATASOURCE={sock}" in argv
+    assert any(a.startswith("--memory=") for a in argv) and "--pids-limit=4096" in argv
+    assert ["docker", "image", "inspect", "matterwolf-sandbox:local"] in calls  # cwd `other` has no server/go.mod
+    calls.clear()
+    hunt_common.sandbox_run(["go", "mod", "download"], wt, rw_paths=[wt], fetch_modules=True)
+    argv = next(c for c in calls if c[:2] == ["docker", "run"])
+    assert ["docker", "image", "inspect", "matterwolf-sandbox:go1.27.3"] in calls
+    assert "--network=none" not in argv and "GOPROXY=off" not in argv
+    assert any(m.endswith(":/go/pkg/mod:rw") for m in (argv[i + 1] for i, a in enumerate(argv) if a == "-v"))
+    assert not any(a.endswith(":/var/run/hunt:rw") for a in argv)  # the networked download never sees the sockets
+
+
+def test_git_cmd_disables_fsmonitor_and_hooks():
+    argv = hunt_common.git_cmd("status")
+    assert "core.fsmonitor=false" in argv and "core.hooksPath=/dev/null" in argv and argv[-1] == "status"
+
+
+def test_sandbox_run_removes_the_container_when_the_docker_cli_times_out(monkeypatch, tmp_path):
+    calls: list[list[str]] = []
+
+    def fake_sh(args, cwd, **kw):
+        calls.append(list(args))
+        if args[:2] == ["docker", "run"]:
+            raise hunt_common.InfraError("timed out after 1s")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    _fake_sandbox(monkeypatch)
+    monkeypatch.setattr(hunt_common, "sh", fake_sh)
+    monkeypatch.setattr(hunt_common, "docker_usable", lambda: True)
+    with pytest.raises(hunt_common.InfraError, match="timed out"):
+        hunt_common.sandbox_run(["go", "test"], tmp_path, timeout=1)
+    run_argv = next(c for c in calls if c[:2] == ["docker", "run"])
+    name = run_argv[run_argv.index("--name") + 1]
+    assert name.startswith("matterwolf-sbx-") and calls[-1] == ["docker", "rm", "-f", name]
+
+
+@pytest.mark.parametrize("out, infra", [
+    ("go: go.mod requires go >= 1.27.3 (running go 1.24.5; GOTOOLCHAIN=local)\nFAIL\tp [setup failed]", True),
+    ("a.go:3:2: github.com/x/y@v1.0.0: module lookup disabled by GOPROXY=off", True),
+    ("compile: signal: killed", True),
+    ("./hunt_hunta_test.go:5:2: undefined: Foo", False),
+])
+def test_go_toolchain_and_module_failures_are_infra_not_compile_errors(out, infra):
+    err = run.go_build_failure("./p", out, "p")
+    assert isinstance(err, hunt_common.InfraError) is infra and isinstance(err, run.GoBuildError) is not infra
+
+
+def test_ensure_container_refuses_to_remove_a_container_of_another_scratch(monkeypatch, tmp_path):
+    calls: list[list[str]] = []
+
+    def fake_sh(args, cwd, **kw):
+        calls.append(list(args))
+        if "{{.State.Running}}" in args:
+            return subprocess.CompletedProcess(args, 0, "true\n", "")
+        return subprocess.CompletedProcess(args, 0, "/other/socks:/var/run/hunt\n", "")
+
+    monkeypatch.setattr(prepare, "sh", fake_sh)
+    with pytest.raises(hunt_common.InfraError, match="another HUNT_SCRATCH"):
+        prepare._ensure_container("hunt-pg", ["img"], str(tmp_path))
+    assert not any(c[:3] == ["docker", "rm", "-f"] for c in calls)
+
+
+def test_mmuser_is_created_and_altered_without_superuser(monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_sh(args, cwd, **kw):
+        calls.append(list(args))
+        out = "PONG\n" if "redis-cli" in args else ""
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    monkeypatch.setattr(prepare, "sh", fake_sh)
+    monkeypatch.setattr(prepare, "_ensure_container", lambda *a, **k: None)
+    prepare._docker_services()
+    sql = [c[-1] for c in calls if "-qc" in c]
+    assert "CREATE ROLE mmuser LOGIN NOSUPERUSER CREATEDB PASSWORD 'mostest'" in sql
+    assert "ALTER ROLE mmuser NOSUPERUSER CREATEDB" in sql and not any(" SUPERUSER" in q for q in sql)
+    assert any("local all postgres reject" in c[-1] for c in calls if c[:2] == ["docker", "exec"])
+
+
+def test_export_refuses_two_kept_groups_with_the_same_destination(monkeypatch, tmp_path):
+    hdir = _export_fixture(monkeypatch, "pkg/hunt_hunta_test.go", "pkg::TestHuntA_X")
+    (hdir / "A2").mkdir()
+    (hdir / "A2" / "response.json").write_text((hdir / "A" / "response.json").read_text())
+    (hdir / "base_A2.json").write_text(json.dumps({"pkg::TestHuntA_Y": "NEW_PR_BUG"}))
+    rows = [{"id": "pkg::TestHuntA_X", "source": "A", "decision": "KEEP", "mechanical_verdict": "NEW_PR_BUG"},
+            {"id": "pkg::TestHuntA_Y", "source": "A", "decision": "KEEP", "mechanical_verdict": "NEW_PR_BUG"}]
+    monkeypatch.setattr(ledger, "resolved_verdicts", lambda *a, **k: (rows, []))
+    with pytest.raises(hunt_common.InfraError, match="same export path"):
+        hunt.export_tests("9001", tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_match_response_file_matches_whole_test_names():
+    files = [{"path": "p/hunt_hunta_test.go", "content": "func TestHuntA_X2(t *testing.T) {}"},
+             {"path": "p/hunt_huntb_test.go", "content": "func TestHuntA_X(t *testing.T) {}"}]
+    assert hunt._match_response_file(files, "p", "TestHuntA_X")[0] == "p/hunt_huntb_test.go"

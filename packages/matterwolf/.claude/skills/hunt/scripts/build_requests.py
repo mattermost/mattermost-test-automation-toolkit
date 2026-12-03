@@ -161,7 +161,12 @@ def prompt_version(skill_dir: Path = SKILL_DIR, schema_version: int = SCHEMA_VER
 
 
 def prompt(name: str) -> str:
-    return trusted.read(f"prompts/{name}.md")
+    """A skill prompt from the trusted ref. Missing or empty is an error: a request without its instructions would
+    still be answered, just badly (eval-only prompts such as mode_d live in eval/prompts, not here)."""
+    text = trusted.read(f"prompts/{name}.md")
+    if not text.strip():
+        raise InfraError(f"prompts/{name}.md is missing or empty on the trusted ref")
+    return text
 
 
 def langs(state: dict[str, Any]) -> list[str]:
@@ -317,15 +322,18 @@ def main(pr: str, what: str, arg: str = "", tag: str = "") -> None:
         prev, kept = _backup_prev_response(hdir, tag)
         req_path = hdir / tag / "request.json"
         tier = _active_tier(hdir, tag)
-        if tag == "R":
+        if tag in ("R", "D"):  # their system prompts are not hunter_system(): repair on top of the request they answered
             if not req_path.exists():
-                sys.exit(f"{req_path} missing: run `build_requests.py {pr} review` first")
+                if tag == "R":
+                    sys.exit(f"{req_path} missing: run `build_requests.py {pr} review` first")
+                raise InfraError(f"{req_path} missing: run `eval/diff_mode.py build {pr}` first")
             prev_req = json.loads(req_path.read_text())
             prev_resp = load_json(kept)
             user = {**json.loads(prev_req["user"]), "your_previous_files": prev_resp["files"],
-                    "your_previous_tests": prev_resp.get("tests", []),
-                    "your_previous_claims": prev_resp.get("claims", []),
                     "compiler_error": log.read_text()[-4000:]}
+            if tag == "R":
+                user |= {"your_previous_tests": prev_resp.get("tests", []),
+                         "your_previous_claims": prev_resp.get("claims", [])}
             system = prev_req["system"] + prompt("repair")
             schema = prev_req["schema"]
         else:

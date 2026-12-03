@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import threading
 import time
@@ -150,11 +151,15 @@ def worktree(repo: Path, path: Path, ref: str) -> None:
 
 
 def go_work(wt: Path) -> None:
-    if (wt / "server" / "go.mod").exists() and not (wt / "go.work").exists():
+    """go.work for server/ (+ server/public), then every module they need into the sandbox module cache: test runs have
+    no network (GOPROXY=off). Both run in the sandbox image, whose Go matches go.mod (GOTOOLCHAIN=local), so neither
+    depends on the host's Go; `go mod download` fetches and checksums modules but executes no PR code."""
+    if not (wt / "server" / "go.mod").exists():
+        return
+    if not (wt / "go.work").exists():
         mods = ["./server"] + (["./server/public"] if (wt / "server/public/go.mod").exists() else [])
-        p = sh(["go", "work", "init", *mods], wt, check=False)
-        if p.returncode != 0:  # first call sometimes fails while the toolchain downloads
-            sh(["go", "work", "init", *mods], wt)
+        sandbox_run(["go", "work", "init", *mods], wt, rw_paths=[wt], timeout=600)
+    sandbox_run(["go", "mod", "download"], wt, rw_paths=[wt], timeout=3600, fetch_modules=True)
 
 
 def _ensure_socket_dir() -> str:
@@ -171,30 +176,25 @@ def _container_running(name: str) -> bool | None:
     return None if p.returncode != 0 else p.stdout.strip() == "true"
 
 
-def _container_has_mount(name: str, host_real: str, container_dst: str) -> bool:
+def _container_has_mount(name: str, host_real: str) -> bool:
+    """Whether the container mounts host_real (this HUNT_SCRATCH's socket dir) at /var/run/hunt."""
     p = sh(["docker", "inspect", "-f", "{{range .Mounts}}{{.Source}}:{{.Destination}}\n{{end}}", name],
            Path("."), check=False)
-    if p.returncode != 0:
-        return False
-    for line in p.stdout.splitlines():
-        if ":" not in line:
-            continue
-        src, dst = line.rsplit(":", 1)
-        if dst.strip() == container_dst and os.path.realpath(src.strip()) == host_real:
-            return True
-    return False
+    return any(src and dst.strip() == "/var/run/hunt" and os.path.realpath(src.strip()) == host_real
+               for src, _, dst in (line.rpartition(":") for line in p.stdout.splitlines()))
 
 
-def _ensure_container(name: str, run_args: list[str], *, required_mount: tuple[str, str] | None = None) -> None:
+def _ensure_container(name: str, run_args: list[str], real_sock: str) -> None:
     lock_file = scratch() / f"{name}.lock"
     lock_file.parent.mkdir(parents=True, exist_ok=True)
     with lock_file.open("w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             state = _container_running(name)
-            if state is not None and required_mount is not None and not _container_has_mount(name, *required_mount):
-                sh(["docker", "rm", "-f", name], Path("."))
-                state = None
+            if state is not None and not _container_has_mount(name, real_sock):
+                # Another HUNT_SCRATCH (another user's or a concurrent hunt's) owns it: never remove it.
+                raise InfraError(f"container {name} exists without {real_sock} mounted at /var/run/hunt (made for "
+                                 f"another HUNT_SCRATCH); remove it with `docker rm -f {name}` if it is unused")
             if state is None:
                 sh(["docker", "run", "-d", "--name", name, *run_args], Path("."))
             elif not state:
@@ -231,7 +231,7 @@ def _docker_services() -> None:
             "-c", f"max_connections={PG_MAX_CONNECTIONS}",
             "-c", "unix_socket_directories=/var/run/hunt",
         ],
-        required_mount=(real_sock, "/var/run/hunt"),
+        real_sock,
     )
     if not _wait_until(
         lambda: sh(["docker", "exec", PG_CONTAINER, "pg_isready", "-h", "localhost", "-U", "postgres", "-q"],
@@ -240,8 +240,17 @@ def _docker_services() -> None:
     ):
         raise InfraError(f"Postgres container {PG_CONTAINER} not ready after 60s")
     psql = ["docker", "exec", PG_CONTAINER, "psql", "-h", "localhost", "-U", "postgres"]
+    # Not SUPERUSER: sandboxed PR tests connect as mmuser, and a superuser's COPY ... TO PROGRAM runs commands in
+    # hunt-pg, which has a network. CREATEDB is all storetest needs (CREATE/GRANT/DROP DATABASE on its own databases).
     if sh([*psql, "-tAc", "SELECT 1 FROM pg_roles WHERE rolname='mmuser'"], Path("."), check=False).stdout.strip() != "1":
-        sh([*psql, "-qc", "CREATE ROLE mmuser LOGIN SUPERUSER PASSWORD 'mostest'"], Path("."))
+        sh([*psql, "-qc", "CREATE ROLE mmuser LOGIN NOSUPERUSER CREATEDB PASSWORD 'mostest'"], Path("."))
+    sh([*psql, "-qc", "ALTER ROLE mmuser NOSUPERUSER CREATEDB"], Path("."))  # a role an older prepare.py made
+    # Trust auth would let sandbox code log in as postgres over the shared socket: refuse that user there. Our own
+    # psql above goes over TCP inside the container and keeps working.
+    hba = shlex.quote(sh([*psql, "-tAc", "SHOW hba_file"], Path(".")).stdout.strip())
+    sh(["docker", "exec", PG_CONTAINER, "sh", "-c",
+        f"grep -qx 'local all postgres reject' {hba} || sed -i '1i local all postgres reject' {hba}"], Path("."))
+    sh([*psql, "-qc", "SELECT pg_reload_conf()"], Path("."))
     if sh([*psql, "-tAc", "SELECT 1 FROM pg_database WHERE datname='mattermost_test'"], Path("."),
           check=False).stdout.strip() != "1":
         sh([*psql, "-qc", "CREATE DATABASE mattermost_test OWNER mmuser"], Path("."))
@@ -254,7 +263,7 @@ def _docker_services() -> None:
             "--unixsocket", "/var/run/hunt/redis.sock",
             "--unixsocketperm", "777",
         ],
-        required_mount=(real_sock, "/var/run/hunt"),
+        real_sock,
     )
     if not _wait_until(
         lambda: sh(["docker", "exec", REDIS_CONTAINER, "redis-cli", "ping"],

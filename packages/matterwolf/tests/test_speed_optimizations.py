@@ -374,8 +374,8 @@ def test_persisted_frozen_fuzz_runs_isolated_on_rerun_and_mutant_compiles_all_pa
     def fake_lazy(hd, w, st, tg, fl, rns, *, frozen_only=None):
         seen_phases.append(frozen_only)
         if frozen_only:
-            return {"calc::TestHuntA_X_Fuzz12345678": "FAIL_3_OF_3"}, {"calc::TestHuntA_X_Fuzz12345678": "isolated boom"}, {}, set(), []
-        return {"calc::TestHuntA_Det": "PASS", "calc::TestHuntA_X_Fuzz12345678": "PASS"}, {}, {}, set(), []
+            return {"calc::TestHuntA_X_Fuzz12345678": "FAIL_3_OF_3"}, {"calc::TestHuntA_X_Fuzz12345678": "isolated boom"}, {}, set(), [], {}
+        return {"calc::TestHuntA_Det": "PASS", "calc::TestHuntA_X_Fuzz12345678": "PASS"}, {}, {}, set(), [], {}
 
     monkeypatch.setattr(run, "_run_lazy_phase", fake_lazy)
     table = run.cmd_run(hdir, state, "A", runs=3)

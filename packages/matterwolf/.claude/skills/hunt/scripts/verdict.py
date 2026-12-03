@@ -264,8 +264,18 @@ _ENV_REASON_RE = re.compile(
 _TEST_REASON_SNIPPETS = ("entry_point missing", "repro_cmd missing", "no mechanical verdict", "fix_check=STRICTLY_WEAK")
 
 
+_PRE_EXISTING_RE = re.compile(rf"\bmechanical={Verdict.PRE_EXISTING.value}\b")
+
+
 def disposition_for(row: dict[str, Any], reasons: list[str] | None = None) -> str:
-    """Deterministic defect | environment | test classification for a kept, dropped, or held row."""
+    """Deterministic defect | environment | test classification for a kept, dropped, or held row. First match wins:
+    1. a kept row without held reasons: defect;  2. the row's own valid `disposition`;
+    3. a WRONG_ASSERTION drop or a STRICTLY_WEAK fix check: test;
+    4. a PRE_EXISTING failure (fails on the merge-base too) the skeptic did not drop: defect, older than the PR;
+    5. a malformed hunter row (no entry point, repro or mechanical verdict): test;
+    6. an infrastructure / flaky / not-run reason: environment;
+    7. a skeptic HELD (needs input): environment, since the evidence was insufficient, not shown wrong;
+    8. anything else (a skeptic DROP, a verdict that is not a bug): test."""
     fix_check = str(row.get("fix_check") or "").upper()
     decision = str(row.get("decision") or "").upper()
     if not reasons and fix_check != Verdict.STRICTLY_WEAK.value and decision != Verdict.DROP.value and (
@@ -279,11 +289,31 @@ def disposition_for(row: dict[str, Any], reasons: list[str] | None = None) -> st
     joined_reasons = " ".join(str(r) for r in (reasons or ()))
     if (decision == Verdict.DROP.value and reason_code == "WRONG_ASSERTION") or fix_check == Verdict.STRICTLY_WEAK.value:
         return "test"
+    if decision != Verdict.DROP.value and (
+            row.get("mechanical_verdict") == Verdict.PRE_EXISTING.value or _PRE_EXISTING_RE.search(joined_reasons)):
+        return "defect"
     if any(tok in joined_reasons for tok in _TEST_REASON_SNIPPETS):
         return "test"
-    if _ENV_REASON_RE.search(joined_reasons):
+    if _ENV_REASON_RE.search(joined_reasons) or decision == Verdict.HELD.value:
         return "environment"
     return "test"
+
+
+def disposition_counts(keep: list[Any], not_kept: list[Any], driver_gaps: Any) -> dict[str, int]:
+    """defect | environment | test totals for audit.md and the ledger: kept rows, held and dropped rows, and one
+    environment per non-empty driver gap."""
+    counts = {"defect": 0, "environment": 0, "test": 0}
+    for r in keep:
+        if isinstance(r, dict):
+            counts[disposition_for(r)] += 1
+    for h in not_kept:
+        row = h.get("row") if isinstance(h, dict) else None
+        if isinstance(row, dict):
+            reasons = h.get("reasons")
+            counts[disposition_for(row, [str(x) for x in reasons] if isinstance(reasons, list) else None)] += 1
+    if isinstance(driver_gaps, dict):
+        counts["environment"] += sum(1 for v in driver_gaps.values() if v)
+    return counts
 
 
 def _norm(text: str) -> str:

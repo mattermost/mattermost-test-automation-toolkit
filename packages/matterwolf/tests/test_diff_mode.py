@@ -1,6 +1,6 @@
 # Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
 # See LICENSE.txt for license information.
-"""Mode D (differential recorders): `build_requests.py <pr> diff` and `run.py diff <pr> D`.
+"""Mode D (differential recorders): `eval/diff_mode.py build <pr>` and `eval/diff_mode.py run <pr>`.
 The model writes input generators and recorders only; code diffs what the merge-base and the PR head recorded.
 Fixtures are tiny git repos: tests/hunt_fixtures/diff_*/{base,head,responses/D/response.json}."""
 from __future__ import annotations

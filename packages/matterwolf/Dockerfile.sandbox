@@ -1,6 +1,9 @@
 # Minimal isolated runtime for executing untrusted PR Go & Jest tests under --network=none.
-# Build: docker build -f packages/matterwolf/Dockerfile.sandbox -t matterwolf-sandbox:local packages/matterwolf
-FROM golang:1.24-bookworm
+# GO_VERSION must satisfy the `go` line of the target's server/go.mod: the sandbox runs with GOTOOLCHAIN=local.
+# hunt_common.sandbox_run builds matterwolf-sandbox:go<version> from this file on first use; by hand:
+# docker build --build-arg GO_VERSION=1.27.3 -f packages/matterwolf/Dockerfile.sandbox -t matterwolf-sandbox:go1.27.3 <empty dir>
+ARG GO_VERSION=1.27.3
+FROM golang:${GO_VERSION}-bookworm
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git gnupg \
@@ -17,7 +20,7 @@ RUN apt-get update \
 RUN groupadd -r -g 10001 sandbox \
     && useradd -m -r -u 10001 -g sandbox -s /bin/bash sandbox \
     && mkdir -p /go/cache /go/pkg/mod /var/run/hunt \
-    && chmod 0777 /go /go/cache /go/pkg/mod /var/run/hunt
+    && chmod 0777 /go /go/cache /go/pkg /go/pkg/mod /var/run/hunt
 
 USER sandbox
 WORKDIR /tmp

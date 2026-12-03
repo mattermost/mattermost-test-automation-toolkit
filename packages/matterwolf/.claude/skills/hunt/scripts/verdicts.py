@@ -57,7 +57,7 @@ class Verdict(str, Enum):
     PR_TEST_FAILS_UNDER_CI = "PR_TEST_FAILS_UNDER_CI"
     PR_TEST_FAILS = "PR_TEST_FAILS"
 
-    # Mode D differential recorders (run.py diff) and /verify compare (UI)
+    # Mode D differential recorders (eval/diff_mode.py run) and /verify compare (UI)
     SAME = "SAME"
     DIFF = "DIFF"
     NONDETERMINISTIC = "NONDETERMINISTIC"
@@ -72,7 +72,7 @@ class Verdict(str, Enum):
     DISPROVEN = "DISPROVEN"
     UNPROVABLE_DYNAMICALLY = "UNPROVABLE_DYNAMICALLY"
 
-    # mutation gate (run.py mutants)
+    # mutation gate (eval/mutants.py score)
     KILLED = "KILLED"
     SURVIVED = "SURVIVED"
     NEEDS_REGENERATION = "NEEDS_REGENERATION"

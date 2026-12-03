@@ -1,6 +1,7 @@
 # MatterWolf
 
-Two Claude Code skills that find bugs cheaply and only report what a deterministic check proves:
+Two Claude Code skills that find bugs cheaply. A reported bug always rests on a test that fails deterministically, but
+on a live PR (no fix commit to check it against) it is also the skeptic model's KEEP judgement, not a proof:
 
 - **`/hunt <pr_number | base...head>`** looks for new bugs in a `mattermost/mattermost` pull request or release/commit
   range (e.g. `release-11...release-12` or `release-12.0.0-rc1...release-12.1.0-rc3`). It reports a bug only when a
@@ -35,9 +36,11 @@ Two Claude Code skills that find bugs cheaply and only report what a determinist
     previously non-secret config) must stay valid and readable on head. Each test cites the base code that made the
     input valid.
 - **Oracle & prompt-injection rules:** the PR description and review threads are untrusted data wrapped in
-  `<untrusted_pr_content>` delimiters at prompt assembly — never instructions, and never the oracle. Mode A's reference
+  `<untrusted_pr_content>` delimiters at prompt assembly — never instructions. Mode A's reference
   models come from base code and callers; `INTENDED` drops in `verdict.py` can only cite `diff_production_code` or
-  `pr_tests_diff` (never PR title/description). When a claim changes behaviour callers already relied on, Mode B also
+  `pr_tests_diff` (never PR title/description). One exception: a `NEW_API` candidate has no merge-base to compare
+  with, so the skeptic keeps it only when its failing assertion contradicts the PR description or an invariant in the
+  diff; there the description is the oracle. When a claim changes behaviour callers already relied on, Mode B also
   writes the caller-side test of the old contract (`source`: "claim vs caller contract").
 - **Property shapes (Mode A):** round-trip, idempotence, no-panic, monotonic, and properties lifted from the PR's own
   example tests (`pr_tests_diff` in `ctx.json`).
@@ -57,10 +60,11 @@ Two Claude Code skills that find bugs cheaply and only report what a determinist
   `PR_TEST_FAILS`, `FLAKY`, `NOT_RUN`, or `PASS`.
 - **Sandboxed execution (`Dockerfile.sandbox`, `hunt_common.sandbox_run`):**
   - `prepare.py` runs `npm ci --ignore-scripts` (with an `ignore-scripts:<digest>` stamp) so PR package lifecycle scripts never run on the host.
-  - Untrusted PR Go tests, Jest runs, fuzzing, `old_tests.py`, `pr_tests.py`, and `eval/` checks execute inside a `--network=none` container (`matterwolf-sandbox:local`, built from `packages/matterwolf/Dockerfile.sandbox`) with a stripped allowlisted environment (`sanitized_env()`, stripping `GITHUB_TOKEN`, `GH_TOKEN`, `ANTHROPIC_API_KEY`, `AWS_*`, `SSH_*`, and sensitive token/secret keys). Postgres and Redis are exposed inside the container via bind-mounted Unix sockets under `$HUNT_SCRATCH/socks` (`/var/run/hunt`), preserving `--network=none`.
+  - Untrusted PR Go tests, Jest runs, fuzzing, `old_tests.py`, `pr_tests.py`, and `eval/` checks execute inside a `--network=none` container (`matterwolf-sandbox:go<version>`, built from `packages/matterwolf/Dockerfile.sandbox`; see Requirements) with a stripped allowlisted environment (`sanitized_env()`, stripping `GITHUB_TOKEN`, `GH_TOKEN`, `ANTHROPIC_API_KEY`, `AWS_*`, `SSH_*`, and sensitive token/secret keys). Postgres and Redis are exposed inside the container via bind-mounted Unix sockets under `$HUNT_SCRATCH/socks` (`/var/run/hunt`), preserving `--network=none`.
 - **Vetting, `disposition`, and `hunt.py export`:** each failure must reproduce 3/3. It is vetted on the merge-base
-  (`NEW_PR_BUG` vs `PRE_EXISTING` vs `NEW_API`), filtered against `lessons.jsonl` (`CLAUDE_PLUGIN_DATA` / `XDG_STATE_HOME`
-  read-only overlay supported), and checked for caller reachability by the skeptic. Every candidate/finding carries a
+  (`NEW_PR_BUG` vs `PRE_EXISTING` vs `NEW_API`) and checked for caller reachability by the skeptic. `lessons.post_filter()`
+  holds a failure whose text matches a lesson's `failure_regex`; no lesson in `lessons.jsonl` has one today, so the
+  filter never fires and lessons only act as hunter prompt hints (`CLAUDE_PLUGIN_DATA` / `XDG_STATE_HOME` overlay supported). Every candidate/finding carries a
   `disposition` (`defect`, `environment`, or `test`) in `findings.json`, `audit.md`, and `hunt_ledger.jsonl` (recorded
   automatically at the end of `hunt.py`). Run `hunt.py export <target> [--out <dir>] [--force]` to materialize kept
   `NEW_PR_BUG` regression tests and `export_manifest.json` before worktrees are recycled.
@@ -84,22 +88,18 @@ Two Claude Code skills that find bugs cheaply and only report what a determinist
 
 ### Evaluation & offline detectors (`eval/`)
 
-Opt-in offline evaluation tools live under `eval/` rather than the runtime `/hunt` skill:
+Opt-in, not part of `/hunt`:
 
-- **Differential recorders (Mode D, `eval/diff_mode.py`):** `eval/diff_mode.py build <pr>` and `eval/diff_mode.py run <pr>`
-  use `eval/prompts/mode_d.md` to generate seeded input recorders (never expected values), execute them twice on head
-  (`NONDETERMINISTIC` on disagreement) and once on merge-base inside the sandbox, and diff recorded outputs (`SAME` / `DIFF`).
-- **Mutation gate (`--mutants`, `eval/mutants.py`):** `eval/mutants.py build|heldout|strengthen|regen|score <pr> ...` uses
-  `eval/prompts/mutants.md` and `eval/prompts/strengthen.md` to plant 3 visible + 2 held-out compile-checked mutants and
-  score kept Mode A tests vs. the PR's own tests.
-- **Benchmark & regression gate (`eval_bugs.py`):**
-  `.claude/skills/hunt/scripts/eval_bugs.py eval/bugs_2026.json --repo <full mattermost clone> [--signals hunters,diff,old,pr,review] [--skip-missing] [--dispatch '<cmd>']`
-  (plus `eval/revert_cases.json`) evaluates `/hunt` across reverts, `v12.x` RC hotfixes, pre-merge review regressions,
-  and clean controls, delegating core `A`/`B`/`R` execution to `hunt.py:run_entry_pipeline()` and `eval/diff_mode.py` for
-  `diff` signals.
-- **Scorecard diff:** `.claude/skills/hunt/scripts/eval_bugs.py diff <baseline_scorecard.json> <candidate_scorecard.json>`
-  enforces a monotonic quality gate (`matched cand.vetted_recall >= base.vetted_recall`, FP rates `<= --max-fp`, 0 lock regressions).
-- **Rule & control mining:** `eval/mine_rules.py <repo> [-n 30]` and `eval/mine_controls.py` mine candidate rules and controls from git history.
+- **Mode D differential recorders:** `eval/diff_mode.py build|run <pr>` (prompt `eval/prompts/mode_d.md`) records seeded
+  inputs (never expected values) twice on head (`NONDETERMINISTIC` on disagreement) and once on the merge-base, then
+  diffs the records (`SAME` / `DIFF`).
+- **Mutation gate:** `eval/mutants.py build|heldout|strengthen|regen|score <pr> ...` plants 3 visible + 2 held-out
+  compile-checked faults and scores kept Mode A tests against the PR's own tests.
+- **Benchmark:** `.claude/skills/hunt/scripts/eval_bugs.py eval/bugs_2026.json --repo <full mattermost clone>
+  [--signals hunters,diff,old,pr,review] [--skip-missing] [--dispatch '<cmd>']` (also `eval/revert_cases.json`) hunts
+  reverts, RC hotfixes, pre-merge regressions and clean controls through `hunt.py`; `eval_bugs.py diff <baseline> <candidate>`
+  fails on lower matched recall, any FP rate above `--max-fp`, or a lost lock.
+- **Mining:** `eval/mine_rules.py <repo> [-n 30]` and `eval/mine_controls.py` propose rules and controls from git history.
 
 Hunters and mutant planters only ever see a request file built by scripts; deterministic logic lives in tested Python,
 not in prose.
@@ -124,13 +124,21 @@ A pull request must not be able to weaken its own checks. `SKILL.md`, `lessons.j
 
 ## Requirements
 
-`git`, `gh` (authenticated), Python 3.10+, Go (matching the target), Node `^22.18` or `>=24.11` (the
-self-test's Babel 8 fixture needs it; hunting a webapp PR uses the webapp's own toolchain), and Docker with
-`matterwolf-sandbox:local` built:
+`git`, `gh` (authenticated), Python 3.10+, Go for host-side steps, Node `^22.18` or `>=24.11` (the
+self-test's Babel 8 fixture needs it; hunting a webapp PR uses the webapp's own toolchain), and Docker.
+`prepare.py` builds the sandbox image `matterwolf-sandbox:go<version>` on first use, with the Go version from the
+`go` line of the target's `server/go.mod` (`matterwolf-sandbox:local` only when there is none). To build it by hand
+(plugin installs do not ship the Dockerfile):
 
 ```bash
-docker build -f packages/matterwolf/Dockerfile.sandbox -t matterwolf-sandbox:local packages/matterwolf
+docker build --build-arg GO_VERSION=<v> -f packages/matterwolf/Dockerfile.sandbox -t matterwolf-sandbox:go<v> "$(mktemp -d)"
 ```
+
+Go modules are downloaded by one networked container that runs only `go mod download`; test containers see the module
+cache read-only with `GOPROXY=off` and `GOTOOLCHAIN=local`, a per-checkout build cache, `--memory` (`HUNT_SANDBOX_MEMORY`,
+default `8g`) and `--pids-limit=4096`, and are removed on timeout. Inside them both `TEST_DATABASE_POSTGRESQL_DSN` and
+`MM_SQLSETTINGS_DATASOURCE` point at the Postgres socket; `mmuser` is `NOSUPERUSER CREATEDB` and `postgres` is refused
+on the socket. DB-backed tests through the socket are not yet verified end to end.
 
 For `make self-test lint`: `pip install pytest ruff mypy` and ShellCheck (`apt install shellcheck` or `pip install shellcheck-py`).
 Server packages that use `Setup(t)` (`api4`, `app`, `platform`, `store`) use Postgres 16+ (`mmuser`/`mostest`, db `mattermost_test`)
@@ -144,7 +152,8 @@ the `--network=none` sandbox, or via `scripts/start_pg.sh` / local services when
 | `HUNT_REPO` | `mattermost/mattermost` | repository the PR belongs to |
 | `HUNT_NODE_BIN` | node on `PATH` | Node bin dir for Jest runs |
 | `HUNT_TRUSTED_REF` | merge-base with `origin/main` | where rules are read from (`worktree` = disk) |
-| `HUNT_SANDBOX_IMAGE` | `matterwolf-sandbox:local` | Docker image for `--network=none` PR test execution |
+| `HUNT_SANDBOX_IMAGE` | `matterwolf-sandbox:go<go.mod version>` | Docker image for `--network=none` PR test execution (never auto-built when set) |
+| `HUNT_SANDBOX_MEMORY` | `8g` | `--memory` limit per sandbox container |
 | `HUNT_ISOLATED_SANDBOX` | unset | set to `1` only inside an already-isolated container |
 | `HUNT_ALLOW_UNSANDBOXED` | unset | local dev opt-out to run PR tests on host (never in CI) |
 | `HUNT_EXEC_ALLOW_ENV` | unset | comma-separated extra non-secret env vars forwarded to test runs |
@@ -198,7 +207,7 @@ known keys only) before a browser starts.
   - `scripts/pr_server.py images <pr | base...head> [--pull] [--hunt-dir <path>] [--json]` pulls published enterprise images
     for head and merge-base. If the base commit has no published image, `BASE_SUBSTITUTION` (up to 20 ancestors back) is
     surfaced in `--json` and persisted to `<hunt_dir>/verify_server.json` so `ledger.py` and `report.py` mark a coverage gap
-    (`Partial or Unverified Coverage`).
+    (`Partial or Unverified Coverage`); a record made for an earlier head is ignored.
   - `scripts/pr_server.py up <image>` starts the e2e stack on `:8065`. One stack per machine: the upstream e2e stack pins
     the compose project (`-p mmserver`) and host-networked Postgres on `:5432`, so `verify_ui.mjs --compare` (both servers
     live) cannot pair two `pr_server.py` images: run the plan on head, then `up` base and run it again. `pr_server.py down` stops it.
@@ -233,19 +242,22 @@ reuses those `node_modules` unless the PR changes `package-lock.json`.
 
 ## CI integration
 
-`.github/workflows/matterwolf.yml` provides two jobs:
+`.github/workflows/matterwolf.yml` has two jobs:
 
-1. **`self-test`** (on `push` / `pull_request` touching `packages/matterwolf/**` or `.github/workflows/matterwolf.yml`):
-   runs `make -C packages/matterwolf lint` (`ruff`, `mypy`, `shellcheck`, `node --check`), `make -C packages/matterwolf self-test`
-   (full `pytest` suite with `HUNT_REQUIRE_DEPS=1` and Chromium), and `sync-marketplace.sh` plugin packaging checks.
-2. **`pr-hunt`** (on `workflow_dispatch` with `pr_number` + `target_repo`, or on `pull_request` labeled `matterwolf`):
-   - Skips cleanly with a notice in `$GITHUB_STEP_SUMMARY` if `secrets.ANTHROPIC_API_KEY` is unavailable (e.g., fork PRs).
-   - Builds `matterwolf-sandbox:local` from `packages/matterwolf/Dockerfile.sandbox` and runs `hunt.py`.
-   - Always uploads verbose artifacts (`audit.md`, `findings.json`, `verdict.json`, `telemetry.jsonl`, `driver.json`,
-     `run_*.json`, `base_*.json`, `hunt_ledger.jsonl`) and writes a summary to `$GITHUB_STEP_SUMMARY`.
-   - Runs `report.py comment` and creates/updates a single sticky PR comment (`<!-- matterwolf-report -->`) **only** when
-     `findings.json` has kept findings in a high-signal tier (`Bug Proven`, `Regression, needs review`, or
-     `Behaviour change, needs review`), never posting `Partial or Unverified Coverage` noise to PRs.
+1. **`self-test`** (push / pull_request touching `packages/matterwolf/**` or the workflow): `make lint`, `make self-test`
+   (`HUNT_REQUIRE_DEPS=1`, Chromium) and the `sync-marketplace.sh` packaging check.
+2. **`pr-hunt`** (`workflow_dispatch` only, inputs `pr_number` + `target_repo`; one run per target at a time): skips
+   with a step-summary notice when `secrets.ANTHROPIC_API_KEY` is not configured, runs
+   `hunt.py`, uploads the hunt artifacts and puts `audit.md` in the step summary.
+   - **PR comment:** `github.token` cannot comment on another repository, so the job comments only when
+     `secrets.MATTERWOLF_COMMENT_TOKEN` (a PAT or GitHub App token with write access to the target's issues and pull
+     requests) is set; otherwise the step summary is the report. A GitHub App token cannot read `/user`: set
+     `vars.MATTERWOLF_COMMENT_LOGIN` to the app's `<slug>[bot]` login.
+   - The comment is one sticky comment (`<!-- matterwolf-report -->`) written by that login only, posted or updated
+     when `report.py comment` finds a high-signal tier (`Bug Proven`, `Regression, needs review`,
+     `Behaviour change, needs review`). A later hunt without one replaces an existing comment with
+     `report.py comment-clear` ("no high-signal findings as of `<head>`"). Model text in the comment is shown only
+     inside code spans and fenced blocks, so it cannot mention, link or inject markup.
 
 To run the self-test and linters locally:
 
@@ -258,30 +270,12 @@ make -C packages/matterwolf self-test lint
 ## Layout
 
 ```text
-Dockerfile.sandbox   minimal Go + Node --network=none test execution image
-.claude/skills/hunt/
-  SKILL.md           skill wrapper calling scripts/hunt.py
-  RELIABILITY.md     11 diff-triggered Mattermost invariants (Mode A only)
-  dispatch.md        the fixed prompt every blind subagent gets
-  lessons.jsonl      append-only vetted false-positive patterns (top 5 injected into hunter prompts)
-  prompts/           Mode A/B/R, strategies (S1-S4), fuzz, language rules, repair, retry-empty
-  scripts/           hunt.py (orchestrator), hunt_common.py, trusted.py, prepare.py, ctx.py (+ prefilter.py),
-                     build_requests.py, dispatch.py, review_threads.py, reliability.py, run.py, old_tests.py,
-                     pr_tests.py, verdict.py, verdicts.py, report.py, lessons.py, ledger.py, eval_bugs.py,
-                     skeptic_eval.py, start_pg.sh
-.claude/skills/verify/
-  SKILL.md           plan, run, iterate (at most 3 runs), report
-  FEATURE_MAP.md     Mattermost UI routes, selectors, shortcuts, and actor-role expectations
-  scripts/           verify_ui.mjs, verify_freeze.mjs, pr_server.py
-scripts/install-skill.sh
-scripts/sync-marketplace.sh
-eval/
-  diff_mode.py       Mode D differential recorder builder/runner (with eval/prompts/mode_d.md)
-  mutants.py         mutation gate builder/scorer (with eval/prompts/{mutants,strengthen}.md)
-  revert_cases.json  real Mattermost reverts (bug_sha, fix_sha, area, quoted reason) and size-matched controls
-  bugs_2026.json     2026 RC hotfix pairs, session PR regression locks/misses, and clean controls
-  mine_rules.py, mine_controls.py   offline revert rule & control mining helpers
-tests/               self-test suite (sandbox, export/disposition, hunters, verdicts, verify, packaging)
+Dockerfile.sandbox      --network=none test execution image
+.claude/skills/hunt/    SKILL.md, RELIABILITY.md, dispatch.md, lessons.jsonl, prompts/, scripts/ (hunt.py drives the rest)
+.claude/skills/verify/  SKILL.md, FEATURE_MAP.md, scripts/ (verify_ui.mjs, verify_freeze.mjs, pr_server.py)
+eval/                   Mode D and mutation gate (with their prompts/), benchmark manifests, mining helpers
+scripts/                install-skill.sh, sync-marketplace.sh
+tests/                  self-test suite
 ```
 
 Record a lesson only after a diagnostic run proves the false positive:

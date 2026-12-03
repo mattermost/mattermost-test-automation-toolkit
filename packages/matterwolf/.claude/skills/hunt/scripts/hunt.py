@@ -1644,8 +1644,9 @@ def _match_response_file(files: list[Any], unit: str, test_name: str) -> tuple[s
     if not matches:
         return None
     if short_name:
+        word = re.compile(rf"(?<![\w$]){re.escape(short_name)}(?![\w$])")  # TestHuntA_X must not match TestHuntA_X2
         for fpath, content in matches:
-            if short_name in content:
+            if word.search(content):
                 return fpath, content
     return matches[0]
 
@@ -1759,6 +1760,11 @@ def export_tests(target: str, out_dir: Path | None = None, *, force: bool = Fals
         if rcmd and rcmd not in grp["repro_cmds"]:
             grp["repro_cmds"].append(rcmd)
 
+    dests = [g["dest"] for g in groups.values()]
+    clashes = sorted({str(d) for d in dests if dests.count(d) > 1})
+    if clashes:  # two batches or tags wrote the same hunt file path: exporting both would silently keep only one
+        raise InfraError("kept tests from different hunter responses map to the same export path: "
+                         + ", ".join(clashes[:5]))
     manifest_path = out_root / "export_manifest.json"
     candidate_dests = {g["dest"] for g in groups.values()} | {manifest_path}
     preexisting = sorted(p for p in candidate_dests if p.exists())
