@@ -1,4 +1,4 @@
-# Allowlisted runtime files synced from .claude/skills/ into plugins/diff-bug-hunter/skills/
+# Allowlisted runtime files synced from .claude/skills/ into plugins/matterwolf/skills/
 hunt/GLOSSARY.md
 hunt/RELIABILITY.md
 hunt/SKILL.md

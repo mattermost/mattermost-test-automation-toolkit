@@ -44,9 +44,9 @@ PLUGIN_TEMPLATE="$PKG_DIR/plugin/plugin.json"
 README_SRC="$PKG_DIR/plugin/README.md"
 
 if [[ "$ALLOW_BRANCH" -eq 0 ]]; then
-  if ! git -C "$REPO_ROOT" diff --quiet HEAD -- packages/diff-bug-hunter || \
-     ! git -C "$REPO_ROOT" diff --cached --quiet -- packages/diff-bug-hunter; then
-    echo "error: packages/diff-bug-hunter has uncommitted tracked changes (commit or pass --allow-branch)" >&2
+  if ! git -C "$REPO_ROOT" diff --quiet HEAD -- packages/matterwolf || \
+     ! git -C "$REPO_ROOT" diff --cached --quiet -- packages/matterwolf; then
+    echo "error: packages/matterwolf has uncommitted tracked changes (commit or pass --allow-branch)" >&2
     exit 1
   fi
   if git -C "$REPO_ROOT" rev-parse -q --verify refs/remotes/origin/main >/dev/null 2>&1; then
@@ -60,7 +60,7 @@ if [[ "$ALLOW_BRANCH" -eq 0 ]]; then
 fi
 
 MARKETPLACE_ABS="$(cd "$MARKETPLACE_DIR" && pwd)"
-PLUGIN_DST="$MARKETPLACE_ABS/plugins/diff-bug-hunter"
+PLUGIN_DST="$MARKETPLACE_ABS/plugins/matterwolf"
 STAGE_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$STAGE_DIR"
@@ -167,7 +167,7 @@ SOURCE_TMP="$PLUGIN_DST/SOURCE.tmp"
 cat > "$SOURCE_TMP" <<EOF
 repository=https://github.com/mattermost/mattermost-test-automation-toolkit
 commit=$TOOLKIT_SHA
-source_path=packages/diff-bug-hunter
+source_path=packages/matterwolf
 content_hash=$AFTER_HASH
 EOF
 mv "$SOURCE_TMP" "$PLUGIN_DST/SOURCE"
@@ -176,4 +176,4 @@ if command -v claude >/dev/null 2>&1; then
   claude plugin validate "$PLUGIN_DST"
 fi
 
-echo "Synced diff-bug-hunter plugin to $PLUGIN_DST (toolkit commit ${TOOLKIT_SHA:0:12})"
+echo "Synced matterwolf plugin to $PLUGIN_DST (toolkit commit ${TOOLKIT_SHA:0:12})"

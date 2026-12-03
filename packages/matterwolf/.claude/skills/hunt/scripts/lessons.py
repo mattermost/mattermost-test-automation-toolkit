@@ -86,7 +86,7 @@ def overlay_file() -> Path | None:
     if not _is_writable_target(LESSONS_FILE):
         xdg = os.environ.get("XDG_STATE_HOME", "").strip()
         base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
-        return base.resolve() / "diff-bug-hunter" / LESSONS_FILE.name
+        return base.resolve() / "matterwolf" / LESSONS_FILE.name
     return None
 
 

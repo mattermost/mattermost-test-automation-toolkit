@@ -1,23 +1,23 @@
-name: diff-bug-hunter
+name: matterwolf
 
 # Separate from ci.yml, which this repo keeps install-free (see actions/shared/src/workflow-config.test.ts).
 on:
   push:
     branches: [main]
     paths:
-      - packages/diff-bug-hunter/**
-      - .github/workflows/diff-bug-hunter.yml
+      - packages/matterwolf/**
+      - .github/workflows/matterwolf.yml
   pull_request:
     paths:
-      - packages/diff-bug-hunter/**
-      - .github/workflows/diff-bug-hunter.yml
+      - packages/matterwolf/**
+      - .github/workflows/matterwolf.yml
 
 permissions:
   contents: read
 
 jobs:
   self-test:
-    name: diff-bug-hunter self-test
+    name: matterwolf self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -37,18 +37,18 @@ jobs:
       - name: ci/install
         run: |
           python -m pip install pytest==9.1.1 ruff==0.16.9 mypy==2.3.1
-          make -C packages/diff-bug-hunter jest-deps verify-deps
-          cd packages/diff-bug-hunter/tests/verify_fixtures && npx playwright install --with-deps chromium
+          make -C packages/matterwolf jest-deps verify-deps
+          cd packages/matterwolf/tests/verify_fixtures && npx playwright install --with-deps chromium
       - name: ci/lint
-        run: make -C packages/diff-bug-hunter lint
+        run: make -C packages/matterwolf lint
       # HUNT_REQUIRE_DEPS turns "dependency missing" skips into failures.
       - name: ci/self-test
         env:
           HUNT_REQUIRE_DEPS: "1"
-        run: make -C packages/diff-bug-hunter self-test
+        run: make -C packages/matterwolf self-test
       - name: ci/plugin-package
         run: |
           tmp_mp="$(mktemp -d)"
           trap 'rm -rf "$tmp_mp"' EXIT
-          ./packages/diff-bug-hunter/scripts/sync-marketplace.sh --allow-branch "$tmp_mp"
-          test -x "$tmp_mp/plugins/diff-bug-hunter/skills/hunt/scripts/start_pg.sh"
+          ./packages/matterwolf/scripts/sync-marketplace.sh --allow-branch "$tmp_mp"
+          test -x "$tmp_mp/plugins/matterwolf/skills/hunt/scripts/start_pg.sh"

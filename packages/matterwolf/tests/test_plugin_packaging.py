@@ -32,7 +32,7 @@ def test_sync_marketplace_allows_only_runtime_files_and_bumps_version(tmp_path: 
     script = PKG_ROOT / "scripts" / "sync-marketplace.sh"
     subprocess.run(["bash", str(script), "--allow-branch", str(mp)], check=True)
 
-    plugin = mp / "plugins" / "diff-bug-hunter"
+    plugin = mp / "plugins" / "matterwolf"
     manifest_entries = [
         ln.strip() for ln in (PKG_ROOT / "plugin-manifest.txt").read_text().splitlines()
         if ln.strip() and not ln.strip().startswith("#")
@@ -74,7 +74,7 @@ def test_sync_marketplace_allows_only_runtime_files_and_bumps_version(tmp_path: 
 
 
 def test_read_only_plugin_cache_uses_state_overlay_and_passes_trusted_check(tmp_path: Path, monkeypatch):
-    cached = tmp_path / "cache" / "diff-bug-hunter" / "skills"
+    cached = tmp_path / "cache" / "matterwolf" / "skills"
     cached.parent.mkdir(parents=True)
     shutil.copytree(
         SKILLS_ROOT, cached,
@@ -158,7 +158,7 @@ def _load_seed_lines(path: Path) -> list[str]:
 
 
 def test_sync_marketplace_rejects_unmanifested_local_import_before_mutating_dest(tmp_path: Path):
-    pkg = tmp_path / "repo" / "packages" / "diff-bug-hunter"
+    pkg = tmp_path / "repo" / "packages" / "matterwolf"
     (pkg / "scripts").mkdir(parents=True)
     (pkg / "plugin").mkdir(parents=True)
     (pkg / ".claude" / "skills" / "hunt" / "scripts").mkdir(parents=True)
@@ -175,9 +175,9 @@ def test_sync_marketplace_rejects_unmanifested_local_import_before_mutating_dest
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], cwd=repo_root, check=True)
 
     mp = tmp_path / "mp"
-    pjson = mp / "plugins" / "diff-bug-hunter" / ".claude-plugin" / "plugin.json"
+    pjson = mp / "plugins" / "matterwolf" / ".claude-plugin" / "plugin.json"
     pjson.parent.mkdir(parents=True)
-    pjson.write_text(json.dumps({"name": "diff-bug-hunter", "version": "0.1.0"}) + "\n")
+    pjson.write_text(json.dumps({"name": "matterwolf", "version": "0.1.0"}) + "\n")
 
     proc = subprocess.run(
         ["bash", str(pkg / "scripts" / "sync-marketplace.sh"), "--allow-branch", str(mp)],
@@ -186,4 +186,4 @@ def test_sync_marketplace_rejects_unmanifested_local_import_before_mutating_dest
     assert proc.returncode != 0
     assert "un-manifested local module 'helper'" in proc.stderr
     assert json.loads(pjson.read_text())["version"] == "0.1.0"
-    assert not (mp / "plugins" / "diff-bug-hunter" / "skills" / "hunt" / "scripts" / "a.py").exists()
+    assert not (mp / "plugins" / "matterwolf" / "skills" / "hunt" / "scripts" / "a.py").exists()
