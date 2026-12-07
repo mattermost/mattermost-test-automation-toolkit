@@ -47,17 +47,6 @@
       "lock": false
     },
     {
-      "id": "rc-log-target-dirs",
-      "kind": "rc_hotfix",
-      "area": "server/channels/app/platform",
-      "bug_sha": "c4e83c682f37eeaa95f40e5185607f81eba419af",
-      "base_sha": "d9cfd5f44f097e3a19ff405f4e545f6d8ea8de59",
-      "fix_sha": "501becc7f6bd299f23c09d1716ba2ea3b54b077b",
-      "bug": "Log target validation accepted targets inside server-managed directories.",
-      "source": "https://github.com/mattermost/mattermost/pull/39296",
-      "lock": false
-    },
-    {
       "id": "rc-000217-resize-fresh-only",
       "kind": "rc_hotfix",
       "area": "server/channels/db/migrations",
@@ -149,17 +138,6 @@
       "bug": "Incoming webhook search (`http` / `hooks`) matches every hook via full URL prefix.",
       "source": "https://github.com/mattermost/mattermost/pull/40163",
       "lock": true
-    },
-    {
-      "id": "pr-40294-primary-read-replica-lag",
-      "kind": "pre_merge_review",
-      "pr": 40294,
-      "area": "server/channels/app",
-      "bug_sha": "5b863171212349618ba3191620e85fc28c5e7ead",
-      "base_sha": "a3f2632f4007fa8a6abefdfbe7f1333d641b72f2",
-      "bug": "UpdatePropertyFields reads before-snapshot from replica instead of primary via RequestContextWithMaster.",
-      "source": "https://github.com/mattermost/mattermost/pull/40294",
-      "lock": false
     },
     {
       "id": "pr-40299-masked-reorder-and-ws-refetch",

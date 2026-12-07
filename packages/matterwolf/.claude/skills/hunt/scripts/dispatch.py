@@ -58,9 +58,17 @@ import telemetry
 from hunt_common import InfraError, load_json, loads_lossy, scratch, write_atomic
 
 DEFAULT_CMD = "claude -p --output-format json --tools '' --strict-mcp-config --disable-slash-commands --setting-sources ''"
+DEFAULT_EFFORT = "high"
 OUTPUT_RULE = ("Answer with exactly one JSON object that matches the JSON schema in the Schema section. No prose, no "
                "markdown fences. You have no tools: answer only from the request.")
 MODEL_MAP = {"sonnet": "sonnet", "opus": "opus"}
+
+
+def effort_args(_tier: str = "") -> list[str]:
+    effort = os.environ.get("HUNT_EFFORT", DEFAULT_EFFORT).strip().lower()
+    if not effort or effort == "none":
+        return []
+    return ["--effort", effort]
 DEFAULT_MAX_DISPATCH = 8
 MAX_TRIES = 5
 BASE_DELAY_S = 1.0
@@ -377,7 +385,12 @@ def _dispatch_locked(request: Path, resp: Path, *, req_digest: str, req_obj: dic
     effort_tier = str(req_obj.get("tier") or "sonnet").strip().lower()
     model = _model_for(effort_tier)
     disable_cache = (os.environ.get("DISABLE_PROMPT_CACHING") == "1") if no_prompt_cache is None else no_prompt_cache
-    run_kw: dict[str, Any] = {"env": {**os.environ, "DISABLE_PROMPT_CACHING": "1"}} if disable_cache else {}
+    if disable_cache:
+        run_kw: dict[str, Any] = {"env": {**os.environ, "DISABLE_PROMPT_CACHING": "1"}}
+    elif "DISABLE_PROMPT_CACHING" in os.environ:
+        run_kw = {"env": {k: v for k, v in os.environ.items() if k != "DISABLE_PROMPT_CACHING"}}
+    else:
+        run_kw = {}
 
     cmd = cmd if cmd is not None else os.environ.get("HUNT_DISPATCH_CMD", "").strip() or None
     inline = not cmd
@@ -387,7 +400,8 @@ def _dispatch_locked(request: Path, resp: Path, *, req_digest: str, req_obj: dic
         system, stdin = _inline_input(request, req_obj)
         sysfile = request.with_name(request.stem + ".system.txt")
         sysfile.write_text(system)
-        argv = [*shlex.split(DEFAULT_CMD), "--system-prompt-file", str(sysfile), "--model", model]
+        argv = [*shlex.split(DEFAULT_CMD), "--system-prompt-file", str(sysfile),
+                "--model", model, *effort_args(effort_tier)]
     result = DispatchResult(status="ok", model=model, effort_tier=effort_tier)
     delay = BASE_DELAY_S
     t0 = time.monotonic()

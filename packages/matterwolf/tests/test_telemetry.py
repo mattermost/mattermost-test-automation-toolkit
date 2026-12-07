@@ -109,6 +109,14 @@ def test_eval_bugs_dispatch_sets_hunt_telemetry_and_preserves_usage_on_error(tmp
         "    sys.exit(1)\n"
     )
     out_dir = tmp_path / "out_midfail"
+    orig_ctx_build = eval_bugs.ctx.build
+    monkeypatch.setattr(
+        eval_bugs.ctx,
+        "build",
+        lambda pr, b, prep, meta, **kw: orig_ctx_build(
+            pr, b, prep, {**meta, "body": "Clamp keeps values within the configured minimum and maximum range."}, **kw,
+        ),
+    )
     code = eval_bugs.main([
         "eval_bugs.py", str(path), "--out", str(out_dir),
         "--signals", "hunters", "--dispatch", f"{sys.executable} {disp}",

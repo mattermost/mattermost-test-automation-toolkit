@@ -36,7 +36,7 @@ from hunt_common import (
     under,
     write_json,
 )
-from verdict import admissibility, mechanical_fix, mechanical_verdict, row_errors
+from verdict import admissibility, disposition_counts, mechanical_fix, mechanical_verdict, row_errors
 from verdicts import Verdict
 
 _BAD_RUN = frozenset({Verdict.FLAKY, Verdict.SKIP, "(package failed)"})
@@ -326,6 +326,8 @@ def _aggregate_modes(hdir: Path) -> tuple[dict[str, int], dict[str, set[str]], i
                         head_fails.add(str(k))
                     if v in _BAD_RUN or "::(package failed)" in str(k):
                         mode_gaps = True
+            elif tag == "B" and (bdir / "B" / "skipped.json").is_file() and not (bdir / "B" / "request.json").exists():
+                pass
             elif (tag in recorded_modes if recorded_modes is not None
                   else (tag in ("A", "B") and (root_modes is None or tag in root_modes))) \
                     or (bdir / f"compile_{tag}.log").exists():
@@ -556,11 +558,14 @@ def _tier_and_gaps(hdir: Path, counts: dict[str, int],
     has_driver_gaps = isinstance(driver_gaps, dict) and bool(driver_gaps)
     driver_gap_lines = sorted(f"{k}: {v}" for k, v in driver_gaps.items()) if isinstance(driver_gaps, dict) and driver_gaps else []
 
+    sub_gap_lines = base_substitution_gap(hdir)
+
     gaps = (
         unvetted
         or has_held
         or mode_gaps
         or has_driver_gaps
+        or bool(sub_gap_lines)
         or has_pending_r
         or r_compile_gap
         or r_gaps
@@ -577,7 +582,25 @@ def _tier_and_gaps(hdir: Path, counts: dict[str, int],
         return "High-Confidence Clean", []
     unmeasured = [line for bdir in _batch_dirs(hdir) for line in _unmeasured(bdir)]
     return ("Partial or Unverified Coverage",
-            (["unvetted findings"] if unvetted else []) + driver_gap_lines + unmeasured + races + dismissed_gap)
+            (["unvetted findings"] if unvetted else []) + driver_gap_lines + sub_gap_lines + unmeasured + races + dismissed_gap)
+
+
+def base_substitution_gap(hdir: Path) -> list[str]:
+    """The BASE_SUBSTITUTION note `pr_server.py images --hunt-dir` recorded in verify_server.json, as a one-line gap list.
+    A record whose head image is not this hunt's head (the PR moved since) is stale and ignored; a record without
+    images, or a hunt without a sha head, keeps the gap. Checked here rather than deleted with the other stale files:
+    pr_server.py runs in parallel with prepare/ctx, so a reset could delete a fresh record and hide the gap."""
+    rec = read_optional_dict(hdir / "verify_server.json")
+    raw = rec.get("base_substitution")
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    images = rec.get("images")
+    tag = str(images.get("head", "")).rsplit(":", 1)[-1].lower() if isinstance(images, dict) else ""
+    head = str(read_optional_dict(hdir / "state.json").get("head") or "").lower()
+    if re.fullmatch(r"[0-9a-f]{7,}", tag) and re.fullmatch(r"[0-9a-f]{7,40}", head) and not head.startswith(tag):
+        return []
+    sub = raw.strip()
+    return [sub if sub.startswith("BASE_SUBSTITUTION") else f"BASE_SUBSTITUTION: {sub}"]
 
 
 def _export_escapes(hdir: Path, state: dict[str, Any], pr_key: str,
@@ -700,6 +723,8 @@ def record(pr: str, hdir: Path | None = None, out_path: Path | None = None) -> d
     tier, tier_gaps = _tier_and_gaps(
         hdir, counts, reached, executable, deferred_count, batches_hunted, batches_total, mode_gaps, verdicts,
     )
+    keep_rows, not_kept_rows = resolved_verdicts(hdir, require_verdict_json=False)
+    dispositions = disposition_counts(keep_rows, not_kept_rows, read_optional_dict(hdir / "driver.json").get("gaps"))
     usage_info, test_runtime_s = _collect_ledger_telemetry(hdir)
     entry: dict[str, Any] = {
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -713,6 +738,7 @@ def record(pr: str, hdir: Path | None = None, out_path: Path | None = None) -> d
         "deferred_count": deferred_count,
         "confidence_tier": tier,
         "gaps": tier_gaps,
+        "dispositions": dispositions,
         "modes": counts,
         "mode_a_reached": reached,
         "mode_a_executable": executable,

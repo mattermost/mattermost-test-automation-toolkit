@@ -70,12 +70,3 @@ def test_uuid_ids_and_locked_concurrent_appends(tmp_path):
     assert len(rows) == 20 and len({r["id"] for r in rows}) == 20
     with pytest.raises(ValueError, match="duplicate"):
         lessons.add({**BASE, "pattern": "p3"}, path)
-
-
-def test_stale_by_file_hash(tmp_path):
-    (tmp_path / "f.go").write_text("v1")
-    ls = [{"id": "L", "matched_files": ["f.go"], "files_hash": lessons.files_hash(tmp_path, ["f.go"])},
-          {"id": "N"}]
-    assert lessons.stale(ls, tmp_path) == []
-    (tmp_path / "f.go").write_text("v2")
-    assert [r["retire"] for r in lessons.stale(ls, tmp_path)] == ["L"]

@@ -30,31 +30,44 @@ if not sys.pycache_prefix:
 import fcntl
 import hashlib
 import json
+import os
 import re
+import shlex
 import shutil
+import socket
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import build_requests
 import prefilter
 from ctx import reset_hunt_dir
 from hunt_common import (
+    PG_CONTAINER,
+    REDIS_CONTAINER,
     REPO,
+    SANDBOX_ALIASES,
     SCHEMA_VERSION,
     SKILL_DIR,
     InfraError,
+    docker_usable,
     git,
     git_cmd,
+    go_env,
     hunt_dir,
     hunt_lock,
     mm_clone,
     node_env,
     parse_range,
+    prune_scratch_caches,
     read_optional_dict,
     require_disk,
+    sandbox_network,
+    sandbox_run,
+    sandboxed,
     scratch,
     sh,
     worktree_paths,
@@ -62,8 +75,9 @@ from hunt_common import (
 )
 
 PG_MAX_CONNECTIONS = 400  # 4 parallel hunts x parallel Go test packages, each with its own pool
-PG_CONTAINER, PG_IMAGE = "hunt-pg", "postgres:18.3"  # the pinned Postgres (CLAUDE.md); mmuser/mostest as start_pg.sh
-REDIS_CONTAINER, REDIS_IMAGE = "hunt-redis", "redis:7"
+PG_IMAGE = "postgres:18.3"  # the pinned Postgres (CLAUDE.md); mmuser/mostest as start_pg.sh
+PG_HBA_LABEL = "v2-host-reject"
+REDIS_IMAGE = "redis:7"
 
 
 class SchemaMismatch(RuntimeError):
@@ -110,10 +124,34 @@ STATEFUL = ("server/channels/api4/", "server/channels/app/", "server/channels/st
             "server/channels/wsapi/")
 
 
-def ensure_clone(mm: Path) -> None:
+def _clone_valid(mm: Path) -> bool:
     if not (mm / ".git").exists():
-        mm.parent.mkdir(parents=True, exist_ok=True)
-        sh(["git", "clone", "--filter=blob:none", "--no-checkout", f"https://github.com/{REPO}", str(mm)], mm.parent)
+        return False
+    if sh(git_cmd("rev-parse", "--git-dir"), mm, check=False).returncode != 0:
+        return False
+    return any(
+        sh(git_cmd("rev-parse", "-q", "--verify", ref), mm, check=False).returncode == 0
+        for ref in ("HEAD^{commit}", "refs/remotes/origin/master^{commit}", "refs/remotes/origin/main^{commit}")
+    )
+
+
+def ensure_clone(mm: Path) -> None:
+    if os.environ.get("HUNT_MM", "").strip():
+        if not _clone_valid(mm):
+            raise InfraError(f"HUNT_MM checkout at {mm} is missing or invalid git clone (leaving untouched)")
+        return
+    mm.parent.mkdir(parents=True, exist_ok=True)
+    with (mm.parent / f".{mm.name}.clone.lock").open("w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            if _clone_valid(mm):
+                return
+            if mm.exists():
+                shutil.rmtree(mm, ignore_errors=True)
+            sh(["git", "clone", "--filter=blob:none", "--no-checkout", f"https://github.com/{REPO}", str(mm)],
+               mm.parent)
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def _registered_worktrees(repo: Path) -> set[Path]:
@@ -121,42 +159,60 @@ def _registered_worktrees(repo: Path) -> set[Path]:
     return {Path(line[9:]).resolve() for line in out.splitlines() if line.startswith("worktree ")}
 
 
-def worktrees(repo: Path, head_ref: str, base_ref: str, wt: Path, wt_base: Path, *, two_dot: bool = False) -> str:
+def worktrees(repo: Path, head_ref: str, base_ref: str, wt: Path, wt_base: Path, *, two_dot: bool = False,
+              fresh: bool = False) -> str:
     """Head worktree at head_ref, base worktree at merge-base(head_ref, base_ref), or at base_ref itself when
     two_dot (base_ref is then a commit sha). Returns the base commit sha.
     Re-running resets both to the same commits (no stale hunt files survive)."""
     mb = base_ref if two_dot else git(repo, "merge-base", head_ref, base_ref)
     for path, ref in ((wt, head_ref), (wt_base, mb)):
-        worktree(repo, path, ref)
+        if fresh:
+            worktree(repo, path, ref, fresh=True)
+        else:
+            worktree(repo, path, ref)
     return mb
 
 
-def worktree(repo: Path, path: Path, ref: str) -> None:
-    """One detached worktree at ref, created or reset (no stale hunt files survive)."""
+def worktree(repo: Path, path: Path, ref: str, *, fresh: bool = False) -> None:
+    """One detached worktree at ref, created, self-healed if broken/fresh, or reset (no stale hunt files survive)."""
     git(repo, "worktree", "prune")
     if path.exists():
-        if not (path / ".git").is_file() or path.resolve() not in _registered_worktrees(repo):
-            raise InfraError(f"{path} exists but is not a git worktree of {repo}")
-        # Discard leftovers (an interrupted mutant, hunt files) before switching, or checkout refuses.
-        git(path, "reset", "-q", "--hard")
-        git(path, "clean", "-qfd", "-e", "node_modules", "-e", "go.work*")
-        git(path, "checkout", "-q", "-f", "--detach", ref)
+        reg = _registered_worktrees(repo)
+        valid = (path / ".git").is_file() and path.resolve() in reg
+        if valid and not fresh:
+            # Discard leftovers (an interrupted mutant, hunt files) before switching, or checkout refuses.
+            git(path, "reset", "-q", "--hard")
+            git(path, "clean", "-qfd", "-e", "node_modules", "-e", "go.work*")
+            git(path, "checkout", "-q", "-f", "--detach", ref)
+            return
+        if not fresh and any(path.iterdir()) and not (path / ".git").exists() and path.resolve() not in reg:
+            raise InfraError(f"{path} exists and is not a git worktree")
+        sh(git_cmd("worktree", "remove", "--force", str(path)), repo, check=False)
+        shutil.rmtree(path, ignore_errors=True)
+        shutil.rmtree(scratch() / "sandbox-gocache" / path.name, ignore_errors=True)
+        git(repo, "worktree", "prune")
+    git(repo, "worktree", "add", "-q", "--detach", str(path), ref)
+
+
+def _exec(args: list[str], cwd: Path, *, timeout: int, env: dict[str, str], network: bool = False,
+          mount_gomodcache: bool = True) -> None:
+    """A dependency install: in the sandbox (network=True: the only runs that may fetch), or on the host."""
+    if sandboxed():
+        sandbox_run(args, cwd, timeout=timeout, env=env, network=network, mount_gomodcache=mount_gomodcache)
     else:
-        git(repo, "worktree", "add", "-q", "--detach", str(path), ref)
+        sh(args, cwd, timeout=timeout, env=env)
 
 
 def go_work(wt: Path) -> None:
-    if (wt / "server" / "go.mod").exists() and not (wt / "go.work").exists():
+    """go.work for server/ (+ server/public), then every module they need into the module cache: sandboxed test runs
+    have no network (GOPROXY=off). `go mod download` fetches and checksums modules but executes no PR code."""
+    if not (wt / "server" / "go.mod").exists():
+        return
+    env = go_env()
+    if not (wt / "go.work").exists():
         mods = ["./server"] + (["./server/public"] if (wt / "server/public/go.mod").exists() else [])
-        p = sh(["go", "work", "init", *mods], wt, check=False)
-        if p.returncode != 0:  # first call sometimes fails while the toolchain downloads
-            sh(["go", "work", "init", *mods], wt)
-
-
-def docker_usable() -> bool:
-    if not shutil.which("docker"):
-        return False
-    return sh(["docker", "info", "--format", "{{.ServerVersion}}"], Path("."), check=False).returncode == 0
+        _exec(["go", "work", "init", *mods], wt, timeout=600, env=env)
+    _exec(["go", "mod", "download"], wt, timeout=3600, env=env, network=True)
 
 
 def _container_running(name: str) -> bool | None:
@@ -165,19 +221,26 @@ def _container_running(name: str) -> bool | None:
     return None if p.returncode != 0 else p.stdout.strip() == "true"
 
 
-def _ensure_container(name: str, run_args: list[str]) -> None:
-    lock_file = scratch() / f"{name}.lock"
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
-    with lock_file.open("w") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+def _port_free(port: int) -> bool:
+    with socket.socket() as s:
         try:
-            state = _container_running(name)
-            if state is None:
-                sh(["docker", "run", "-d", "--name", name, *run_args], Path("."))
-            elif not state:
-                sh(["docker", "start", name], Path("."))
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def _publish(port: int) -> list[str]:
+    """-p for host-run tests unless a host server holds the port; the sandbox reaches the container by name."""
+    return ["-p", f"127.0.0.1:{port}:{port}"] if _port_free(port) else []
+
+
+def _ensure_container(name: str, run_args: list[str]) -> None:
+    state = _container_running(name)
+    if state is None:
+        sh(["docker", "run", "-d", "--name", name, *run_args], Path("."))
+    elif not state:
+        sh(["docker", "start", name], Path("."))
 
 
 def _wait_until(probe: Callable[[], bool], timeout: float, interval: float = 0.5) -> bool:
@@ -191,85 +254,258 @@ def _wait_until(probe: Callable[[], bool], timeout: float, interval: float = 0.5
         threading.Event().wait(min(interval, rem))
 
 
-def _docker_services() -> None:
-    """Postgres and Redis in containers on fixed loopback ports, with the role and database the Mattermost tests use.
+def _pg_container_matches_policy() -> bool:
+    lbl = sh(["docker", "inspect", "-f", '{{index .Config.Labels "matterwolf.pg_hba"}}', PG_CONTAINER],
+             Path("."), check=False)
+    if lbl.returncode != 0 or lbl.stdout.strip() != PG_HBA_LABEL:
+        return False
+    return sh(["docker", "exec", PG_CONTAINER, "psql", "-U", "postgres", "-tAc", "SELECT 1"],
+              Path("."), check=False).returncode == 0
 
-    Parallel hunts share this server but not test data: each Mattermost test package creates its own randomly named
-    database (server/channels/store/storetest/settings.go, `"db" + model.NewId()`). What they do share is the
-    connection limit, so the container raises max_connections from Postgres's default of 100 to PG_MAX_CONNECTIONS.
-    The setting applies when the container is created; remove an older hunt-pg container to pick it up."""
-    _ensure_container(PG_CONTAINER, ["-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-p", "127.0.0.1:5432:5432", PG_IMAGE,
-                                     "-c", f"max_connections={PG_MAX_CONNECTIONS}"])
-    if not _wait_until(
-        lambda: sh(["docker", "exec", PG_CONTAINER, "pg_isready", "-h", "localhost", "-U", "postgres", "-q"],
-                   Path("."), check=False).returncode == 0,
-        timeout=60.0,
-    ):
-        raise InfraError(f"Postgres container {PG_CONTAINER} not ready after 60s")
-    psql = ["docker", "exec", PG_CONTAINER, "psql", "-h", "localhost", "-U", "postgres"]
-    if sh([*psql, "-tAc", "SELECT 1 FROM pg_roles WHERE rolname='mmuser'"], Path("."), check=False).stdout.strip() != "1":
-        sh([*psql, "-qc", "CREATE ROLE mmuser LOGIN SUPERUSER PASSWORD 'mostest'"], Path("."))
-    if sh([*psql, "-tAc", "SELECT 1 FROM pg_database WHERE datname='mattermost_test'"], Path("."),
-          check=False).stdout.strip() != "1":
-        sh([*psql, "-qc", "CREATE DATABASE mattermost_test OWNER mmuser"], Path("."))
-    _ensure_container(REDIS_CONTAINER, ["-p", "127.0.0.1:6379:6379", REDIS_IMAGE])
-    if not _wait_until(
-        lambda: sh(["docker", "exec", REDIS_CONTAINER, "redis-cli", "ping"],
-                   Path("."), check=False).stdout.strip() == "PONG",
-        timeout=30.0,
-    ):
+
+def _docker_services() -> None:
+    """Postgres and Redis containers on the sandbox network, published on 127.0.0.1:5432 and :6379 when free."""
+    if not sandboxed():
+        for name, port in ((PG_CONTAINER, 5432), (REDIS_CONTAINER, 6379)):
+            if _container_running(name) is None and not _port_free(port):
+                raise InfraError(f"127.0.0.1:{port} is held by another process")
+    lock_file = scratch() / f"{PG_CONTAINER}.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with lock_file.open("w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            def pg_ready() -> bool:
+                return sh(
+                    ["docker", "exec", PG_CONTAINER, "pg_isready", "-h", "localhost", "-U", "postgres", "-q"],
+                    Path("."),
+                    check=False,
+                ).returncode == 0
+            state = _container_running(PG_CONTAINER)
+            if state is not None:
+                if not state:
+                    sh(["docker", "start", PG_CONTAINER], Path("."), check=False)
+                    _wait_until(pg_ready, timeout=60.0)
+                if not _pg_container_matches_policy():
+                    sh(["docker", "rm", "-f", "-v", PG_CONTAINER], Path("."), check=False)
+                    state = None
+            if state is None:
+                sh(["docker", "run", "-d", "--name", PG_CONTAINER, "--label", f"matterwolf.pg_hba={PG_HBA_LABEL}",
+                    "-e", "POSTGRES_HOST_AUTH_METHOD=trust", *_publish(5432), PG_IMAGE,
+                    "-c", f"max_connections={PG_MAX_CONNECTIONS}"], Path("."))
+            if not _wait_until(pg_ready, timeout=60.0):
+                raise InfraError(f"Postgres container {PG_CONTAINER} not ready after 60s")
+            psql = ["docker", "exec", PG_CONTAINER, "psql", "-U", "postgres"]
+            sh([*psql, "-qc",
+                ("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='mmuser') THEN "
+                 "CREATE ROLE mmuser LOGIN NOSUPERUSER CREATEDB PASSWORD 'mostest'; END IF; END $$;")], Path("."))
+            sh([*psql, "-qc", "ALTER ROLE mmuser NOSUPERUSER CREATEDB"], Path("."))
+            hba = shlex.quote(sh([*psql, "-tAc", "SHOW hba_file"], Path(".")).stdout.strip())
+            sh(["docker", "exec", PG_CONTAINER, "sh", "-c",
+                f"grep -qx 'host all postgres all reject' {hba} || sed -i '1i host all postgres all reject' {hba}"],
+               Path("."))
+            sh([*psql, "-qc", "SELECT pg_reload_conf()"], Path("."))
+            if sh([*psql, "-tAc", "SELECT 1 FROM pg_database WHERE datname='mattermost_test'"], Path("."),
+                  check=False).stdout.strip() != "1":
+                sh([*psql, "-qc", "CREATE DATABASE mattermost_test OWNER mmuser"], Path("."))
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+    redis_lock = scratch() / f"{REDIS_CONTAINER}.lock"
+    with redis_lock.open("w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            _ensure_container(REDIS_CONTAINER, [*_publish(6379), REDIS_IMAGE])
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+    if not _wait_until(lambda: sh(["docker", "exec", REDIS_CONTAINER, "redis-cli", "ping"], Path("."),
+                                  check=False).stdout.strip() == "PONG", timeout=30.0):
         raise InfraError(f"Redis container {REDIS_CONTAINER} did not answer PING")
+
+    if sandboxed():
+        net = sandbox_network()
+
+        def aliases(name: str) -> list[str] | None:
+            out = sh(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", name], Path("."), check=False)
+            nets = json.loads(out.stdout or "{}") if out.returncode == 0 else {}
+            return (nets[net].get("Aliases") or []) if net in nets else None
+
+        for name, alias in SANDBOX_ALIASES.items():
+            have = aliases(name)
+            if have is not None and alias not in have:
+                sh(["docker", "network", "disconnect", net, name], Path("."), check=False)
+            if have is None or alias not in have:
+                sh(["docker", "network", "connect", "--alias", alias, net, name], Path("."), check=False)
+            if alias not in (aliases(name) or []):
+                raise InfraError(f"container {name} is not on docker network {net} as {alias!r}")
+
+
+def _pg_answers() -> bool:
+    with suppress(OSError), socket.create_connection(("127.0.0.1", 5432), timeout=3):
+        return True
+    return False
+
+
+def _redis_pong() -> bool:
+    with suppress(OSError), socket.create_connection(("127.0.0.1", 6379), timeout=3) as c:
+        c.sendall(b"PING\r\n")
+        return c.recv(16).startswith(b"+PONG")
+    return False
 
 
 def services_up() -> None:
+    """Sandboxed: the docker services (docker required). Otherwise Postgres on :5432 and Redis on :6379."""
+    if sandboxed():
+        if not docker_usable():
+            raise InfraError("Docker is required: PR tests run in a sandbox container with Postgres and Redis containers "
+                             "(HUNT_ALLOW_UNSANDBOXED=1 runs them on this host instead, for trusted PRs only)")
+        _docker_services()
+        return
     if docker_usable():
         try:
             _docker_services()
             return
-        except InfraError as e:  # e.g. the fixed port is held by a host Postgres: the host tools below serve instead
+        except InfraError as e:
             print(f"note: docker services unavailable ({str(e).splitlines()[0][:200]}); using host Postgres and Redis")
-    if sh(["pg_isready", "-h", "localhost"], Path("."), check=False).returncode != 0:
+    if not _wait_until(_pg_answers, 10.0):
         sh(["bash", str(SKILL_DIR / "scripts" / "start_pg.sh")], SKILL_DIR, timeout=300)
-    if sh(["pg_isready", "-h", "localhost"], Path("."), check=False).returncode != 0:
-        raise InfraError("Postgres not reachable on localhost:5432 (scripts/start_pg.sh did not bring it up)")
-    if sh(["redis-cli", "ping"], Path("."), check=False).stdout.strip() != "PONG":
+    if not _wait_until(_redis_pong, 10.0):
         sh(["redis-server", "--daemonize", "yes", "--port", "6379", "--save", "", "--appendonly", "no",
             "--dir", str(scratch())], Path("."))
-        if not _wait_until(
-            lambda: sh(["redis-cli", "ping"], Path("."), check=False).stdout.strip() == "PONG",
-            timeout=15.0,
-        ):
-            raise InfraError("Redis not reachable on localhost:6379 after daemon start")
+    for port, up in ((5432, _pg_answers), (6379, _redis_pong)):
+        if not _wait_until(up, 15.0):
+            raise InfraError(f"nothing answers on 127.0.0.1:{port} (Postgres 5432, Redis 6379): start it or free port")
+
+
+def _copy_tree_cow(src: Path, dst: Path) -> None:
+    """Clone a directory tree via APFS CoW on macOS, falling back to shutil.copytree."""
+    tmp = dst.with_name(f".tmp-{dst.name}-{os.getpid()}")
+    if tmp.exists() or tmp.is_symlink():
+        shutil.rmtree(tmp, ignore_errors=True)
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cloned = False
+        if sys.platform == "darwin":
+            p = subprocess.run(
+                ["cp", "-cRP", str(src), str(tmp)],
+                cwd=tmp.parent,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            cloned = p.returncode == 0
+        if not cloned:
+            if tmp.exists() or tmp.is_symlink():
+                shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(src, tmp, symlinks=True)
+        if dst.is_symlink():
+            dst.unlink()
+        elif dst.exists():
+            shutil.rmtree(dst)
+        tmp.replace(dst)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def _build_webapp_workspaces(webapp: Path) -> None:
+    """Build @mattermost/platform/* libs offline when missing so @mattermost/* imports compile under Jest."""
+    if not (webapp / "package.json").is_file():
+        return
+    missing: list[str] = []
+    for ws, out_dir in (
+        ("platform/types", "lib"),
+        ("platform/client", "lib"),
+        ("platform/shared", "dist"),
+        ("platform/components", "dist"),
+    ):
+        ws_pkg = webapp / ws / "package.json"
+        if not ws_pkg.is_file() or (webapp / ws / out_dir).is_dir():
+            continue
+        try:
+            scripts = json.loads(ws_pkg.read_text()).get("scripts") or {}
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(scripts, dict) and "build" in scripts:
+            missing.append(ws)
+    if not missing:
+        return
+    args = ["npm", "run", "build", *(arg for ws in missing for arg in ("--workspace", ws))]
+    _exec(args, webapp, timeout=900, env=node_env(), network=False, mount_gomodcache=False)
+
+
+def _patches_digest(webapp: Path) -> str:
+    patches = webapp / "patches"
+    if not patches.is_dir():
+        return "no-patches"
+    h = hashlib.sha256()
+    for p in sorted(patches.rglob("*")):
+        if p.is_file():
+            h.update(p.relative_to(patches).as_posix().encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+    return h.hexdigest()[:16]
 
 
 def npm_ci_for_lock(webapp: Path) -> None:
-    """`npm ci` unless node_modules was installed from this exact package-lock.json (a stamp records its hash)."""
+    """`npm ci --ignore-scripts` (or pristine CoW clone from sandbox-npmtrees) + patch-package + workspace builds."""
     lock = webapp / "package-lock.json"
     digest = hashlib.sha256(lock.read_bytes()).hexdigest() if lock.exists() else "no-lock"
+    mode = "sandbox" if sandboxed() else "host"
+    expected = f"npm-ci:{mode}:{digest}:{_patches_digest(webapp)}"
     stamp = webapp / "node_modules" / ".hunt-lock-sha256"
-    if stamp.exists() and stamp.read_text().strip() == digest:
+    if stamp.exists() and stamp.read_text().strip() == expected:
+        _build_webapp_workspaces(webapp)
         return
-    sh(["npm", "ci", "--prefer-offline", "--no-audit", "--no-fund"], webapp, timeout=3600, env=node_env())
+    tree_cache = scratch() / "sandbox-npmtrees" / f"{mode}-{digest}"
+    if (tree_cache / ".complete").is_file() and (tree_cache / "webapp_nm").is_dir():
+        with suppress(OSError):
+            os.utime(tree_cache, None)
+        _copy_tree_cow(tree_cache / "webapp_nm", webapp / "node_modules")
+        if (tree_cache / "channels_nm").is_dir() and (webapp / "channels").is_dir():
+            _copy_tree_cow(tree_cache / "channels_nm", webapp / "channels" / "node_modules")
+    else:
+        _exec(["npm", "ci", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"],
+              webapp, timeout=3600, env=node_env(), network=True, mount_gomodcache=False)
+        # Cache pristine npm-ci tree BEFORE PR-controlled patch-package or workspace build scripts run.
+        if (webapp / "node_modules").is_dir() and not (tree_cache / ".complete").is_file():
+            tmp_cache = tree_cache.with_name(f".tmp-{tree_cache.name}-{os.getpid()}")
+            try:
+                shutil.rmtree(tmp_cache, ignore_errors=True)
+                _copy_tree_cow(webapp / "node_modules", tmp_cache / "webapp_nm")
+                if (webapp / "channels" / "node_modules").is_dir():
+                    _copy_tree_cow(webapp / "channels" / "node_modules", tmp_cache / "channels_nm")
+                (tmp_cache / ".complete").write_text(f"npm-ci:{mode}:{digest}")
+                if not (tree_cache / ".complete").is_file():
+                    if tree_cache.exists():
+                        shutil.rmtree(tree_cache, ignore_errors=True)
+                    tmp_cache.replace(tree_cache)
+                else:
+                    shutil.rmtree(tmp_cache, ignore_errors=True)
+            except OSError:
+                shutil.rmtree(tmp_cache, ignore_errors=True)
+    if (webapp / "patches").is_dir() and (webapp / "node_modules" / ".bin" / "patch-package").exists():
+        _exec(["node_modules/.bin/patch-package"], webapp, timeout=600, env=node_env(), network=False)
+    _build_webapp_workspaces(webapp)
     stamp.parent.mkdir(exist_ok=True)
-    stamp.write_text(digest)
+    stamp.write_text(expected)
 
 
 def webapp_deps(wt: Path, wt_base: Path, mb: str, head: str) -> None:
     """`npm ci` in the head worktree's webapp/ (the shared clone has no checkout). The merge-base worktree reuses those
     node_modules when package-lock.json is unchanged, and installs its own otherwise."""
-    if not shutil.which("node", path=node_env().get("PATH")):
+    if not sandboxed() and not shutil.which("node", path=node_env().get("PATH")):
         raise InfraError("node not on PATH (set HUNT_NODE_BIN)")
     npm_ci_for_lock(wt / "webapp")
     lock_changed = sh(git_cmd("diff", "--quiet", mb, head, "--", "webapp/package-lock.json"), wt, check=False).returncode != 0
     shared = ("webapp/node_modules", "webapp/channels/node_modules")
     if lock_changed:
-        for sub in shared:  # links from an earlier run, when the lockfiles still matched
+        for sub in shared:
             if (wt_base / sub).is_symlink():
                 (wt_base / sub).unlink()
         npm_ci_for_lock(wt_base / "webapp")
         return
     if (wt_base / "webapp" / "node_modules").is_dir() and not (wt_base / "webapp" / "node_modules").is_symlink():
-        npm_ci_for_lock(wt_base / "webapp")  # its own install from an earlier run: keep it matching its lockfile
+        npm_ci_for_lock(wt_base / "webapp")
         return
     for sub in shared:
         src, dst = wt / sub, wt_base / sub
@@ -417,9 +653,13 @@ def prepare(pr: str, fresh: bool = False) -> None:
         head_ref, base_ref, extra = f"pr-{pr}", f"origin/{base}", {}
         base_label, extra_note, head_note = base, "", ""
         two_dot = False
-    mb = worktrees(mm, head_ref, base_ref, wt, wt_base, two_dot=two_dot)
-    go_changed, web_changed = deps(mm, wt, wt_base, mb, head_ref)
+    mb = worktrees(mm, head_ref, base_ref, wt, wt_base, two_dot=two_dot, fresh=fresh)
+    prune_scratch_caches(keep_names={wt.name, wt_base.name}, repo=mm)
     huntable = huntable_changed(mm, mb, head_ref)
+    if huntable:
+        go_changed, web_changed = deps(mm, wt, wt_base, mb, head_ref)
+    else:
+        go_changed, web_changed = False, False
     head_resolved = head_ref if rng is not None else git(mm, "rev-parse", head_ref)
     write_json(hdir / "prepare.json", {"schema_version": SCHEMA_VERSION, "pr": pr, **extra, "repo": str(mm),
                                        "wt": str(wt), "wt_base": str(wt_base), "head": head_resolved,

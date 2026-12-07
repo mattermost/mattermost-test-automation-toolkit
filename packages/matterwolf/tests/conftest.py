@@ -41,6 +41,11 @@ def _no_user_git_config(monkeypatch, tmp_path):
     monkeypatch.setenv("HUNT_SCRATCH", str(tmp_path / "scratch"))
 
 
+@pytest.fixture(autouse=True)
+def _allow_unsandboxed_host_tests(monkeypatch):
+    monkeypatch.setenv("HUNT_ALLOW_UNSANDBOXED", "1")
+
+
 _GIT_BASE_ENV = {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
@@ -127,7 +132,7 @@ def make_hunt(tmp: Path, name: str) -> tuple[Path, dict[str, Any]]:
     hdir = tmp / "hunt"
     prep = {"repo": str(repo), "wt": str(wt), "wt_base": str(wt_base), "merge_base": mb,
             "head": _git(repo, "rev-parse", "feature"), "hunt_dir": str(hdir)}
-    state = ctx.build("1", 1, prep, {"title": f"fixture {name}", "body": "Clamp keeps values in range."})
+    state = ctx.build("1", 1, prep, {"title": f"fixture {name}", "body": "Clamp keeps values within the configured minimum and maximum range."})
     shutil.copytree(FIX / name / "responses", hdir, dirs_exist_ok=True)
     return hdir, state
 

@@ -7,12 +7,8 @@ usage: lessons.py add '<json>'          append one lesson (validated; existing l
        lessons.py filter <hunt_dir>     list failing tests a lesson's failure_regex explains (they move to HELD)
        lessons.py probes <diff.patch>   print the "miss" lessons that apply to this diff (probes for hunters)
        lessons.py match <ctx.json>      print the top 5 lessons for this context
-       lessons.py prune [--window 30] [--write] [--repo ROOT]
-                                        list lessons to retire: no match in the last 30 logged hunts, or globs so broad
-                                        they match whole top-level trees; --write appends a retirement line for each
 Only add a lesson after a failure was root-caused to the pattern with a diagnostic run. Retirements are append-only
 lines too ({"retire": "L002", "reason": ...}); like any lesson change they apply once they land on the base branch.
-build_requests.py appends one line per hunt to $HUNT_SCRATCH/lessons_hits.jsonl ({"run", "matched"}), which prune reads.
 """
 from __future__ import annotations
 
@@ -22,10 +18,8 @@ sys.dont_write_bytecode = True
 if not sys.pycache_prefix:
     sys.pycache_prefix = "/dev/null/hunt-pyc"
 
-import argparse
 import fcntl
 import fnmatch
-import hashlib
 import json
 import os
 import re
@@ -34,11 +28,10 @@ from pathlib import Path
 from typing import Any
 
 import trusted
-from hunt_common import LESSONS_FILE, scratch
+from hunt_common import LESSONS_FILE
 
 REQUIRED = ("pattern", "applies_to", "keywords", "symptom", "check", "source_pr")
 TOP = 5
-PRUNE_WINDOW = 30
 KINDS = ("fp", "miss")
 
 
@@ -62,11 +55,6 @@ def _append_line(path: Path, record: dict[str, Any], unique_pattern: bool = Fals
             fh.flush()
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
-
-
-def hits_log() -> Path:
-    env = os.environ.get("HUNT_LESSONS_HITS", "").strip()
-    return Path(env).resolve() if env else scratch() / "lessons_hits.jsonl"
 
 
 def _is_writable_target(path: Path) -> bool:
@@ -171,25 +159,6 @@ def add(lesson: dict[str, Any], path: Path | None = None, fixture_base: Path | N
     return lesson
 
 
-def files_hash(root: Path, files: list[str]) -> str:
-    """Hash of the named files' contents (a missing file hashes as absent), for retiring lessons whose code changed."""
-    h = hashlib.sha256()
-    for f in sorted(files):
-        p = root / f
-        h.update(f.encode() + b"\0" + (p.read_bytes() if p.is_file() else b"<missing>") + b"\0")
-    return h.hexdigest()
-
-
-def stale(lessons: list[dict[str, Any]], root: Path) -> list[dict[str, Any]]:
-    """Retirements for lessons that recorded matched_files + files_hash when added and whose files now hash differently."""
-    out = []
-    for lsn in lessons:
-        files, recorded = lsn.get("matched_files"), lsn.get("files_hash")
-        if files and recorded and files_hash(root, files) != recorded:
-            out.append({"retire": lsn["id"], "reason": "matched files changed since the lesson was recorded"})
-    return out
-
-
 def score(lesson: dict[str, Any], files: list[str], text: str) -> int:
     globs = lesson["applies_to"].get("path_globs", [])
     langs = set(lesson["applies_to"].get("lang", []))
@@ -268,48 +237,6 @@ def render(matched: list[dict[str, Any]]) -> str:
             + rows + "\n")
 
 
-def log_hits(run: str, matched: list[dict[str, Any]], log: Path | None = None) -> None:
-    """One line per hunt: which lessons/probes its hunters were shown or applied to hold findings. prune reads this."""
-    log = log or hits_log()
-    log.parent.mkdir(parents=True, exist_ok=True)
-    ids = list(dict.fromkeys(str(m["id"]) for m in matched if m.get("id")))
-    with log.open("a") as fh:
-        fh.write(json.dumps({"run": run, "matched": ids}) + "\n")
-
-
-MONOREPO_ROOTS = {("server", "channels"), ("server", "public"), ("webapp", "channels"), ("webapp", "platform")}
-
-
-def overbroad(glob: str) -> bool:
-    """True for wildcards over top-level trees or Mattermost's 2-segment monorepo roots."""
-    prefix = []
-    for seg in glob.split("/"):
-        if re.search(r"[*?\[]", seg):
-            break
-        prefix.append(seg)
-    min_depth = 3 if tuple(prefix[:2]) in MONOREPO_ROOTS else 2
-    return len(prefix) < min_depth
-
-
-def prune(lessons: list[dict[str, Any]], log_lines: list[dict[str, Any]], window: int = PRUNE_WINDOW) -> list[dict[str, Any]]:
-    """Deterministic retirements: over-broad globs always; no match in the last `window` hunts only once the log holds
-    at least `window` hunts (fewer is not evidence). Multiple batches or re-runs of the same target count as one hunt."""
-    runs: dict[str, list[str]] = {}
-    for line in log_lines:
-        key = re.sub(r"/\d+$", "", str(line["run"]))
-        earlier = runs.pop(key, [])  # move a re-run or later batch of the same target to the end
-        runs[key] = sorted(set(earlier) | set(line["matched"]))
-    recent = list(runs.values())[-window:]
-    out = []
-    for lsn in lessons:
-        broad = [g for g in lsn["applies_to"].get("path_globs", []) if overbroad(g)]
-        if broad:
-            out.append({"retire": lsn["id"], "reason": f"over-broad path glob(s) {broad}"})
-        elif len(recent) >= window and not any(lsn["id"] in m for m in recent):
-            out.append({"retire": lsn["id"], "reason": f"no match in the last {window} logged hunts"})
-    return out
-
-
 def main(argv: list[str]) -> None:
     if argv[1:2] == ["add"]:
         print(json.dumps(add(json.loads(argv[2]), require_fixture=True)))
@@ -324,29 +251,6 @@ def main(argv: list[str]) -> None:
     elif argv[1:2] == ["match"]:
         for m in match(json.loads(Path(argv[2]).read_text())):
             print(json.dumps(m))
-    elif argv[1:2] == ["prune"]:
-        ap = argparse.ArgumentParser(prog="lessons.py prune")
-        ap.add_argument("--window", type=int, default=PRUNE_WINDOW)
-        ap.add_argument("--write", action="store_true", help="append the retirements to the working copy of lessons.jsonl")
-        ap.add_argument("--repo", type=Path, help="repo root: also retire lessons whose matched_files hash changed")
-        a = ap.parse_args(argv[2:])
-        log = hits_log()
-        lines = [json.loads(x) for x in log.read_text().splitlines() if x.strip()] if log.exists() else []
-        trusted_lessons = load()  # judged against the trusted lessons
-        retire = prune(trusted_lessons, lines, a.window)
-        if a.repo:
-            done = {r["retire"] for r in retire}
-            retire += [r for r in stale(trusted_lessons, a.repo) if r["retire"] not in done]
-        for r in retire:
-            print(json.dumps(r))
-        if a.write and retire:
-            target = _write_path(LESSONS_FILE)
-            already = {r["retire"] for r in _records(target) + _records(None) if "retire" in r}
-            for r in retire:
-                if r["retire"] not in already:
-                    _append_line(target, r)
-        hunts_logged = len({re.sub(r"/\d+$", "", str(x["run"])) for x in lines if "run" in x})
-        print(f"{len(retire)} to retire; {hunts_logged} hunts logged in {log}")
     else:
         sys.exit(__doc__)
 

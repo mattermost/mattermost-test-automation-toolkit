@@ -61,10 +61,16 @@ RISK: list[tuple[str, int]] = [
     (r"/app/|/platform/|/cmd/mmctl/|/src/components/|/src/utils/", 3),
 ]
 _CAMEL = re.compile(r"([a-z0-9])([A-Z])")
+_JSX_ROLE = re.compile(r"\brole\s*=\s*(?:\"[^\"]*\"|'[^']*'|\{[^}]*\})")
+_JS_PARSE_NUM = re.compile(r"\bparse(?:Int|Float)\b")
 
 
 def _risk_text(path: str, patch: str) -> str:
     changed = "\n".join(line for line in patch.splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---"))
+    if path.endswith((".tsx", ".jsx")):
+        changed = _JSX_ROLE.sub(" ", changed)
+    if path.endswith((".ts", ".tsx", ".js", ".jsx")):
+        changed = _JS_PARSE_NUM.sub(" ", changed)
     return _CAMEL.sub(r"\1_\2", f"{path}\n{changed}").lower()
 
 

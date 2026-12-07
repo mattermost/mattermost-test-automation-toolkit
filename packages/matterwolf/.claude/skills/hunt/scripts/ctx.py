@@ -1210,9 +1210,12 @@ def build(pr: str, batch: int, prep: dict[str, Any], meta: dict[str, Any], *, al
     }
     ctx["neighbors_same_file"], ctx["changed_functions_base_source"] = neighbours_and_base(
         wt, Path(prep["wt_base"]), files, {f.path: f.patch for f in chosen}, set(all_changed))
+    risk_by_file = {f.path: prefilter.risk(f) for f in chosen}
     state = {"pr": pr, "batch": batch, "batches": len(plan.batches), "all_batches": all_batches,
              "forced_all_batches": forced,
              "batch_plan": [[f.path for f in b] for b in plan.batches],
+             "risk_by_file": risk_by_file, "max_risk": max(risk_by_file.values(), default=0.0),
+             "changed_lines": sum(f.lines for f in chosen),
              "repo": str(repo), "wt": str(wt), "wt_base": prep["wt_base"], "merge_base": mb, "head": head,
              "changed": files, "targets": targets, "own_tests": own_tests(repo, mb, head, {t["dir"] for t in targets})}
     write_json(hdir / "ctx.json", ctx)

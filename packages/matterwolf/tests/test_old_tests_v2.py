@@ -112,6 +112,7 @@ def test_a_test_that_fails_on_head_in_some_runs_and_never_on_base_sometimes_brea
     # head's Pick() alternates through a counter file (a stand-in for a random value, deterministic): fail, pass, fail
     counter = tmp_path / "counter"
     monkeypatch.setenv("RND_COUNTER", str(counter))
+    monkeypatch.setenv("HUNT_EXEC_ALLOW_ENV", "RND_COUNTER")  # sanitized_env strips unknown vars
     hdir, state = make_hunt(tmp_path, "old_sometimes")
     out = old_tests.cmd_old(hdir, state)
     assert out["tests"] == {"rnd::TestPick": "OLD_TEST_SOMETIMES_BREAKS"}
@@ -122,6 +123,7 @@ def test_a_test_that_fails_on_head_in_some_runs_and_never_on_base_sometimes_brea
 def test_a_test_flaky_on_head_and_on_base_stays_flaky(tmp_path, monkeypatch):
     hdir, state = make_hunt(tmp_path, "old_sometimes")
     monkeypatch.setenv("RND_COUNTER", str(tmp_path / "counter"))
+    monkeypatch.setenv("HUNT_EXEC_ALLOW_ENV", "RND_COUNTER")  # sanitized_env strips unknown vars
     real = old_tests.go_run
     calls = {"n": 0}
 

@@ -19,6 +19,7 @@ Property shapes to try on each changed function, where its callers support them:
 - sequence: 3-8 seeded operations over shared state, sessions, roles, reconnects, or mount/drag/unmount lifecycles; assert invariants hold after every step and cleanup leaves no stuck state.
 - lifted: generalize each literal example in `pr_tests_diff` into a loop over the same contract. Cite that test's
   `file:line` (plus any matching callers or base lines).
+Always exercise changed production callers, SQL store queries (`Setup(t)`), HTTP/WS handlers, or React component lifecycles with realistic fixtures rather than testing pure helpers in isolation; when a diff touches both a pure helper and a caller, probe the end-to-end caller contract too.
 The reference model or expected value in every test is derived from the merge-base code and the callers, NEVER from the
 PR description or the PR's new code: a model copied from either one passes whatever the PR does. Cite the base or caller
 lines it comes from.

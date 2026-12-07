@@ -25,7 +25,7 @@ if not sys.pycache_prefix:
 import os
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +110,8 @@ def _run_unit(wt: Path, unit: dict[str, Any]) -> tuple[dict[str, str], dict[str,
     key = unit["key"]
     try:
         with tempfile.TemporaryDirectory() as td:
+            with suppress(OSError):
+                os.chmod(td, 0o777)
             bins: dict[str, Path] | None = None
             if RUNS > 1 and go_run is _REAL_GO_RUN and (wt / unit["dir"]).is_dir():
                 bins = {unit["dir"]: go_compile_binary(wt, unit["dir"], False, Path(td) / "pr.test")}

@@ -20,19 +20,19 @@
 // Compare mode (--compare <base_url>): the differential oracle. The same plan runs against the usual target (the "head":
 // plan.base_url / $VERIFY_BASE_URL / $MM_URL) and against <base_url> (the "base"), one after the other, with the same
 // credentials env and the same steps. Code decides, never a model: every {"capture": {"api": PATH}} body, every snapshot
-// and every expect result of the two runs is compared after normalisation (26-character ids, *_at / *At / timestamp
+// and every expect result of the two runs is compared after normalisation (26-character ids, *_at / *At / *_update / timestamp
 // fields, ISO dates and clock times, version / build fields, the two origins and any localhost / 127.0.0.1 port, plus the plan's
 // "ignore" paths). Output is one `DIFF <step#> <json-path>: base=<v> head=<v>` line per difference (expects print as
 // `DIFF expect<N> result: ...`), then one verdict line:
 //   VERDICT: SAME        nothing differs                                                   exit 0
 //   VERDICT: DIFF        only captures / snapshots / expects that fail on base but pass on head differ   exit 1
 //   VERDICT: REGRESSION  an expect passes on base and fails on head                       exit 1
-//   VERDICT: BOTH_FAIL   an expect fails on base and on head, and nothing else differs: the plan says nothing about the change   exit 1
-//   VERDICT: FAIL ...    a run itself failed (a step that fails, a request still running at the deadline, leaving the
-//                        allowed origins). A base run that fails is reported as `FAIL base run failed`.   exit 1
-// Unlike a plain run, compare mode does not stop at an unmet expect, a page error or a >= 500 /api/v4/ response: it records
+//   VERDICT: BOTH_FAIL   an expect fails on base and on head (evaluated before DIFF): the plan says nothing about the change   exit 1
+//   VERDICT: FAIL ...    a run itself failed (a step that fails, a capture >= 500, a request still running at the deadline,
+//                        leaving the allowed origins). A base run that fails is reported as `FAIL base run failed`.   exit 1
+// Unlike a plain run, compare mode does not stop at an unmet expect, a page error or a passive >= 500 /api/v4/ response: it records
 // them and diffs them (`DIFF run problem: base=<absent> head="pageerror: ..."`), so noise that both servers share (e.g. a
-// plugin that throws) is not a difference, and the same problem on only one side is.
+// plugin that throws) is not a difference, and the same problem on only one side is. An explicit `capture` step returning >= 500 always fails.
 //   VERDICT: INVALID_PLAN / INFRA_ERROR   (either server, named in the message)           exit 2
 // The base URL comes from the command line only, never from the plan, so a plan cannot send credentials anywhere. A DIFF
 // is not a failure by itself: explain each one from the PR, or it is a finding. --freeze is not supported with --compare.
@@ -76,10 +76,18 @@
 //                                                  indexes arrays, "*" matches any run of characters, a path also
 //                                                  covers everything under it)
 //   "expect": [ at least one of
-//     {"visible": LOC} | {"text": LOC, "contains": "x"} | {"count": LOC, "min"?: 1} |
+//     {"visible": LOC} | {"text": LOC, "contains": "x"} | {"count": LOC, "min"?: 1, "max"?: 0} |
 //     {"api": {"path": "/api/v4/users/me", "method"?: "GET"|"POST"|"PUT"|"PATCH"|"DELETE", "body"?: ...,
-//              "status"?: 200, "json_has"?: {"username": "sysadmin"}}} ]
+//              "status"?: 200, "json_has"?: {"username": "sysadmin"} | [{"username": "sysadmin"}],
+//              "json_lacks"?: {"username": "gone"} | [{"username": "gone"}]}} ]
 // }
+// json_has / json_lacks take a partial pattern (object or array, $var allowed). Nested arrays match exactly (same length,
+// element by element). A top-level array pattern, or {"$contains": [...]} anywhere inside a pattern, matches an array
+// that holds, for each pattern element, a distinct element matching it, in any order and with extras allowed. json_has
+// must match the body. json_lacks fails when any pattern element (the object itself, or each top-level array element)
+// matches the body (an object) or any element of the body (an array); a pattern that is {} or [] is rejected.
+// count: without "max" it waits for at least "min" (default 1) matches; "max" (>= 0, so {"count": LOC, "max": 0} means
+// absent) waits for at most that many, after the page settles, and "min" is then optional.
 // LOC: exactly one of {"role": "button", "name"?: "Save", "exact"?: true} | {"testid"} | {"label"} | {"placeholder"} |
 //      {"text"} | {"css"}, plus an optional integer "nth" (not in "count", which counts every match). Locators are
 //      strict by default: omitting "nth" requires a unique match.
@@ -95,6 +103,8 @@ import * as http from 'node:http';
 import * as net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {freeze} from './verify_freeze.mjs';
 
 const MAX_STEPS = 10;
 const ACTION_TIMEOUT_MS = 10000;
@@ -106,7 +116,7 @@ const DEFAULT_BASE = 'http://localhost:8065';
 const LOC_KINDS = ['role', 'testid', 'label', 'placeholder', 'text', 'css'];
 const STEP_EXTRAS = {goto: [], click: [], fill: ['value'], press: ['on'], select: ['value'], check: [], wait_for: [],
     drag: [], mouse_up: [], snapshot: [], capture: []};
-const EXPECT_EXTRAS = {visible: [], text: ['contains'], count: ['min'], api: []};
+const EXPECT_EXTRAS = {visible: [], text: ['contains'], count: ['min', 'max'], api: []};
 const API_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 const MAX_BODY_BYTES = 65536;
 const MAX_DRAG_OFFSET = 2000;
@@ -194,7 +204,7 @@ function isApiPath(p, origin, allowVars = false) {
 }
 
 function checkApiSpec(spec, origin, where, allowExpectKeys = false) {
-    const allowedKeys = allowExpectKeys ? ['path', 'method', 'body', 'status', 'json_has'] : ['path', 'method', 'body'];
+    const allowedKeys = allowExpectKeys ? ['path', 'method', 'body', 'status', 'json_has', 'json_lacks'] : ['path', 'method', 'body'];
     if (!isObj(spec) || Object.keys(spec).some((k) => !allowedKeys.includes(k))) {
         throw new PlanError(`${where}: api takes only ${allowedKeys.join(', ')}`);
     }
@@ -285,6 +295,19 @@ function exactlyOne(obj, table, where) {
         throw new PlanError(`${where}: unknown key(s) ${unknown.join(', ')} for ${kinds[0]}`);
     }
     return kinds[0];
+}
+
+function checkContainsNonEmpty(val, where) {
+    if (Array.isArray(val)) {
+        val.forEach((v) => checkContainsNonEmpty(v, where));
+        return;
+    }
+    if (isObj(val)) {
+        if ('$contains' in val && (!Array.isArray(val.$contains) || val.$contains.length === 0)) {
+            throw new PlanError(`${where}: $contains must be a non-empty array`);
+        }
+        Object.values(val).forEach((v) => checkContainsNonEmpty(v, where));
+    }
 }
 
 export function validatePlan(plan, env = process.env) {
@@ -409,8 +432,16 @@ export function validatePlan(plan, env = process.env) {
             if ('status' in api && !(Number.isInteger(api.status) && api.status >= 100 && api.status < 500)) {
                 throw new PlanError(`${where}: api.status must be an integer from 100 to 499 (a server error always fails)`);
             }
-            if ('json_has' in api && !isObj(api.json_has)) {
-                throw new PlanError(`${where}: api.json_has must be an object`);
+            for (const key of ['json_has', 'json_lacks']) {
+                if (key in api && !(Array.isArray(api[key]) || isObj(api[key]))) {
+                    throw new PlanError(`${where}: api.${key} must be an object or an array`);
+                }
+                if (key in api && (Array.isArray(api[key]) ? api[key].length : Object.keys(api[key]).length) === 0) {
+                    throw new PlanError(`${where}: api.${key} must not be empty (it would match everything)`);
+                }
+                if (key in api) {
+                    checkContainsNonEmpty(api[key], `${where}: api.${key}`);
+                }
             }
             return;
         }
@@ -423,6 +454,9 @@ export function validatePlan(plan, env = process.env) {
         }
         if (kind === 'count' && 'min' in e && !(Number.isInteger(e.min) && e.min >= 1)) {
             throw new PlanError(`${where}: min must be an integer >= 1 (0 would always pass)`);
+        }
+        if (kind === 'count' && 'max' in e && !(Number.isInteger(e.max) && e.max >= 0 && e.max >= (e.min ?? 0))) {
+            throw new PlanError(`${where}: max must be an integer >= 0 and >= min`);
         }
     });
     return {steps, base, origin, allowed};
@@ -575,15 +609,43 @@ export async function apiLogin(context, base, env) {
 }
 
 // Same semantics as Playwright's toMatchObject: objects may have extra keys, arrays must match element by element.
-export function subset(want, got) {
-    if (Array.isArray(want)) {
+export function subset(want, got, contains = false) {
+    if (want !== null && typeof want === 'object' && !Array.isArray(want) && Array.isArray(want.$contains) && Object.keys(want).length === 1) {
+        return subset(want.$contains, got, true);
+    }
+    if (Array.isArray(want) && !contains) {
         return Array.isArray(got) && got.length === want.length && want.every((w, i) => subset(w, got[i]));
+    }
+    if (Array.isArray(want)) {
+        if (!Array.isArray(got)) {
+            return false;
+        }
+        const owner = got.map(() => -1);
+        const take = (i, seen) => {
+            for (let j = 0; j < got.length; j++) {
+                if (!seen[j] && subset(want[i], got[j])) {
+                    seen[j] = true;
+                    if (owner[j] < 0 || take(owner[j], seen)) {
+                        owner[j] = i;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        return want.every((_, i) => take(i, []));
     }
     if (want !== null && typeof want === 'object') {
         return got !== null && typeof got === 'object' && !Array.isArray(got) &&
             Object.entries(want).every(([k, v]) => subset(v, got[k]));
     }
     return want === got; // JSON numbers: -0 equals 0, as in the response's own JSON
+}
+
+export function matchesAny(want, got) {
+    const wants = Array.isArray(want) ? want : [want];
+    const items = Array.isArray(got) ? got : [got];
+    return wants.some((w) => items.some((g) => subset(w, g)));
 }
 
 // Self-contained (--freeze copies it): a forward proxy on 127.0.0.1 that Chromium sends every connection through.
@@ -1081,9 +1143,10 @@ async function checkExpect(reqHost, page, base, origin, e, env, vars) {
                 const got = await poll(() => locate(page, e.text).innerText({timeout: ACTION_TIMEOUT_MS}), (t) => t.includes(e.contains));
                 return got.includes(e.contains) ? null : `text of ${JSON.stringify(e.text)} is ${JSON.stringify(got.slice(0, 200))}, want it to contain ${JSON.stringify(e.contains)}`;
             }
-            const min = e.min ?? 1;
-            const n = await poll(() => locateAll(page, e.count).count(), (c) => c >= min);
-            return n >= min ? null : `count of ${JSON.stringify(e.count)} is ${n}, want >= ${min}`;
+            const min = e.min ?? ('max' in e ? 0 : 1);
+            const max = e.max ?? Infinity;
+            const n = await poll(() => locateAll(page, e.count).count(), (c) => c >= min && c <= max);
+            return n >= min && n <= max ? null : `count of ${JSON.stringify(e.count)} is ${n}, want ${[min > 0 ? `>= ${min}` : '', 'max' in e ? `<= ${max}` : ''].filter(Boolean).join(' and ')}`;
         } catch (err) {
             if (err instanceof Error && !(err instanceof StepFailureError)) {
                 err._verifyNonTransport = true;
@@ -1099,10 +1162,24 @@ async function checkExpect(reqHost, page, base, origin, e, env, vars) {
     if (res.status() !== status) {
         return `${method} ${apiPath} returned ${res.status()}, want ${status}`;
     }
-    if (e.api.json_has) {
-        const body = await res.json().catch(() => null);
-        if (!subset(e.api.json_has, body)) {
-            return `${method} ${apiPath} body lacks ${JSON.stringify(e.api.json_has)}: ${JSON.stringify(body).slice(0, 300)}`;
+    if (e.api.json_has || e.api.json_lacks) {
+        let body;
+        try {
+            body = await res.json();
+        } catch {
+            return `${method} ${apiPath} returned invalid JSON`;
+        }
+        if (e.api.json_has) {
+            const want = expandBody(e.api.json_has, vars);
+            if (!subset(want, body, Array.isArray(want))) {
+                return `${method} ${apiPath} body lacks ${JSON.stringify(want)}: ${JSON.stringify(body).slice(0, 300)}`;
+            }
+        }
+        if (e.api.json_lacks) {
+            const unwanted = expandBody(e.api.json_lacks, vars);
+            if (matchesAny(unwanted, body)) {
+                return `${method} ${apiPath} body has ${JSON.stringify(unwanted)}: ${JSON.stringify(body).slice(0, 300)}`;
+            }
         }
     }
     return null;
@@ -1144,8 +1221,8 @@ async function classifyStepErr(where, err, base) {
 }
 
 // `record` ({captures: [], snapshots: [], expects: [], problems: []}) is compare mode: what each step saw is stored for
-// diffing, and an unmet expect, a page error or a >= 500 /api/v4/ response is recorded instead of ending the run (a step
-// that fails, a request still running at the deadline and leaving the allowed origins still end it).
+// diffing, and an unmet expect, a page error or a passive >= 500 /api/v4/ response is recorded instead of ending the run (a step
+// that fails, a capture >= 500, a request still running at the deadline and leaving the allowed origins still end it).
 export async function verify(plan, log = console.log, freezeTo = null, env = process.env,
     {screenshotOnFail = null, record = null} = {}) {
     const {steps, base, origin, allowed} = validatePlan(plan, env);
@@ -1249,7 +1326,7 @@ export async function verify(plan, log = console.log, freezeTo = null, env = pro
                     const got = await captureApi(reqHost, base, origin, step.capture, env, vars);
                     record?.captures.push({step: i + 1, ...got});
                     log(`${label} captured: HTTP ${got.status}, ${got.json === undefined ? 'not JSON' : 'JSON'}`);
-                    if (!record && got.status >= 500) {
+                    if (got.status >= 500) {
                         return await finish(1, `${label}: HTTP ${got.status} from ${got.method} ${got.path}`, await failSnap());
                     }
                     continue;
@@ -1268,6 +1345,9 @@ export async function verify(plan, log = console.log, freezeTo = null, env = pro
         for (const [i, e] of plan.expect.entries()) {
             let why;
             try {
+                if (e.count && 'max' in e) {
+                    await afterStep();
+                }
                 why = await checkExpect(reqHost, page, base, origin, e, env, vars);
             } catch (err) {
                 why = await classifyStepErr(`expect ${i + 1}`, err, base);
@@ -1323,7 +1403,8 @@ const ISO_RE = /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[
 const CLOCK_RE = /\b\d{1,2}:\d{2}(?::\d{2})?(?:\s?[AP]M)?\b/gi;  // times of day the webapp prints ("3:33 PM")
 const DAY_RE = /\b(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day, (?:January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}\b/g;
 const LOCAL_ORIGIN_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?/g;
-const TIME_KEY_RE = /(?:_at|At|^timestamp|^Timestamp)$/;
+// Mattermost also names epoch-ms fields last_password_update / last_picture_update (model/user.go)
+const TIME_KEY_RE = /(?:_at|At|_update|^timestamp|^Timestamp)$/;
 const VERSION_KEY_RE = /^(?:[a-z_]+_)?version$|^[a-zA-Z0-9]*Version$|^build(?:[A-Z_]|$)|^Build(?:[A-Z_]|$)/;
 
 const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1562,235 +1643,50 @@ export async function compare(plan, baseUrl, env = process.env, log = console.lo
     const regressions = recs.base.expects.filter((b) => b.ok && !recs.head.expects.find((h) => h.n === b.n)?.ok);
     log(`${diffs.length} difference(s) after normalising ids, timestamps, versions and origins; ${regressions.length} expect regression(s)`);
     const bothFail = recs.base.expects.filter((b) => !b.ok && !recs.head.expects.find((h) => h.n === b.n)?.ok);
-    const verdict = regressions.length ? 'REGRESSION' : diffs.length ? 'DIFF' : bothFail.length ? 'BOTH_FAIL' : 'SAME';
+    const verdict = regressions.length ? 'REGRESSION' : bothFail.length ? 'BOTH_FAIL' : diffs.length ? 'DIFF' : 'SAME';
     log(`VERDICT: ${verdict}`);
     return verdict === 'SAME' ? 0 : 1;
 }
 
-// ---------------------------------------------------------------- --freeze
+// ---------------------------------------------------------------- --freeze (implemented in verify_freeze.mjs)
 
-function locatorCode(loc) {
-    const [method, args] = locatorCall(loc);
-    return `page.${method}(${args.map((a) => JSON.stringify(a)).join(', ')})`;
-}
-
-const one = (loc) => (loc.nth === undefined ? locatorCode(loc) : `${locatorCode(loc)}.nth(${Number(loc.nth)})`);
-
-function typedFn(fn, ...replacements) {
-    let src = fn.toString();
-    for (const [from, to] of replacements) {
-        const next = src.replace(from, to);
-        if (next === src) {
-            throw new Error(`${fn.name}() changed; update typedFn()`);
-        }
-        src = next;
-    }
-    return src;
-}
-
-export function freeze(plan, base, allowOrigins = [], authed = false) {
-    const q = JSON.stringify;
-    const lines = [];
-    const emittedSteps = (plan.steps ?? []).filter((s) => !('snapshot' in s));
-    const domSteps = emittedSteps.filter((s) => !('capture' in s)).length;
-    const targetDrags = emittedSteps.filter((s) => 'drag' in s && s.drag.to).length;
-    const captureSteps = emittedSteps.filter((s) => 'capture' in s).length;
-    const domExpects = plan.expect.filter((e) => !('api' in e)).length;
-    const apiExpects = plan.expect.filter((e) => 'api' in e).length;
-    const frozenSimple = {
-        click: (s) => `${one(s.click)}.click()`,
-        fill: (s) => `${one(s.fill)}.fill(${q(s.value)})`,
-        press: (s) => (s.on ? `${one(s.on)}.press(${q(s.press)})` : `page.keyboard.press(${q(s.press)})`),
-        select: (s) => `${one(s.select)}.selectOption(${q(s.value)})`,
-        check: (s) => `${one(s.check)}.check()`,
-        wait_for: (s) => `${one(s.wait_for)}.waitFor({state: 'visible'})`,
-        mouse_up: () => 'page.mouse.up()',
-    };
-    for (const s of plan.steps ?? []) {
-        const simpleKey = Object.keys(frozenSimple).find((k) => k in s);
-        if ('goto' in s) {
-            lines.push(`await page.goto(new URL(expandPath(${q(s.goto)}, BASE_ORIGIN, vars, false), BASE).toString(), {waitUntil: 'domcontentloaded'});`);
-        } else if (simpleKey) {
-            lines.push(`await ${frozenSimple[simpleKey](s)};`);
-        } else if ('drag' in s) {
-            const d = s.drag;
-            lines.push('{',
-                `  const src = await ${one(d.from)}.boundingBox();`,
-                "  expect(src, 'drag source has bounding box').not.toBeNull();",
-                '  const sx = src!.x + src!.width / 2, sy = src!.y + src!.height / 2;');
-            if (d.to) {
-                lines.push(`  const dst = await ${one(d.to)}.boundingBox();`,
-                    "  expect(dst, 'drag target has bounding box').not.toBeNull();",
-                    '  const tx = dst!.x + dst!.width / 2, ty = dst!.y + dst!.height / 2;');
-            } else {
-                lines.push(`  const tx = sx + ${Number(d.dx ?? 0)}, ty = sy + ${Number(d.dy ?? 0)};`);
-            }
-            lines.push('  await page.mouse.move(sx, sy);',
-                '  await page.mouse.down();',
-                '  await page.mouse.move(tx, ty, {steps: 5});');
-            if (d.release !== false) {
-                lines.push('  await page.mouse.up();');
-            }
-            lines.push('}');
-        } else if ('capture' in s) {
-            const rawApi = normApi(s.capture.api);
-            const method = (rawApi.method ?? 'GET').toUpperCase();
-            const bodyArg = 'body' in rawApi ? `, expandBody(JSON.parse(${q(q(rawApi.body))}), vars)` : '';
-            lines.push('{', `  const res = await sendApiRequest(context, BASE, ${q(method)}, expandPath(${q(rawApi.path)}, BASE_ORIGIN, vars, true), ${bodyArg ? bodyArg.slice(2) : 'undefined'}, AUTHED ? process.env : {}, MAX_BODY_BYTES, API_TIMEOUT);`);
-            lines.push("  expect(res.status(), 'no server error').toBeLessThan(500);");
-            const saveEntries = Object.entries(s.capture.save ?? {});
-            if (saveEntries.length > 0) {
-                lines.push('  const data: unknown = await res.json();');
-                for (const [k, dotPath] of saveEntries) {
-                    lines.push(`  { const v = readJsonPath(data, ${q(dotPath)}); expect(v !== undefined && v !== null && typeof v !== 'object', ${q(`capture.save.${k}`)}).toBe(true); vars[${q(k)}] = String(v); }`);
-                }
-            }
-            lines.push('}');
-            continue;
-        } else {
-            continue;
-        }
-        lines.push('await settle();');
-    }
-    for (const e of plan.expect) {
-        if (e.visible) {
-            lines.push(`await expect(${one(e.visible)}).toBeVisible({timeout: TIMEOUT});`);
-        } else if (e.text) {
-            lines.push(`await expect.poll(() => ${one(e.text)}.innerText(), {timeout: TIMEOUT}).toContain(${q(e.contains)});`);
-        } else if (e.count) {
-            lines.push(`await expect.poll(() => ${locatorCode(e.count)}.count(), {timeout: TIMEOUT}).toBeGreaterThanOrEqual(${Number(e.min ?? 1)});`);
-        } else {
-            const method = (e.api.method ?? 'GET').toUpperCase();
-            const bodyArg = 'body' in e.api ? `expandBody(JSON.parse(${q(q(e.api.body))}), vars)` : 'undefined';
-            lines.push('{', `  const res = await sendApiRequest(context, BASE, ${q(method)}, expandPath(${q(e.api.path)}, BASE_ORIGIN, vars, true), ${bodyArg}, AUTHED ? process.env : {}, MAX_BODY_BYTES, API_TIMEOUT);`,
-                "  expect(res.status(), 'no server error').toBeLessThan(500);",
-                `  expect(res.status()).toBe(${Number(e.api.status ?? 200)});`);
-            if (e.api.json_has) {
-                lines.push(`  expect(subset(${q(e.api.json_has)}, await res.json())).toBe(true);`);
-            }
-            lines.push('}');
-        }
-    }
-    const needsBrowser = (plan.steps ?? []).some((s) => !('capture' in s)) || plan.expect.some((e) => !e.api);
-    if (needsBrowser) {
-        lines.push('await settle(); // late events count too');
-    }
-    const needsLogin = plan.login || authed;
-    const login = needsLogin ? `
-  expect(Boolean(process.env.VERIFY_TOKEN || (process.env.VERIFY_USER && process.env.VERIFY_PASSWORD)),
-    'set VERIFY_TOKEN or VERIFY_USER + VERIFY_PASSWORD').toBe(true);
-  const host = new URL(BASE).hostname;
-  const sameHost = [...ALLOWED].filter((o) => o !== BASE_ORIGIN && new URL(o).hostname === host);
-  expect(Boolean(process.env.VERIFY_TOKEN) || sameHost.length === 0,
-    \`allowed origins \${sameHost.join(', ')} share the host of \${BASE}; with password login the session cookie would be sent there\`).toBe(true);
-  await apiLogin(context, BASE, process.env);` : '';
-    const loginFn = needsLogin ? `
-const apiLogin: (context: BrowserContext, base: string, env: NodeJS.ProcessEnv) => Promise<string> = ${apiLogin.toString()};
-` : '';
-    const metaLines = [
-        ...(plan.covers?.length ? [`// covers: ${plan.covers.join(', ')}`] : []),
-        ...(plan.verified_at ? [`// verified-at: ${plan.verified_at}`] : []),
-    ];
-    const metaBlock = metaLines.length ? `${metaLines.join('\n')}\n` : '';
-    const sharedHelpers = `${typedFn(subset, ['function subset(want, got) {', 'function subset(want: any, got: any): boolean {'])}
-const sendApiRequest: (reqHost: BrowserContext, base: string, method: string, apiPath: string, body: unknown, env: NodeJS.ProcessEnv, maxBytes: number, timeoutMs: number) => Promise<APIResponse> = ${typedFn(sendApiRequest, ["const headers = {'X-Requested-With': 'XMLHttpRequest'};", "const headers: Record<string, string> = {'X-Requested-With': 'XMLHttpRequest'};"])};
-const readJsonPath: (obj: unknown, dotPath: string) => unknown = ${typedFn(readJsonPath, ['cur = cur[seg];', 'cur = (cur as Record<string, unknown>)[seg];'])};
-const expandPath: (raw: string, origin: string, vars: Record<string, string>, mustBeApi: boolean) => string = ${expandPath.toString()};
-${typedFn(expandBody, ['function expandBody(val, vars) {', 'function expandBody(val: unknown, vars: Record<string, string>): unknown {'], ['Object.entries(val)', 'Object.entries(val as Record<string, unknown>)'])}${loginFn}`;
-    if (!needsBrowser) {
-        return `// Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
-// See LICENSE.txt for license information.
-
-// Frozen by verify_ui.mjs from a passing plan, with the same oracle. Set VERIFY_REPLAY_BASE_URL to retarget.
-${metaBlock}import {expect, request, test, type APIRequestContext, type APIResponse, type BrowserContext} from '@playwright/test';
-
-const BASE = process.env.VERIFY_REPLAY_BASE_URL || ${q(base)};
-const BASE_ORIGIN = new URL(BASE).origin;
-const AUTHED = ${needsLogin ? 'true' : 'false'};
-const ALLOWED = new Set([BASE_ORIGIN, ...${q(allowOrigins)}.map((o: string) => new URL(o).origin)]);
-const API_TIMEOUT = ${API_TIMEOUT_MS};
-const MAX_BODY_BYTES = ${MAX_BODY_BYTES};
-
-${sharedHelpers}
-let apiCtx: APIRequestContext | undefined;
-test.afterEach(async () => {
-  try {
-    await apiCtx?.dispose();
-  } finally {
-    apiCtx = undefined;
-  }
-});
-
-test(${q(plan.name ?? 'frozen /verify plan')}, async () => {
-  test.setTimeout(60000 + ${captureSteps + apiExpects} * API_TIMEOUT);
-  const vars: Record<string, string> = {};
-  apiCtx = await request.newContext();
-  const context = {request: apiCtx, storageState: () => apiCtx!.storageState()} as unknown as BrowserContext;${login}
-${lines.map((l) => `  ${l}`).join('\n')}
-});
-`;
-    }
-    return `// Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
-// See LICENSE.txt for license information.
-
-// Frozen by verify_ui.mjs from a passing plan, with the same oracle. Set VERIFY_REPLAY_BASE_URL to retarget.
-${metaBlock}import {chromium, expect, test, type APIResponse, type Browser, type BrowserContext, type Page, type Request} from '@playwright/test';
-import * as http from 'node:http';
-import * as net from 'node:net';
-
-const BASE = process.env.VERIFY_REPLAY_BASE_URL || ${q(base)};
-const BASE_ORIGIN = new URL(BASE).origin;
-const AUTHED = ${needsLogin ? 'true' : 'false'};
-const ALLOWED = new Set([BASE_ORIGIN, ...${q(allowOrigins)}.map((o: string) => new URL(o).origin)]);
-const SETTLE_MS = Number(process.env.VERIFY_SETTLE_MS ?? ${DEFAULT_SETTLE_MS});
-const QUIET_MS = ${QUIET_MS};
-const TIMEOUT = ${ACTION_TIMEOUT_MS};
-const API_TIMEOUT = ${API_TIMEOUT_MS};
-const MAX_BODY_BYTES = ${MAX_BODY_BYTES};
-const SERVER_PATH_RE = ${SERVER_PATH_RE};
-
-const originOf: (url: string) => string | null = ${originOf.toString()};
-${sharedHelpers}
-const startOriginGuard: (httpMod: typeof http, netMod: typeof net, allowed: Set<string>, onBlocked: (origin: string) => void) =>
-  Promise<{port: number, close: () => void}> = ${typedFn(startOriginGuard, ['const strip = (h) => {', 'const strip = (h: Record<string, string | string[] | undefined>) => {'])};
-const attachPageGuards: (context: BrowserContext, page: Page, allowedSet: Set<string>, originOfFn: (url: string) => string | null, timeoutMs: number, problems: string[], soft: string[], onBlocked: (origin: string) => void, diagnostics: string[] | null) => Promise<{inflight: Set<Request>; lastAt: () => number}> = ${typedFn(attachPageGuards, ['const inflight = new Set();', 'const inflight = new Set<Request>();'], ['const navFrames = new Map();', 'const navFrames = new Map<ReturnType<Page["mainFrame"]>, Set<Request>>();'], ['const frameOf = (r) => {', 'const frameOf = (r: Request) => {'], ['const done = (r) => {', 'const done = (r: Request) => {'])};
-const waitSettle: (page: Page, inflight: Set<Request>, lastAt: () => number, limit: number, quietMs: number) => Promise<string | null> = ${waitSettle.toString()};
-
-let browser: Browser | undefined;
-let guard: {port: number, close: () => void} | undefined;
-test.afterEach(async () => {
-  try {
-    await browser?.close();
-  } finally {
-    guard?.close();
-    browser = undefined;
-    guard = undefined;
-  }
-});
-
-test(${q(plan.name ?? 'frozen /verify plan')}, async () => {
-  expect(Number.isFinite(SETTLE_MS) && SETTLE_MS > 0, 'VERIFY_SETTLE_MS must be a positive number').toBe(true);
-  test.setTimeout(60000 + ${domSteps} * (TIMEOUT + SETTLE_MS) + ${captureSteps} * API_TIMEOUT + ${domExpects + targetDrags} * TIMEOUT + ${apiExpects} * API_TIMEOUT + SETTLE_MS);
-  const vars: Record<string, string> = {};
-  guard = await startOriginGuard(http, net, ALLOWED, () => {});
-  browser = await chromium.launch({args: [\`--proxy-server=http://127.0.0.1:\${guard.port}\`, '--proxy-bypass-list=<-loopback>']});
-  const context = await browser.newContext({viewport: {width: 1280, height: 800}});
-  await context.addInitScript(${landingPageSeen.toString().replace('(origin)', '(origin: string)')}, BASE_ORIGIN);
-  const page = await context.newPage();
-  const problems: string[] = [];
-  const tracker = await attachPageGuards(context, page, ALLOWED, originOf, TIMEOUT, problems, problems, () => {}, null);
-  const settle = async () => {
-    const late = await waitSettle(page, tracker.inflight, tracker.lastAt, SETTLE_MS, QUIET_MS);
-    expect(tracker.inflight.size, late ?? 'requests still in flight at the settle deadline').toBe(0);
-    const origin = originOf(page.url());
-    expect(!page.url().startsWith('chrome-error:') && (origin === null || ALLOWED.has(origin)),
-      \`the page left the allowed origins: \${page.url()}\`).toBe(true);
-    expect(problems).toEqual([]);
-  };${login}
-${lines.map((l) => `  ${l}`).join('\n')}
-});
-`;
-}
+export {
+    ACTION_TIMEOUT_MS,
+    API_TIMEOUT_MS,
+    DEFAULT_SETTLE_MS,
+    InfraError,
+    MAX_BODY_BYTES,
+    PlanError,
+    QUIET_MS,
+    SERVER_PATH_RE,
+    apiCall,
+    attachPageGuards,
+    captureApi,
+    checkApiSpec,
+    checkExpect,
+    checkLocator,
+    classifyStepErr,
+    expandBody,
+    expandPath,
+    firstLine,
+    freeze,
+    guardArgs,
+    hasCredentials,
+    isApiPath,
+    landingPageSeen,
+    loadPlaywright,
+    locate,
+    locateAll,
+    locatorCall,
+    normApi,
+    originOf,
+    readJsonPath,
+    runStep,
+    sendApiRequest,
+    settleMs,
+    snapshot,
+    waitSettle,
+};
 
 // ---------------------------------------------------------------- FEATURE_MAP.md
 
@@ -1816,8 +1712,15 @@ export function findFeatureMap(start = process.cwd(), env = process.env) {
             // keep walking up to the filesystem root
         }
         if (path.dirname(dir) === dir) {
-            return null;
+            break;
         }
+    }
+    const bundled = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'FEATURE_MAP.md');
+    try {
+        readFileSync(bundled);
+        return bundled;
+    } catch {
+        return null;
     }
 }
 

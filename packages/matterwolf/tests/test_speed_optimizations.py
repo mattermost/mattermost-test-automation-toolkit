@@ -11,7 +11,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import ctx
+import diff_mode
 import hunt_common
+import mutants
 import pr_tests
 import prepare
 import pytest
@@ -140,9 +142,9 @@ def test_run_suite_concurrent_go_and_jest(tmp_path, monkeypatch):
     assert o.results == {"calc::TestA": "PASS", "web/a.test.tsx::HuntA_1": "PASS"}
 
 
-def test_fuzz_time_stays_60s_default_and_fuzz_only_cmd_run(tmp_path, monkeypatch):
+def test_fuzz_time_stays_15s_default_and_fuzz_only_cmd_run(tmp_path, monkeypatch):
     monkeypatch.delenv("HUNT_FUZZ_TIME", raising=False)
-    assert run.fuzz_time() == "60s"
+    assert run.fuzz_time() == "15s"
     monkeypatch.delenv("HUNT_FUZZ", raising=False)
     hdir = tmp_path / "h"
     wt = tmp_path / "wt"
@@ -181,8 +183,9 @@ def test_main_diff_lock_scope_and_fuzz_empty_response(tmp_path, monkeypatch, cap
 
     monkeypatch.setattr(hunt_common, "hunt_lock", fake_lock)
     monkeypatch.setattr(run, "hunt_dir", lambda pr: hdir)
-    monkeypatch.setattr(run, "cmd_diff", lambda *a, **k: {})
-    run.main(["run.py", "diff", "1", "D"])
+    monkeypatch.setattr(diff_mode, "hunt_dir", lambda pr: hdir)
+    monkeypatch.setattr(diff_mode, "cmd_diff", lambda *a, **k: {})
+    diff_mode.main(["diff_mode.py", "run", "1"])
     assert scopes == ["all"] and tags == ["D"]
 
     monkeypatch.setattr(run, "cmd_run", lambda *a, **k: {})
@@ -203,8 +206,9 @@ def test_main_diff_lock_scope_and_fuzz_empty_response(tmp_path, monkeypatch, cap
     (hdir / "fuzz_A.json").write_text(json.dumps({"targets": {"FuzzHuntA_X": "ERROR build/run boom"}}))
     run.main(["run.py", "run", "1", "A"])
     assert "[A] 1 fuzz target(s) failed with ERROR; see fuzz_A.json" in capsys.readouterr().out
-    monkeypatch.setattr(run, "cmd_mutants", lambda *a, **k: [])
-    run.main(["run.py", "mutants", "1", "A"])
+    monkeypatch.setattr(mutants, "hunt_dir", lambda pr: hdir)
+    monkeypatch.setattr(mutants, "cmd_mutants", lambda *a, **k: [])
+    mutants.main(["mutants.py", "score", "1", "A"])
     assert scopes[-1] == "all" and tags[-1] == "A"
 
 
@@ -227,7 +231,7 @@ def test_score_mutant_single_compile_priority_and_vacuous_failfast(tmp_path, mon
         return run.Outcome(results={"pkg1::TestA": "FAIL"}, packages={"pkg1": "FAIL"})
 
     monkeypatch.setattr(run, "run_suite", fake_run_suite)
-    v = run.score_mutant(wt, state, suite, base, m, vacuous=frozenset({"pkg2::TestB"}))
+    v = mutants.score_mutant(wt, state, suite, base, m, vacuous=frozenset({"pkg2::TestB"}))
     assert v["verdict"] == "KILLED" and v["killers"] == ["pkg1::TestA"]
     assert seen_calls == [({"pkg1": "^TestA$"}, True)]
 
@@ -247,7 +251,7 @@ def test_score_mutant_no_failfast_when_package_already_fails_on_head(tmp_path, m
         return run.Outcome(results={n: r for n, r in base.results.items() if n.split("::")[0] in s.go_patterns})
 
     monkeypatch.setattr(run, "run_suite", fake_run_suite)
-    assert run.score_mutant(wt, {"changed": ["pkg1/a.go"]}, suite, base, m)["verdict"] == "SURVIVED"
+    assert mutants.score_mutant(wt, {"changed": ["pkg1/a.go"]}, suite, base, m)["verdict"] == "SURVIVED"
     assert seen == {"pkg1": False, "pkg2": True}
 
 
@@ -370,8 +374,8 @@ def test_persisted_frozen_fuzz_runs_isolated_on_rerun_and_mutant_compiles_all_pa
     def fake_lazy(hd, w, st, tg, fl, rns, *, frozen_only=None):
         seen_phases.append(frozen_only)
         if frozen_only:
-            return {"calc::TestHuntA_X_Fuzz12345678": "FAIL_3_OF_3"}, {"calc::TestHuntA_X_Fuzz12345678": "isolated boom"}, {}, set(), []
-        return {"calc::TestHuntA_Det": "PASS", "calc::TestHuntA_X_Fuzz12345678": "PASS"}, {}, {}, set(), []
+            return {"calc::TestHuntA_X_Fuzz12345678": "FAIL_3_OF_3"}, {"calc::TestHuntA_X_Fuzz12345678": "isolated boom"}, {}, set(), [], {}
+        return {"calc::TestHuntA_Det": "PASS", "calc::TestHuntA_X_Fuzz12345678": "PASS"}, {}, {}, set(), [], {}
 
     monkeypatch.setattr(run, "_run_lazy_phase", fake_lazy)
     table = run.cmd_run(hdir, state, "A", runs=3)
@@ -392,7 +396,7 @@ def test_persisted_frozen_fuzz_runs_isolated_on_rerun_and_mutant_compiles_all_pa
 
     monkeypatch.setattr(run, "go_compile_binary", fake_compile)
     monkeypatch.setattr(run, "run_suite", lambda *a, **k: pytest.fail("should fail compile before running tests"))
-    assert run.score_mutant(wt, {"changed": ["pkg1/a.go"]}, suite, base, m)["verdict"] == "NEEDS_REGENERATION"
+    assert mutants.score_mutant(wt, {"changed": ["pkg1/a.go"]}, suite, base, m)["verdict"] == "NEEDS_REGENERATION"
 
 
 def test_npm_ci_uses_prefer_offline(tmp_path, monkeypatch):

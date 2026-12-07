@@ -12,6 +12,7 @@ from typing import Any
 
 import build_requests
 import ctx
+import diff_mode
 import dispatch
 import eval_bugs
 import hunt
@@ -23,7 +24,7 @@ import run
 import trusted
 from conftest import FAKE_DISPATCH, _git, _node_env, make_repo, needs_node, needs_playwright_pkg, vetted_row
 from conftest import fake_script as _fake
-from hunt_common import hunt_dir, load_json, write_json
+from hunt_common import hunt_dir, load_json, sanitized_env, write_json
 from verdicts import Verdict
 
 
@@ -89,11 +90,11 @@ def test_confirm_diff_on_base_ignores_records_from_failed_base_rerun(tmp_path, m
 
     monkeypatch.setattr(run, "_place_units", lambda *a, **k: [])
     monkeypatch.setattr(run, "unplace", lambda *a, **k: None)
-    monkeypatch.setattr(run, "_diff_unit_pass", fake_pass)
+    monkeypatch.setattr(diff_mode, "_diff_unit_pass", fake_pass)
     verdicts = {ident: Verdict.DIFF}
     detail: dict[str, Any] = {ident: {"differing": 1}}
     pending = [(ident, "u", rkey, {0: {"input": 1, "output": "head"}}, {0}, {0: {"input": 1, "output": "base"}}, {0})]
-    run._confirm_diff_on_base(tmp_path, {}, "D", {"u": []}, set(), pending, verdicts, detail)
+    diff_mode._confirm_diff_on_base(tmp_path, {}, "D", {"u": []}, set(), pending, verdicts, detail)
     assert verdicts == {ident: Verdict.DIFF}
     assert detail[ident]["base_rerun"] == "not available; DIFF from one base run"
 
@@ -130,20 +131,12 @@ def test_first_batch_completion_does_not_skip_default_all_batches_and_mode_expan
             if args[1] == "hunters":
                 for t in ("A", "B"):
                     build_requests.write(hdir, t, "sys", {"x": 1}, build_requests.HUNTER_SCHEMA)
-            elif args[1] == "diff":
-                build_requests.write(hdir, "D", "sys", {"x": 1}, build_requests.HUNTER_SCHEMA)
             return subprocess.CompletedProcess([], 0, stdout="", stderr="")
         if name == "run.py" and args[0] == "run":
             tag = args[2]
             write_json(hdir / f"run_{tag}.json", {})
             files = json.loads((hdir / tag / "response.json").read_text()).get("files", [])
             (hdir / f"run_{tag}.response.sha256").write_text(run.fingerprint(files))
-            return subprocess.CompletedProcess([], 0, stdout="", stderr="")
-        if name == "run.py" and args[0] == "diff":
-            write_json(hdir / "diff_D.json", {})
-            write_json(hdir / "diff_D.examples.json", {})
-            files = json.loads((hdir / "D" / "response.json").read_text()).get("files", [])
-            (hdir / "diff_D.response.sha256").write_text(run.fingerprint(files))
             return subprocess.CompletedProcess([], 0, stdout="", stderr="")
         if name in ("old_tests.py", "pr_tests.py"):
             write_json(hdir / f"{name[:-3]}.json", {"tests": {}})
@@ -166,13 +159,13 @@ def test_first_batch_completion_does_not_skip_default_all_batches_and_mode_expan
     assert (hdir / "batches" / "batch_1" / "A" / "request.json").exists()
     assert log.read_text().splitlines() == ["A", "A"]
 
-    # 4. Expanding modes to A,D rebuilds and runs D on BOTH batch 1 and batch 2.
+    # 4. Expanding modes to A,B rebuilds and runs B on BOTH batch 1 and batch 2.
     log.write_text("")
-    assert hunt.main(["hunt.py", "master..feature", "--modes", "A,D"]) == 0
+    assert hunt.main(["hunt.py", "master..feature", "--modes", "A,B"]) == 0
     calls = log.read_text().splitlines()
-    assert calls.count("D") == 2 and calls.count("A") == 2
-    assert (hdir / "batches" / "batch_1" / "D" / "request.json").exists()
-    assert (hdir / "D" / "request.json").exists()
+    assert calls.count("B") == 2 and calls.count("A") == 2
+    assert (hdir / "batches" / "batch_1" / "B" / "request.json").exists()
+    assert (hdir / "B" / "request.json").exists()
 
 
 # ------------------------------------------------------------------ #7: One skeptic decision per candidate
@@ -250,7 +243,7 @@ def test_run_committed_requires_sha256_and_mode_a_retry_marker(tmp_path, monkeyp
 # ------------------------------------------------------------------ #9: Mode-scoped failure messages
 
 
-def test_stage_v_and_stage_vet_scope_messages_by_source(tmp_path, monkeypatch):
+def test_stage_vet_scopes_messages_by_source(tmp_path, monkeypatch):
     hdir = tmp_path / "h"
     wt = tmp_path / "wt"
     (wt / "calc").mkdir(parents=True)
@@ -266,8 +259,6 @@ def test_stage_v_and_stage_vet_scope_messages_by_source(tmp_path, monkeypatch):
     write_json(hdir / "base_B.json", {tid: "NEW_PR_BUG"})
     write_json(hdir / "run_B.messages.json", {tid: "FAILURE_FROM_B"})
     write_json(hdir / "B" / "response.json", {"files": []})
-    write_json(hdir / "run_V.messages.json", {tid: "FAILURE_FROM_V"})
-
     captured: dict[str, Any] = {}
 
     def fake_dispatch(_hdir, tag, req, *, strict_schema=False, no_prompt_cache=None):
@@ -275,11 +266,8 @@ def test_stage_v_and_stage_vet_scope_messages_by_source(tmp_path, monkeypatch):
         return False, None, dispatch.DispatchError("stop")
 
     monkeypatch.setattr(hunt, "dispatch_with_result", fake_dispatch)
-    hunt.stage_v("1", hdir, ("A", "B"))
     hunt.stage_vet(hdir, ("A", "B"))
-    v_by_src = {c["tag"]: c["head_failure"] for c in captured["V"]["candidates"]}
     vet_by_src = {c["source"]: c["head_failure"] for c in captured["vet"]["candidates"]}
-    assert v_by_src == {"A": "FAILURE_FROM_A", "B": "FAILURE_FROM_B"}
     assert vet_by_src == {"A": "FAILURE_FROM_A", "B": "FAILURE_FROM_B"}
 
 
@@ -425,7 +413,7 @@ def test_eval_bugs_rework_gates(tmp_path, monkeypatch):
     path = "server/x/hunt_d_test.go"
     u = run._unit_key(path)
     ident = f"{u}::TestHuntD_X"
-    rkey = (u, run.record_name(ident))
+    rkey = (u, diff_mode.record_name(ident))
     write_json(hdir / "diff_D.json", {ident: "DIFF"})
     write_json(hdir / "diff_D.examples.json", {ident: {"examples": [{"i": 1, "input": 1, "base": 1, "head": 2}]}})
     write_json(hdir / "D" / "response.json", {"files": [{"path": path, "content": ""}]})
@@ -438,7 +426,7 @@ def test_eval_bugs_rework_gates(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "place", lambda *a, **k: [])
     monkeypatch.setattr(run, "unplace", lambda *a, **k: None)
     monkeypatch.setattr(run, "ensure_clean", lambda *a, **k: None)
-    monkeypatch.setattr(run, "_diff_unit_pass", lambda wt, st, t, un, td, stem, base=False: (
+    monkeypatch.setattr(diff_mode, "_diff_unit_pass", lambda wt, st, t, un, td, stem, base=False: (
         type("O", (), {"results": {ident: "PASS"}})(), {rkey: runs[stem]}, {}, {}, []))
     assert eval_bugs.cmd_fix_diff(hdir, {"wt_base": str(tmp_path / "b"), "targets": [{"dir": "server/x"}]}, tmp_path) == {
         ident: Verdict.FIX_NOT_RUN}
@@ -493,42 +481,6 @@ def test_eval_bugs_rework_gates(tmp_path, monkeypatch):
     assert card["verdict"] == Verdict.ERROR and card["errors"] == ["case1"]
 
 
-# ------------------------------------------------------------------ #20: Log miss probes and failure_regex holds
-
-
-def test_miss_probes_and_failure_regex_holds_logged_for_prune(tmp_path, monkeypatch):
-    monkeypatch.setenv("HUNT_TRUSTED_REF", trusted.WORKTREE)
-    monkeypatch.setenv("HUNT_SCRATCH", str(tmp_path / "scratch"))
-    monkeypatch.setenv("HUNT_LESSONS_HITS", str(tmp_path / "lessons_hits.jsonl"))
-    hdir = hunt_dir("40999")
-    write_json(hdir / "state.json", {"pr": "40999", "targets": [{"lang": "go", "dir": "server/a"}]})
-    write_json(hdir / "ctx.json", {
-        "pr": {"number": 40999, "title": "t", "description": "d"},
-        "diff_production_code": "+++ b/server/a/x.go\n+checkAuth()\n",
-        "changed_files_head_source": [{"file": "server/a/x.go", "source": ""}],
-        "sibling_tests_and_helpers": [], "callers": [], "your_test_files": [],
-    })
-    miss_lsn = {"id": "L-MISS1", "kind": "miss", "pattern": "p", "applies_to": {"lang": ["go"], "path_globs": ["server/a/*"]},
-                "keywords": ["checkAuth"], "symptom": "s", "check": "c", "source_pr": 1}
-    fp_regex = {"id": "L-REG1", "kind": "fp", "pattern": "p2", "applies_to": {"lang": ["go"], "path_globs": ["server/a/*"]},
-                "keywords": ["other"], "symptom": "s", "check": "c", "source_pr": 1, "failure_regex": "transient err"}
-    monkeypatch.setattr(lessons, "load", lambda: [miss_lsn, fp_regex])
-
-    build_requests.main("40999", "hunters")
-    tid = "server/a::TestHuntA_X"
-    write_json(hdir / "run_A.json", {tid: "FAIL_3_OF_3"})
-    write_json(hdir / "base_A.json", {tid: "NEW_PR_BUG"})
-    write_json(hdir / "run_A.messages.json", {tid: "transient err"})
-    write_json(hdir / "vetted.json", {"rows": [vetted_row(id=tid, source="A", decision="KEEP")]})
-    hunt.stage_verdict(hdir)
-
-    lines = [json.loads(x) for x in (tmp_path / "lessons_hits.jsonl").read_text().splitlines()]
-    # Pad 29 earlier hunts that did NOT match either lesson; hunt 40999 used both -> neither should retire!
-    padded = [{"run": str(i), "matched": []} for i in range(1, 30)] + lines
-    retired = lessons.prune([miss_lsn, fp_regex], padded, window=30)
-    assert retired == []
-
-
 # ------------------------------------------------------------------ Round-2 CodeRabbit fixes (prepare, run, pr_server)
 
 
@@ -577,6 +529,7 @@ def test_prepare_docker_services_waits_for_cold_container_and_passes_immediately
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
     monkeypatch.setattr(prepare.threading, "Event", FakeEvent)
+    monkeypatch.setattr(prepare, "_port_free", lambda _port: True)
     monkeypatch.setattr(prepare, "sh", fake_sh)
     prepare._docker_services()
     assert pg_probes["n"] == 3 and len(waits) == 2
@@ -688,7 +641,7 @@ def test_cmd_fix_diff_requires_all_four_executions_to_pass(tmp_path, monkeypatch
     path = "server/x/hunt_d_test.go"
     u = run._unit_key(path)
     ident = f"{u}::TestHuntD_X"
-    rkey = (u, run.record_name(ident))
+    rkey = (u, diff_mode.record_name(ident))
     write_json(hdir / "diff_D.json", {ident: "DIFF"})
     write_json(hdir / "diff_D.examples.json", {ident: {"examples": [{"i": 0, "input": 1, "base": 1, "head": 2}]}})
     write_json(hdir / "D" / "response.json", {"files": [{"path": path, "content": ""}]})
@@ -703,7 +656,7 @@ def test_cmd_fix_diff_requires_all_four_executions_to_pass(tmp_path, monkeypatch
     monkeypatch.setattr(run, "place", lambda *a, **k: [])
     monkeypatch.setattr(run, "unplace", lambda *a, **k: None)
     monkeypatch.setattr(run, "ensure_clean", lambda *a, **k: None)
-    monkeypatch.setattr(run, "_diff_unit_pass", fake_pass)
+    monkeypatch.setattr(diff_mode, "_diff_unit_pass", fake_pass)
     st = {"wt_base": str(tmp_path / "b"), "targets": [{"dir": "server/x"}]}
     assert eval_bugs.cmd_fix_diff(hdir, st, tmp_path) == {ident: Verdict.STRONG}
     fail_fix2["v"] = True
@@ -841,11 +794,11 @@ def test_confirm_diff_on_base_treats_empty_passing_rerun_as_nondeterministic_and
 
     monkeypatch.setattr(run, "_place_units", lambda *a, **k: [])
     monkeypatch.setattr(run, "unplace", lambda *a, **k: None)
-    monkeypatch.setattr(run, "_diff_unit_pass", fake_pass)
+    monkeypatch.setattr(diff_mode, "_diff_unit_pass", fake_pass)
     verdicts = {ident: Verdict.DIFF}
     detail: dict[str, Any] = {ident: {"differing": 1, "dropped": 1}}
     pending = [(ident, "u", rkey, {0: {"input": 1, "output": "head"}}, {0}, {0: {"input": 1, "output": "base"}}, {0})]
-    run._confirm_diff_on_base(tmp_path, {}, "D", {"u": []}, set(), pending, verdicts, detail)
+    diff_mode._confirm_diff_on_base(tmp_path, {}, "D", {"u": []}, set(), pending, verdicts, detail)
     assert verdicts == {ident: Verdict.NONDETERMINISTIC}
     assert detail[ident]["dropped"] == 2
 
@@ -861,7 +814,7 @@ def test_eval_bugs_fix_compile_error_and_archived_batch_admissibility(tmp_path, 
     monkeypatch.setattr(run, "place", lambda *a, **k: [])
     monkeypatch.setattr(run, "unplace", lambda *a, **k: None)
     monkeypatch.setattr(run, "ensure_clean", lambda *a, **k: None)
-    monkeypatch.setattr(run, "_diff_unit_pass", lambda wt, st, t, un, td, stem, base=False: (
+    monkeypatch.setattr(diff_mode, "_diff_unit_pass", lambda wt, st, t, un, td, stem, base=False: (
         run.Outcome(), {}, {u: "compile failed"} if stem == "fix" else {}, {}, []))
     assert eval_bugs.cmd_fix_diff(hdir, {"wt_base": str(tmp_path / "b"), "targets": [{"dir": "server/x"}]}, tmp_path) == {
         ident: Verdict.FIX_INCOMPATIBLE}
@@ -985,7 +938,7 @@ def test_diff_unit_pass_base2_isolates_infra_error_per_unit(tmp_path, monkeypatc
         return run.Outcome(results={"u1::TestHuntD_1": "PASS"}), {}
 
     monkeypatch.setattr(run, "salvage_go", fake_salvage)
-    out, _, errs, _, _ = run._diff_unit_pass(
+    out, _, errs, _, _ = diff_mode._diff_unit_pass(
         tmp_path, {}, "D", [("u1", [tmp_path / "u1.go"]), ("u2", [tmp_path / "u2.go"])], tmp_path, "base2", base=True)
     assert out.results == {"u1::TestHuntD_1": "PASS"} and errs == {"u2": "0 tests executed"}
 
@@ -1080,12 +1033,12 @@ def test_eval_bugs_cmd_fix_uses_full_pkgs_and_fix_diff_rejects_package_failure(t
     path = "server/x/hunt_d_test.go"
     u = run._unit_key(path)
     ident = f"{u}::TestHuntD_X"
-    rkey = (u, run.record_name(ident))
+    rkey = (u, diff_mode.record_name(ident))
     write_json(hd / "diff_D.json", {ident: Verdict.DIFF})
     write_json(hd / "diff_D.examples.json", {ident: {"examples": [{"i": 0, "input": 1, "base": "same", "head": "diff"}]}})
     write_json(hd / "D" / "response.json", {"files": [{"path": path, "content": ""}]})
     fail_pkg = {"v": False}
-    monkeypatch.setattr(run, "_diff_unit_pass", lambda wt, st, t, un, td, stem, base=False: (
+    monkeypatch.setattr(diff_mode, "_diff_unit_pass", lambda wt, st, t, un, td, stem, base=False: (
         run.Outcome(results={ident: Verdict.PASS, f"{u}::{run.PACKAGE_FAILED}": Verdict.FAIL}
                     if (fail_pkg["v"] and stem == "fix2") else {ident: Verdict.PASS}),
         {rkey: {0: {"input": 1, "output": "same"}}}, {}, {}, []))
@@ -1131,47 +1084,6 @@ def test_ledger_supersedes_same_finding_across_changed_sets_and_applies_driver_g
     write_json(hgap / "driver.json", {"gaps": {"vet": "vet truncated"}})
     tier, _ = ledger._tier_and_gaps(hgap, {"mode_a_empty": 0}, 1, 1, 0, 1, 1, False, {})
     assert tier == "Partial or Unverified Coverage"
-
-
-def test_hunt_stage_v_splits_more_than_8_candidates_within_schema_limit(tmp_path, monkeypatch):
-    hdir = tmp_path / "h_v_split"
-    base_a = {f"pkg{i}::TestHuntA_{i}": Verdict.NEW_PR_BUG for i in range(10)}
-    msgs_a = {f"pkg{i}::TestHuntA_{i}": f"fail {i}" for i in range(10)}
-    write_json(hdir / "A" / "response.json", {"files": [{"path": "pkg0/hunt_a_test.go", "content": "package pkg0\n"}]})
-    write_json(hdir / "run_A.json", dict.fromkeys(base_a, Verdict.FAIL_3_OF_3))
-    write_json(hdir / "base_A.json", base_a)
-    write_json(hdir / "run_A.messages.json", msgs_a)
-    write_json(hdir / "driver.json", {"gaps": {}, "escalations": []})
-
-    dispatched: list[tuple[str, int]] = []
-    ran: list[tuple[str, str]] = []
-
-    def fake_dispatch(hd, tag, req, *, strict_schema=False, no_prompt_cache=None):
-        doc = json.loads(req.read_text())
-        user_obj = json.loads(doc["user"])
-        dispatched.append((tag, len(user_obj["candidates"])))
-        write_json(hd / tag / "response.json", {"files": [{"path": f"pkg/{tag.lower()}_test.go", "content": "package pkg\n"}]})
-        return True, None, None
-
-    def fake_script(name, *args):
-        if name == "run.py" and len(args) >= 3 and args[0] in ("run", "base"):
-            verb, _, vtag = args[:3]
-            ran.append((verb, vtag))
-            write_json(hdir / f"{verb}_{vtag}.json", {f"pkg::{vtag}": Verdict.FAIL_3_OF_3 if verb == "run" else Verdict.NEW_PR_BUG})
-            if verb == "run":
-                write_json(hdir / f"run_{vtag}.messages.json", {f"pkg::{vtag}": "diag fail"})
-        return subprocess.CompletedProcess([name, *args], 0, stdout="", stderr="")
-
-    monkeypatch.setattr(hunt, "_call_dispatch", fake_dispatch)
-    monkeypatch.setattr(hunt, "script", fake_script)
-    hunt.stage_v("1", hdir, modes=("A",))
-    assert dispatched == [("V", 8), ("V_2", 2)]
-    assert ran == [("run", "V"), ("base", "V"), ("run", "V_2"), ("base", "V_2")]
-    assert json.loads((hdir / "run_V.json").read_text()) == {
-        "V:pkg::V": Verdict.FAIL_3_OF_3, "V_2:pkg::V_2": Verdict.FAIL_3_OF_3}
-    assert json.loads((hdir / "base_V.json").read_text()) == {
-        "V:pkg::V": Verdict.NEW_PR_BUG, "V_2:pkg::V_2": Verdict.NEW_PR_BUG}
-    assert hunt.v_done(hdir, modes=("A",))
 
 
 def test_ledger_and_eval_reconcile_located_and_locationless_decisions(tmp_path, monkeypatch):
@@ -1275,47 +1187,8 @@ def test_ledger_flags_old_test_uncompilable_and_hunt_misc_round8_fixes(tmp_path,
     assert res_b.status == "budget_skipped" and res_b.retries == 1
 
 
-def test_hunt_stage_v_and_stage_vet_round8_resumption_and_chunk_validation(tmp_path, monkeypatch):
-    # 1. Mode V candidate expansion invalidates old V outputs, and dispatch:V_2 does not mark v_done True.
-    hdir = tmp_path / "h_v_inv"
-    base_a = {f"pkg{i}::TestHuntA_{i}": Verdict.NEW_PR_BUG for i in range(9)}
-    write_json(hdir / "A" / "response.json", {"files": [{"path": "pkg0/a_test.go", "content": "package pkg0\n"}]})
-    write_json(hdir / "B" / "response.json", {"files": [{"path": "pkg9/b_test.go", "content": "package pkg9\n"}]})
-    write_json(hdir / "run_A.json", dict.fromkeys(base_a, Verdict.FAIL_3_OF_3))
-    write_json(hdir / "base_A.json", base_a)
-    write_json(hdir / "run_A.messages.json", dict.fromkeys(base_a, "fail"))
-    write_json(hdir / "driver.json", {"gaps": {}, "escalations": []})
-
-    fail_v2 = True
-
-    def fake_dispatch_v(hd, tag, req, *, strict_schema=False, no_prompt_cache=None):
-        if tag == "V_2" and fail_v2:
-            hunt.set_gap(hd, "dispatch:V_2", "transient fail")
-            return False, None, None
-        hunt.set_gap(hd, f"dispatch:{tag}", None)
-        write_json(hd / tag / "response.json", {"files": [{"path": f"pkg/{tag.lower()}.go", "content": "package pkg\n"}]})
-        return True, None, None
-
-    def fake_script_v(name, *args):
-        if name == "run.py" and len(args) >= 3 and args[0] in ("run", "base"):
-            verb, _, vtag = args[:3]
-            write_json(hdir / f"{verb}_{vtag}.json", {f"pkg::{vtag}": Verdict.FAIL_3_OF_3 if verb == "run" else Verdict.NEW_PR_BUG})
-        return subprocess.CompletedProcess([name, *args], 0, stdout="", stderr="")
-
-    monkeypatch.setattr(hunt, "_call_dispatch", fake_dispatch_v)
-    monkeypatch.setattr(hunt, "script", fake_script_v)
-    hunt.stage_v("1", hdir, modes=("A",))
-    assert hunt.v_done(hdir, modes=("A",)) is False  # dispatch:V_2 must be retried on resume
-    fail_v2 = False
-    hunt.stage_v("1", hdir, modes=("A",))
-    assert hunt.v_done(hdir, modes=("A",)) is True
-    # Expanding to B adds a candidate -> v_done becomes False until rebuilt.
-    write_json(hdir / "run_B.json", {"pkg9::TestHuntB_0": Verdict.FAIL_3_OF_3})
-    write_json(hdir / "base_B.json", {"pkg9::TestHuntB_0": Verdict.NEW_PR_BUG})
-    write_json(hdir / "run_B.messages.json", {"pkg9::TestHuntB_0": "fail"})
-    assert hunt.v_done(hdir, modes=("A", "B")) is False
-
-    # 2. stage_vet ignores chunk-1 row answering a chunk-2 candidate, holding the omitted chunk-2 candidate.
+def test_hunt_stage_vet_round8_resumption_and_chunk_validation(tmp_path, monkeypatch):
+    # 1. stage_vet ignores chunk-1 row answering a chunk-2 candidate, holding the omitted chunk-2 candidate.
     hvet = tmp_path / "h_vet_chunks"
     wt_v = tmp_path / "wt_v"
     wt_v.mkdir()
@@ -1327,7 +1200,7 @@ def test_hunt_stage_v_and_stage_vet_round8_resumption_and_chunk_validation(tmp_p
     write_json(hvet / "base_A.json", base_items)
     write_json(hvet / "run_A.messages.json", dict.fromkeys(base_items, "fail"))
 
-    def fake_dispatch_vet(hd, sub, req, *, strict_schema=False, no_prompt_cache=None):
+    def fake_dispatch_vet(hd, sub, req, *, strict_schema=False, no_prompt_cache=None, dispatch_cmd=None):
         doc = json.loads(req.read_text())
         cands = json.loads(doc["user"])["candidates"]
         if sub == "vet":
@@ -1347,7 +1220,7 @@ def test_hunt_stage_v_and_stage_vet_round8_resumption_and_chunk_validation(tmp_p
     row_30 = next(r for r in vetted if r["id"] == "pkg30::TestHuntA_30")
     assert row_30["decision"] == Verdict.HELD
 
-    # 3. Resuming an interrupted --first-batch hunt without --first-batch flips all_batches=True.
+    # 2. Resuming an interrupted --first-batch hunt without --first-batch flips all_batches=True.
     h_fb = tmp_path / "h_fb"
     write_json(h_fb / "state.json", {"batch": 1, "batches": 3, "all_batches": False, "modes": ["A"]})
     hunt._sync_modes_in_state(h_fb, ("A",), first_batch=False)
@@ -1383,7 +1256,7 @@ def test_ctx_round9_jsx_testmain_raw_string_and_source_view_centering(tmp_path):
     assert "changedTarget" in view
 
 
-def test_hunt_round9_quoted_jest_paths_hunk_marker_vet_invalidation_and_partial(tmp_path, monkeypatch):
+def test_hunt_round9_quoted_jest_paths_hunk_marker_and_vet_partial(tmp_path, monkeypatch):
     # 1. _add_diff_hunk_lines ignores [patch cut: ...] marker inside hunk.
     valid: dict[str, set[int]] = {}
     hunt._add_diff_hunk_lines(
@@ -1401,7 +1274,7 @@ def test_hunt_round9_quoted_jest_paths_hunk_marker_vet_invalidation_and_partial(
     cmd = hunt.repro_cmd(h_sp, "web app/src/a test.tsx::my test")
     assert cmd == "cd 'web app' && npx jest 'src/a test.tsx' -t 'my test'"
 
-    # 3. stage_vet publishes partial chunk results while vet_done stays False until resumed; Mode V update invalidates vet_done.
+    # 3. stage_vet publishes partial chunk results while vet_done stays False until resumed.
     hvet = tmp_path / "h_vet_p"
     wt_v = tmp_path / "wt_v"
     wt_v.mkdir()
@@ -1415,7 +1288,7 @@ def test_hunt_round9_quoted_jest_paths_hunk_marker_vet_invalidation_and_partial(
 
     fail_chunk2 = True
 
-    def fake_dispatch_vet(hd, sub, req, *, strict_schema=False, no_prompt_cache=None):
+    def fake_dispatch_vet(hd, sub, req, *, strict_schema=False, no_prompt_cache=None, dispatch_cmd=None):
         cands = json.loads(json.loads(req.read_text())["user"])["candidates"]
         if sub == "vet_2" and fail_chunk2:
             hunt.set_gap(hd, "budget", "limit")
@@ -1437,16 +1310,6 @@ def test_hunt_round9_quoted_jest_paths_hunk_marker_vet_invalidation_and_partial(
     assert not (hvet / "vet.partial").is_file()
     assert len(json.loads((hvet / "vetted.json").read_text())["rows"]) == 31
     assert hunt.vet_done(hvet, modes=("A",)) is True
-
-    # Completing Mode V after initial vetting invalidates vet_done.
-    v_sha = hunt._v_cand_digest(hvet, hunt.candidates_ab(hvet, ("A",)), ("A",))
-    (hvet / "V.candidates.sha256").write_text(v_sha)
-    (hvet / "V.aggregate.sha256").write_text(v_sha)
-    for vt, _ in hunt._v_chunks(hunt.candidates_ab(hvet, ("A",))):
-        write_json(hvet / vt / "run.json", {"pkg0::TestHuntV_0": Verdict.PASS})
-    write_json(hvet / "run_V.json", {"pkg0::TestHuntV_0": Verdict.FAIL_3_OF_3})
-    write_json(hvet / "base_V.json", {"pkg0::TestHuntV_0": Verdict.NEW_PR_BUG})
-    assert hunt.vet_done(hvet, modes=("A",)) is False
 
 
 def test_ledger_locationless_held_does_not_drop_unrelated_batch_context_keep(tmp_path):
@@ -1536,7 +1399,7 @@ sys.exit(1)
     assert telemetry.summarize(h_b)["total_cost_usd"] == pytest.approx(8.1)
 
 
-def test_round10_hunt_mode_v_payload_key_citations_and_invalid_vet_stamp(tmp_path, monkeypatch):
+def test_round10_hunt_citations_and_invalid_vet_stamp(tmp_path, monkeypatch):
     # 1. _extract_valid_lines rejects unshown lines inside range "100-300" when source shows only 100-101.
     h_cit = tmp_path / "h_cit"
     req_cit = h_cit / "A" / "request.json"
@@ -1544,19 +1407,7 @@ def test_round10_hunt_mode_v_payload_key_citations_and_invalid_vet_stamp(tmp_pat
     valid = hunt._extract_valid_lines(req_cit)
     assert valid["a.go"] == {100, 101}
 
-    # 2. Mode V cache key includes head_failure + test_source payload.
-    hv = tmp_path / "h_v_pay"
-    write_json(hv / "A" / "response.json", {"files": [{"path": "pkg/a_test.go", "content": "func TestHuntA_1(){}"}]})
-    write_json(hv / "run_A.json", {"pkg::TestHuntA_1": Verdict.FAIL_3_OF_3})
-    write_json(hv / "base_A.json", {"pkg::TestHuntA_1": Verdict.NEW_PR_BUG})
-    write_json(hv / "run_A.messages.json", {"pkg::TestHuntA_1": "fail v1"})
-    write_json(hv / "run_V.json", {"pkg::TestHuntV_1": Verdict.PASS})
-    (hv / "V.candidates.sha256").write_text(hunt._v_cand_digest(hv, hunt.candidates_ab(hv, ("A",)), ("A",)))
-    assert hunt.v_done(hv, ("A",)) is True
-    write_json(hv / "run_A.messages.json", {"pkg::TestHuntA_1": "fail v2"})
-    assert hunt.v_done(hv, ("A",)) is False
-
-    # 3. Invalidating bad skeptic chunk unlinks .dispatched stamp.
+    # 2. Invalidating bad skeptic chunk unlinks .dispatched stamp.
     hvet = tmp_path / "h_bad_vet"
     (hvet / "vet").mkdir(parents=True)
     wt = tmp_path / "wt"
@@ -1568,7 +1419,7 @@ def test_round10_hunt_mode_v_payload_key_citations_and_invalid_vet_stamp(tmp_pat
     write_json(hvet / "base_A.json", {"pkg::TestHuntA_1": Verdict.NEW_PR_BUG})
     write_json(hvet / "run_A.messages.json", {"pkg::TestHuntA_1": "fail"})
 
-    def bad_vet_dispatch(hd, sub, req, *, strict_schema=False, no_prompt_cache=None):
+    def bad_vet_dispatch(hd, sub, req, *, strict_schema=False, no_prompt_cache=None, dispatch_cmd=None):
         write_json(hd / sub / "response.json", {"wrong": 1})
         dispatch.sidecar(req).write_text(dispatch.request_sha(req))
         return True, None, None
@@ -1584,14 +1435,14 @@ def test_round10_eval_unrounded_fp_and_ledger_vetted_present_false(tmp_path, mon
     path = "server/x/hunt_d_test.go"
     u = run._unit_key(path)
     ident = f"{u}::TestHuntD_X"
-    rkey = (u, run.record_name(ident))
+    rkey = (u, diff_mode.record_name(ident))
     write_json(hd / "diff_D.json", {ident: "DIFF"})
     write_json(hd / "diff_D.examples.json", {ident: {"examples": [{"i": 0, "input": 0, "base": 1, "head": 2}]}})
     write_json(hd / "D" / "response.json", {"files": [{"path": path, "content": ""}]})
     monkeypatch.setattr(run, "place", lambda *a, **k: [])
     monkeypatch.setattr(run, "unplace", lambda *a, **k: None)
     monkeypatch.setattr(run, "ensure_clean", lambda *a, **k: None)
-    monkeypatch.setattr(run, "_diff_unit_pass", lambda wt, st, t, un, td, stem, base=False: (
+    monkeypatch.setattr(diff_mode, "_diff_unit_pass", lambda wt, st, t, un, td, stem, base=False: (
         run.Outcome(results={ident: Verdict.PASS}),
         {rkey: {1: {"output": "f" if stem.startswith("fixb") else "h"}}}, {}, {}, []))
     assert eval_bugs.cmd_fix_diff(hd, {"wt_base": str(tmp_path / "b"), "targets": [{"dir": "server/x"}]}, tmp_path) == {
@@ -1730,7 +1581,7 @@ def test_round11_run_repair_decl_base_full_pkgs_and_empty_diff(tmp_path, monkeyp
     hdir_d = tmp_path / "h_diff"
     write_json(hdir_d / "D" / "response.json", {"files": []})
     write_json(hdir_d / "vetted.json", {"rows": [{"id": "x"}]})
-    out_d = run.cmd_diff(hdir_d, state, "D")
+    out_d = diff_mode.cmd_diff(hdir_d, state, "D")
     assert out_d == {} and not (hdir_d / "vetted.json").exists()
 
 
@@ -1862,7 +1713,7 @@ def test_round13_ctx_fallbacks_enclosing_sql_and_forced_batches(tmp_path, monkey
     assert st_new["forced_all_batches"] == [] and st_new["all_batches"] is False
 
 
-def test_round13_hunt_partial_v_d_only_vet_and_terminal_batch_advance(tmp_path, monkeypatch):
+def test_round13_hunt_batch_settled_with_active_gaps(tmp_path, monkeypatch):
     # 5. _batch_settled keeps any batch with active run/base/dispatch gaps current so resume can retry it.
     h_gap = tmp_path / "h_gap"
     write_json(h_gap / "state.json", {"pr": "1", "batch": 1, "batches": 2, "all_batches": True})
@@ -1874,56 +1725,6 @@ def test_round13_hunt_partial_v_d_only_vet_and_terminal_batch_advance(tmp_path, 
     (h_gap / "run_B.response.sha256").write_text(run.fingerprint([]))
     assert hunt._batch_settled(h_gap, ("B",), ()) is True
     assert hunt._gap_for_active_modes("run:B:batch_1", ("B",)) is True
-
-    # 6. stage_v records V.candidates.sha256 even on partial failure so candidate change invalidates completed chunk V
-    hv = tmp_path / "h_partial_v"
-    base_a = {f"pkg::Test{i}": "NEW_PR_BUG" for i in range(1, 11)}
-    write_json(hv / "state.json", {"pr": "1", "wt": str(tmp_path), "batches": 1})
-    write_json(hv / "base_A.json", base_a)
-    write_json(hv / "A" / "response.json", {"files": [{"path": "pkg/hunt_hunta_test.go", "content": "package pkg\n"}]})
-    write_json(hv / "run_A.messages.json", {"pkg::Test1": "fail v1"})
-
-    def fake_disp(hdir, tag, req, *, strict_schema=False, no_prompt_cache=None):
-        if tag == "V":
-            write_json(hdir / "V" / "response.json", {"files": [{"path": "pkg/hunt_huntv_test.go", "content": "package pkg\n"}]})
-            return True, dispatch.DispatchResult(status="ok"), None
-        return False, dispatch.DispatchResult(status="error"), None
-
-    monkeypatch.setattr(hunt, "dispatch_with_result", fake_disp)
-    monkeypatch.setattr(hunt, "script", lambda *a: subprocess.CompletedProcess([], 0, stdout="", stderr=""))
-    hunt.stage_v("1", hv, ("A",))
-    assert (hv / "V.candidates.sha256").is_file()
-    assert (hv / "V" / "response.json").is_file()
-    assert hunt.v_done(hv, ("A",)) is False
-    write_json(hv / "run_A.messages.json", {"pkg::Test1": "fail v2"})
-    dispatched_v: list[str] = []
-
-    def fake_disp2(hdir, tag, req, *, strict_schema=False, no_prompt_cache=None):
-        dispatched_v.append(tag)
-        write_json(hdir / tag / "response.json", {"files": [{"path": "pkg/hunt_huntv_test.go", "content": "package pkg\n"}]})
-        return True, dispatch.DispatchResult(status="ok"), None
-
-    monkeypatch.setattr(hunt, "dispatch_with_result", fake_disp2)
-    hunt.stage_v("1", hv, ("A",))
-    assert dispatched_v == ["V", "V_2"]
-
-    # 7. vet_done checks D-only examples + test_source via vet.v_inputs.sha256
-    hd = tmp_path / "h_d_vet"
-    write_json(hd / "state.json", {"pr": "1", "wt": str(tmp_path), "batches": 1})
-    write_json(hd / "ctx.json", {"pr": {"title": "t", "description": "d"}, "diff_production_code": "diff", "callers": []})
-    write_json(hd / "diff_D.json", {"pkg::TestHuntD_X": "DIFF"})
-    write_json(hd / "diff_D.examples.json", {"pkg::TestHuntD_X": {"examples": [{"k": 1, "head": "a", "base": "b"}]}})
-    write_json(hd / "D" / "response.json", {"files": [{"path": "pkg/hunt_huntd_test.go", "content": "package pkg\n"}]})
-
-    def fake_vet(hdir, tag, req, *, strict_schema=False, no_prompt_cache=None):
-        write_json(hdir / tag / "response.json", {"rows": [vetted_row(id="pkg::TestHuntD_X", source="D", decision="KEEP")]})
-        return True, dispatch.DispatchResult(status="ok"), None
-
-    monkeypatch.setattr(hunt, "dispatch_with_result", fake_vet)
-    hunt.stage_vet(hd, ("D",))
-    assert hunt.vet_done(hd, ("D",)) is True
-    write_json(hd / "diff_D.examples.json", {"pkg::TestHuntD_X": {"examples": [{"k": 1, "head": "CHANGED", "base": "b"}]}})
-    assert hunt.vet_done(hd, ("D",)) is False
 
 
 def test_round14_ledger_a2_invalid_drop_and_pr_server_profile(tmp_path, monkeypatch):
@@ -2114,47 +1915,7 @@ def test_round17_hunt_and_eval_fixes(tmp_path, monkeypatch):
     assert not (h_stale / "vet.v_inputs.sha256").exists()
     assert (h_stale / "vet.partial").is_file()
 
-    # 3. chunk 1 failure + chunk 2 success in multi-chunk stage_v keeps v_done False (aggregate run_V.json cannot forge chunk V)
-    h_mv = tmp_path / "h_mv"
-    base_a = {f"pkg::Test{i}": "NEW_PR_BUG" for i in range(1, 11)}
-    write_json(h_mv / "state.json", {"pr": "1", "wt": str(tmp_path), "batches": 1})
-    write_json(h_mv / "base_A.json", base_a)
-    write_json(h_mv / "A" / "response.json", {"files": [{"path": "pkg/hunt_hunta_test.go", "content": "package pkg\n"}]})
-    write_json(h_mv / "run_A.messages.json", dict.fromkeys(base_a, "fail"))
-
-    def disp_v2_only(hdir, tag, req, *, strict_schema=False, no_prompt_cache=None):
-        if tag == "V":
-            hunt.set_gap(hdir, "dispatch:V", "transient")
-            return False, None, None
-        hunt.set_gap(hdir, f"dispatch:{tag}", None)
-        write_json(hdir / tag / "response.json", {"files": [{"path": f"pkg/{tag.lower()}.go", "content": "package pkg\n"}]})
-        return True, None, None
-
-    def script_v(name, *args):
-        if name == "run.py" and len(args) >= 3 and args[0] in ("run", "base"):
-            verb, _, vtag = args[:3]
-            write_json(h_mv / f"{verb}_{vtag}.json", {f"pkg::{vtag}": Verdict.FAIL_3_OF_3 if verb == "run" else Verdict.NEW_PR_BUG})
-        return subprocess.CompletedProcess([name, *args], 0, stdout="", stderr="")
-
-    monkeypatch.setattr(hunt, "_call_dispatch", disp_v2_only)
-    monkeypatch.setattr(hunt, "script", script_v)
-    hunt.stage_v("1", h_mv, ("A",))
-    assert (h_mv / "run_V.json").is_file()
-    assert not (h_mv / "V" / "run.json").is_file()
-    assert hunt.v_done(h_mv, ("A",)) is False
-
-    # 4. _vet_inputs attaches empty diagnostic_v_results when v_ready is False (stale Mode V outputs from earlier mode)
-    h_vr = tmp_path / "h_vr"
-    write_json(h_vr / "state.json", {"pr": "1", "wt": str(tmp_path), "batches": 1})
-    write_json(h_vr / "run_B.json", {"pkg::TB": "FAIL_3_OF_3"})
-    write_json(h_vr / "base_B.json", {"pkg::TB": "NEW_API"})
-    write_json(h_vr / "B" / "response.json", {"files": [{"path": "pkg/hunt_huntb_test.go", "content": "package pkg\n"}]})
-    write_json(h_vr / "run_V.json", {"stale::TV": "FAIL_3_OF_3"})
-    write_json(h_vr / "base_V.json", {"stale::TV": "NEW_PR_BUG"})
-    items, _, v_ready = hunt._vet_inputs(h_vr, ("B",), hunt.candidates_all(h_vr, ("B",)))
-    assert v_ready is False and items[0]["diagnostic_v_results"] == {"run_V": {}, "base_V": {}}
-
-    # 5. eval_bugs.fix_descends: exit 1 -> False, exit >1 -> raises InfraError
+    # 3. eval_bugs.fix_descends: exit 1 -> False, exit >1 -> raises InfraError
     monkeypatch.setattr(eval_bugs, "sh", lambda *a, **k: subprocess.CompletedProcess([], 1, "", ""))
     assert eval_bugs.fix_descends(tmp_path, "a", "b") is False
     monkeypatch.setattr(eval_bugs, "sh", lambda *a, **k: subprocess.CompletedProcess([], 128, "", "bad object"))
@@ -2178,7 +1939,7 @@ def test_round17_hunt_and_eval_fixes(tmp_path, monkeypatch):
     st_fd = {"wt": prep["wt"], "wt_base": prep["wt_base"], "targets": [{"dir": "pkg", "kind": "go"}]}
     pkg_status = {"v": Verdict.PASS}
     monkeypatch.setattr(
-        eval_bugs.run, "_diff_unit_pass",
+        eval_bugs.diff_mode, "_diff_unit_pass",
         lambda *a, **k: (
             eval_bugs.run.Outcome(results={"pkg::TestHuntD_X": Verdict.PASS}, packages={"pkg": pkg_status["v"]}),
             {("pkg", "HuntD_X"): {0: {"input": 1, "output": 2}}}, {}, {}, [],
@@ -2277,28 +2038,6 @@ def test_round18_hunt_fixes(tmp_path, monkeypatch):
     assert hunt._requests_done(hr, ("R",)) is True
     assert hunt.dispatched(hr, ("R",)) is True
 
-    # 3. Multi-chunk v_done requires run_V.json / base_V.json once any chunk result exists, and stage_v rebuilds them.
-    hmv = tmp_path / "hmv"
-    base_a = {f"pkg::Test{i}": "NEW_PR_BUG" for i in range(1, 11)}
-    write_json(hmv / "state.json", {"pr": "1", "wt": str(tmp_path), "batches": 1})
-    write_json(hmv / "base_A.json", base_a)
-    write_json(hmv / "A" / "response.json", {"files": [{"path": "pkg/a_test.go", "content": "package pkg\n"}]})
-    write_json(hmv / "run_A.messages.json", dict.fromkeys(base_a, "fail"))
-    cands = hunt.candidates_ab(hmv, ("A",))
-    (hmv / "V.candidates.sha256").write_text(hunt._v_cand_digest(hmv, cands, ("A",)))
-    for vt, _ in hunt._v_chunks(cands):
-        write_json(hmv / vt / "response.json", {"files": [{"path": f"pkg/{vt.lower()}.go", "content": "package pkg\n"}]})
-        write_json(hmv / vt / "run.json", {f"pkg::{vt}": Verdict.FAIL_3_OF_3})
-        write_json(hmv / vt / "base.json", {f"pkg::{vt}": Verdict.NEW_PR_BUG})
-    assert hunt.v_done(hmv, ("A",)) is False
-    write_json(hmv / "run_V.json", {"pkg::V": Verdict.FAIL_3_OF_3})
-    assert hunt.v_done(hmv, ("A",)) is False  # base_V.json still missing
-    (hmv / "run_V.json").unlink()
-    monkeypatch.setattr(hunt, "_call_dispatch", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not redispatch")))
-    hunt.stage_v("1", hmv, ("A",))
-    assert (hmv / "run_V.json").is_file() and (hmv / "base_V.json").is_file()
-    assert hunt.v_done(hmv, ("A",)) is True
-
 
 def test_round18_eval_bugs_fixes(tmp_path, monkeypatch):
     # 4. pr_ci_fp_rate gate fails in scorecard and diff_scorecards when controls exist but all have pr_error.
@@ -2365,7 +2104,7 @@ def test_round18_eval_bugs_fixes(tmp_path, monkeypatch):
     monkeypatch.setattr(eval_bugs.run, "unplace", lambda *_a: None)
     fix_in = {"v": "orig"}
     monkeypatch.setattr(
-        eval_bugs.run, "_diff_unit_pass",
+        eval_bugs.diff_mode, "_diff_unit_pass",
         lambda _wt, _st, _t, _u, _td, stem, **_k: (
             ok_out,
             {rkey: {0: {"input": "orig" if stem.startswith("fixbase") else fix_in["v"], "output": 2}}},
@@ -2514,8 +2253,8 @@ def test_round19_run_eval_and_verify_ui_fixes(tmp_path, monkeypatch):
         recs = {("pkg", "HuntD_X"): {0: {"input": 1, "output": 1 if not base else 0}}}
         return o, recs, {}, {}, []
 
-    monkeypatch.setattr(run, "_diff_unit_pass", fake_diff_pass)
-    dv = run.cmd_diff(h_df, {"wt": str(wt_c), "wt_base": str(wt_c), "targets": [{"dir": "pkg", "lang": "go"}]})
+    monkeypatch.setattr(diff_mode, "_diff_unit_pass", fake_diff_pass)
+    dv = diff_mode.cmd_diff(h_df, {"wt": str(wt_c), "wt_base": str(wt_c), "targets": [{"dir": "pkg", "lang": "go"}]})
     assert dv == {"pkg::TestHuntD_X": Verdict.BASE_FAILED}
 
     # 6-8. eval_bugs.cmd_fix_diff: unit isolation on InfraError, extra record removal -> STRONG, base output mismatch -> FIX_NOT_RUN
@@ -2525,7 +2264,7 @@ def test_round19_run_eval_and_verify_ui_fixes(tmp_path, monkeypatch):
     h_iso = tmp_path / "h_iso"
     write_json(h_iso / "diff_D.json", {"u1::TestHuntD_1": Verdict.DIFF, "u2::TestHuntD_2": Verdict.DIFF})
     write_json(h_iso / "diff_D.examples.json", {
-        "u1::TestHuntD_1": {"examples": [{"i": 1, "input": "k", "base": run.NO_RECORD, "head": "extra"}]},
+        "u1::TestHuntD_1": {"examples": [{"i": 1, "input": "k", "base": diff_mode.NO_RECORD, "head": "extra"}]},
         "u2::TestHuntD_2": {"examples": [{"i": 0, "input": "x", "base": 0, "head": 1}]},
     })
     write_json(h_iso / "D" / "response.json", {"files": [
@@ -2540,7 +2279,7 @@ def test_round19_run_eval_and_verify_ui_fixes(tmp_path, monkeypatch):
         o = run.Outcome(results={f"{uk}::TestHuntD_{'1' if uk == 'u1' else '2'}": Verdict.PASS}, packages={uk: Verdict.PASS})
         return o, {(uk, f"HuntD_{'1' if uk == 'u1' else '2'}"): {0: {"input": "ok", "output": 1}}}, {}, {}, []
 
-    monkeypatch.setattr(eval_bugs.run, "_diff_unit_pass", fake_diff_pass if False else fake_iso)
+    monkeypatch.setattr(eval_bugs.diff_mode, "_diff_unit_pass", fake_diff_pass if False else fake_iso)
     res_iso = eval_bugs.cmd_fix_diff(h_iso, {"wt_base": str(wt_c), "targets": [{"dir": "u1"}, {"dir": "u2"}]}, wt_c)
     assert res_iso == {"u1::TestHuntD_1": Verdict.STRONG, "u2::TestHuntD_2": Verdict.FIX_NOT_RUN}
 
@@ -2550,7 +2289,7 @@ def test_round19_run_eval_and_verify_ui_fixes(tmp_path, monkeypatch):
     write_json(h_bm / "diff_D.examples.json", {"u1::TestHuntD_1": {"examples": [{"i": 0, "input": "x", "base": 0, "head": 1}]}})
     write_json(h_bm / "D" / "response.json", {"files": [{"path": "u1/hunt_huntd_test.go", "content": "package u1\n"}]})
     monkeypatch.setattr(
-        eval_bugs.run, "_diff_unit_pass",
+        eval_bugs.diff_mode, "_diff_unit_pass",
         lambda *_a, **_k: (run.Outcome(results={"u1::TestHuntD_1": Verdict.PASS}, packages={"u1": Verdict.PASS}),
                            {("u1", "HuntD_1"): {0: {"input": "x", "output": 1}}}, {}, {}, []),
     )
@@ -2681,30 +2420,6 @@ print(json.dumps({"total_cost_usd": 0.4, "usage": {"input_tokens": 10, "output_t
     assert summ2["total_cost_usd"] == pytest.approx(0.4)
     assert summ2["by_stage"]["dispatch_attempt"]["failures"] == 0
 
-    # 4. hunt.py: chunked v_done requires V.aggregate.sha256 (first chunk writing run_V.json cannot fool v_done)
-    hmv = tmp_path / "hmv_agg"
-    base_a = {f"pkg::Test{i}": "NEW_PR_BUG" for i in range(1, 11)}
-    write_json(hmv / "state.json", {"pr": "1", "wt": str(tmp_path), "batches": 1})
-    write_json(hmv / "base_A.json", base_a)
-    write_json(hmv / "A" / "response.json", {"files": [{"path": "pkg/a_test.go", "content": "package pkg\n"}]})
-    write_json(hmv / "run_A.messages.json", dict.fromkeys(base_a, "fail"))
-    cands = hunt.candidates_ab(hmv, ("A",))
-    (hmv / "V.candidates.sha256").write_text(hunt._v_cand_digest(hmv, cands, ("A",)))
-    for vt, _ in hunt._v_chunks(cands):
-        write_json(hmv / vt / "response.json", {"files": [{"path": f"pkg/{vt.lower()}.go", "content": "package pkg\n"}]})
-        write_json(hmv / vt / "run.json", {f"pkg::{vt}": Verdict.PASS})
-    write_json(hmv / "run_V.json", {"pkg::V": Verdict.PASS})  # written by chunk 1 before merge!
-    assert hunt.v_done(hmv, ("A",)) is False
-
-    # 5. hunt.py + run.py: Mode D repro_cmd uses `run.py diff <pr> D --only <ident>` and executes differential check
-    hd_r = tmp_path / "hd_r"
-    write_json(hd_r / "state.json", {"pr": "42"})
-    write_json(hd_r / "diff_D.json", {"pkg::TestHuntD_X": Verdict.DIFF})
-    write_json(hd_r / "diff_D.examples.json", {"pkg::TestHuntD_X": {"examples": []}})
-    write_json(hd_r / "D" / "response.json", {"files": [{"path": "pkg/d_test.go", "content": "package pkg\n"}]})
-    items_d, _, _ = hunt._vet_inputs(hd_r, ("D",), hunt.candidates_all(hd_r, ("D",)))
-    assert " diff 42 D --only pkg::TestHuntD_X" in items_d[0]["repro_cmd"]
-
     # 6. run.py: Go compile diagnostic containing "is not a function" does not match MISSING_ON_BASE fallback
     hr_go = tmp_path / "hr_go"
     wt_g = tmp_path / "wt_g"
@@ -2760,7 +2475,7 @@ print(json.dumps({"total_cost_usd": 0.4, "usage": {"input_tokens": 10, "output_t
         recs = {("pkg", "HuntD_X"): {1: {"input": "y", "output": 2}} if not stem.startswith("fixbase") else {0: {"input": "x", "output": 0}, 1: {"input": "y", "output": 2}}}
         return o, recs, {}, {}, []
 
-    monkeypatch.setattr(eval_bugs.run, "_diff_unit_pass", fake_mb_only)
+    monkeypatch.setattr(eval_bugs.diff_mode, "_diff_unit_pass", fake_mb_only)
     assert eval_bugs.cmd_fix_diff(h_mb, {"wt_base": str(wt_g), "targets": [{"dir": "pkg"}]}, wt_g) == {"pkg::TestHuntD_X": Verdict.STRICTLY_WEAK}
 
     # 9. verify_ui.mjs: non-transport DOM failures & API timeout probing
@@ -2823,16 +2538,16 @@ print(json.dumps({"total_cost_usd": 0.1}))
     assert r_regen.status == "ok" and json.loads(resp_s.read_text()) == {"files": []}
     assert dispatch.dispatch(req_s, cmd="false", hdir=hd, tag="A", strict_schema=True).status == "skipped"
 
-    # 2. hunt.py: answered Mode V request succeeds even when over_budget is True
+    # 2. hunt.py: answered Mode A request succeeds even when over_budget is True
     hv = tmp_path / "hv_bud"
     monkeypatch.setenv("HUNT_BUDGET_USD", "1.0")
     telemetry.record(hv, "dispatch", tag="A", cost_usd=1.5)
-    req_v = hv / "V" / "request.json"
-    resp_v = hv / "V" / "response.json"
+    req_v = hv / "A" / "request.json"
+    resp_v = hv / "A" / "response.json"
     write_json(req_v, {"tier": "sonnet", "system": "s", "user": "{}", "schema": {"type": "object"}, "response_path": str(resp_v)})
     write_json(resp_v, {"files": [], "tests": []})
     dispatch.sidecar(req_v).write_text(dispatch.request_sha(req_v))
-    ok_v, res_v, _ = hunt.dispatch_with_result(hv, "V", req_v, strict_schema=True)
+    ok_v, res_v, _ = hunt.dispatch_with_result(hv, "A", req_v, strict_schema=True)
     assert ok_v is True and res_v is not None and res_v.status == "skipped"
     monkeypatch.delenv("HUNT_BUDGET_USD", raising=False)
 
@@ -2846,7 +2561,7 @@ print(json.dumps({"total_cost_usd": 0.1}))
     assert hunt.dispatched(he, ("B",)) is False
     seen_tags: list[str] = []
 
-    def fake_call_disp(hdir, tag, req, *, strict_schema=False, no_prompt_cache=None):
+    def fake_call_disp(hdir, tag, req, *, strict_schema=False, no_prompt_cache=None, dispatch_cmd=None):
         seen_tags.append(tag)
         if req.name == "request.opus.json":
             rp = Path(json.loads(req.read_text())["response_path"])
@@ -2932,7 +2647,7 @@ print(json.dumps({"total_cost_usd": 0.1}))
         bad_uf.write_bytes(b'{"test":"HuntD_X","i":0,"input":"\xff","output":1}\n'),
         run.Outcome(results={"pkg::TestHuntD_X": Verdict.PASS}),
     )[1] and (run.Outcome(results={"pkg::TestHuntD_X": Verdict.PASS}), {}))
-    _, recs_u, _, _, raw_u = run._diff_unit_pass(wt_fc, {"targets": []}, "D", [("pkg", [])], tmp_path, "base", base=True)
+    _, recs_u, _, _, raw_u = diff_mode._diff_unit_pass(wt_fc, {"targets": []}, "D", [("pkg", [])], tmp_path, "base", base=True)
     assert recs_u[("pkg", "HuntD_X")][0]["output"] == 1 and len(raw_u) == 1
 
     seen_only: list[str | None] = []
@@ -2942,8 +2657,8 @@ print(json.dumps({"total_cost_usd": 0.1}))
         seen_only.append(only)
         return run.Outcome(results={"pkg::TestHuntD_X": Verdict.PASS}), {("pkg", "HuntD_X"): {0: {"input": 1, "output": 0}}}, {}, {}, []
 
-    monkeypatch.setattr(run, "_diff_unit_pass", fake_base2)
-    run._confirm_diff_on_base(
+    monkeypatch.setattr(diff_mode, "_diff_unit_pass", fake_base2)
+    diff_mode._confirm_diff_on_base(
         wt_fc, {"targets": []}, "D", {"pkg": []}, {"pkg"},
         [("pkg::TestHuntD_X", "pkg", ("pkg", "HuntD_X"), {0: {"input": 1, "output": 1}}, {0}, {0: {"input": 1, "output": 0}}, {0})],
         {"pkg::TestHuntD_X": Verdict.DIFF}, {"pkg::TestHuntD_X": {"differing": 1, "compared": 1, "examples": []}},
@@ -2999,14 +2714,14 @@ def test_round22_rework_fixes(tmp_path, monkeypatch):
             o = run.Outcome(results={"pkg::TestHuntD_X": Verdict.PASS, f"pkg::{run.PACKAGE_FAILED}": Verdict.FAIL}) if not base else run.Outcome(results={"pkg::TestHuntD_X": Verdict.PASS})
             return o, {("pkg", "HuntD_X"): {0: {"input": 1, "output": 0 if base else 1}}}, {}, {}, []
 
-        mp.setattr(run, "_diff_unit_pass", fake_head_pkg_fail)
-        assert run.cmd_diff(hd, {"wt": str(wt_d), "wt_base": str(wt_d), "targets": [{"dir": "pkg"}]})["pkg::TestHuntD_X"] == Verdict.RECORDER_FAILED
+        mp.setattr(diff_mode, "_diff_unit_pass", fake_head_pkg_fail)
+        assert diff_mode.cmd_diff(hd, {"wt": str(wt_d), "wt_base": str(wt_d), "targets": [{"dir": "pkg"}]})["pkg::TestHuntD_X"] == Verdict.RECORDER_FAILED
         assert not (hd / "verdict.json").exists() and not (hd / "hunt_done.json").exists()
 
         write_json(hd / "verdict.json", {"vetted_present": True, "keep": [], "held": []})
-        mp.setattr(run, "_diff_unit_pass", lambda *_a, **_k: (_ for _ in ()).throw(run.CompileError("bad")))
+        mp.setattr(diff_mode, "_diff_unit_pass", lambda *_a, **_k: (_ for _ in ()).throw(run.CompileError("bad")))
         with pytest.raises(run.CompileError):
-            run.cmd_diff(hd, {"wt": str(wt_d), "wt_base": str(wt_d), "targets": [{"dir": "pkg"}]})
+            diff_mode.cmd_diff(hd, {"wt": str(wt_d), "wt_base": str(wt_d), "targets": [{"dir": "pkg"}]})
         assert not (hd / "verdict.json").exists()
 
     # 5-6. run.py: fixed UUID assertions preserved; function-local var excluded from _has_go_decl
@@ -3059,27 +2774,6 @@ print(json.dumps({"total_cost_usd": 0.05}))
     dispatch.sidecar(req_ba).write_text(dispatch.request_sha(req_ba))
     assert hunt.dispatched(h_bad_ans, ("A",)) is False
 
-    # 10. hunt.py: chunked Mode V qualifies identical diagnostic names per chunk in _vet_inputs
-    h_vc = tmp_path / "h_vc"
-    write_json(h_vc / "state.json", {"pr": "1", "wt": str(tmp_path), "batches": 1})
-    base_vc = {f"pkg::TestC_{i}": Verdict.NEW_PR_BUG for i in range(1, 10)}
-    write_json(h_vc / "base_A.json", base_vc)
-    write_json(h_vc / "A" / "response.json", {"files": [{"path": "pkg/a_test.go", "content": "package pkg\n"}]})
-    write_json(h_vc / "run_A.messages.json", dict.fromkeys(base_vc, "fail"))
-    c_vc = hunt.candidates_ab(h_vc, ("A",))
-    v_sha_vc = hunt._v_cand_digest(h_vc, c_vc, ("A",))
-    (h_vc / "V.candidates.sha256").write_text(v_sha_vc)
-    (h_vc / "V.aggregate.sha256").write_text(v_sha_vc)
-    for vt in ("V", "V_2"):
-        write_json(h_vc / vt / "response.json", {"files": [{"path": f"pkg/{vt.lower()}.go", "content": "package pkg\n"}]})
-        write_json(h_vc / vt / "run.json", {"pkg::TestHuntV_Same": Verdict.FAIL_3_OF_3 if vt == "V" else Verdict.PASS})
-    write_json(h_vc / "V" / "base.json", {"pkg::TestHuntV_Same": Verdict.NEW_PR_BUG})
-    write_json(h_vc / "run_V.json", {"V:pkg::TestHuntV_Same": Verdict.FAIL_3_OF_3, "V_2:pkg::TestHuntV_Same": Verdict.PASS})
-    write_json(h_vc / "base_V.json", {"V:pkg::TestHuntV_Same": Verdict.NEW_PR_BUG})
-    items_vc, _, _ = hunt._vet_inputs(h_vc, ("A",), c_vc)
-    assert items_vc[0]["diagnostic_v_results"]["base_V"] == {"V:pkg::TestHuntV_Same": Verdict.NEW_PR_BUG}
-    assert items_vc[8]["diagnostic_v_results"]["run_V"] == {"V_2:pkg::TestHuntV_Same": Verdict.PASS}
-
     # 11. run.py repro restores generated Go file, runs selected test, and cleans up
     h_rp = tmp_path / "h_rp"
     wt_rp = tmp_path / "wt_rp"
@@ -3099,12 +2793,12 @@ print(json.dumps({"total_cost_usd": 0.05}))
     monkeypatch.setenv("GITHUB_TOKEN", "secret-tok")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-secret")
     monkeypatch.setenv("HUNT_SCRATCH", "/tmp/s")
-    env_r = hunt._isolated_script_env("run.py")
-    assert env_r is not None and "GITHUB_TOKEN" not in env_r and "ANTHROPIC_API_KEY" not in env_r and env_r["HUNT_SCRATCH"] == "/tmp/s"
-    assert hunt._isolated_script_env("prepare.py") is None
+    env_r = sanitized_env()
+    assert "GITHUB_TOKEN" not in env_r and "ANTHROPIC_API_KEY" not in env_r and env_r["HUNT_SCRATCH"] == "/tmp/s"
     monkeypatch.delenv("HUNT_TEST_SANDBOX_CMD", raising=False)
     monkeypatch.delenv("HUNT_ISOLATED_SANDBOX", raising=False)
     monkeypatch.delenv("HUNT_ALLOW_UNSANDBOXED", raising=False)
+    monkeypatch.setattr(hunt.hunt_common, "docker_usable", lambda: False)
     with pytest.raises(InfraError, match="isolation boundary"):
         hunt._require_pr_isolation("40364")
     monkeypatch.setenv("HUNT_ISOLATED_SANDBOX", "1")
@@ -3206,41 +2900,13 @@ def test_round23_rework_fixes(tmp_path, monkeypatch):
     assert hunt.dispatched(h_op, ("B",)) is True
     assert hunt._has_accepted_response(h_op, "B") is True
 
-    # Mode V resume promotion
-    hv_op = tmp_path / "hv_op"
-    write_json(hv_op / "state.json", {"pr": "1", "wt": str(tmp_path), "batches": 1})
-    write_json(hv_op / "base_A.json", {"p::TestA": Verdict.NEW_PR_BUG})
-    write_json(hv_op / "A" / "response.json", {"files": [{"path": "p/a_test.go", "content": "package p\n"}]})
-    write_json(hv_op / "run_A.messages.json", {"p::TestA": "fail"})
-    v_op_resp = hv_op / "V" / "response.opus.json"
-    v_op_req = build_requests.write_request(hv_op / "V" / "request.opus.json", "sys", {"x": 1},
-                                            build_requests.HUNTER_SCHEMA, v_op_resp, tier="opus")
-    write_json(v_op_resp, {"files": [{"path": "p/v_test.go", "content": "package p\n"}], "tests": []})
-    dispatch.sidecar(v_op_req).write_text(dispatch.request_sha(v_op_req))
-    monkeypatch.setattr(hunt, "script", lambda *a: subprocess.CompletedProcess([], 0, stdout="", stderr=""))
-    hunt.stage_v("1", hv_op, modes=("A",))
-    assert json.loads((hv_op / "V" / "response.json").read_text())["files"][0]["path"] == "p/v_test.go"
-
-    # 2. hunt.py: unaccepted/timed-out response or stale response after changed request is rejected by run_tag & run_diff
+    # 2. hunt.py: unaccepted/timed-out response or stale response after changed request is rejected by run_tag
     h_un = tmp_path / "h_un"
     build_requests.write(h_un, "B", "sys", {"x": 1}, build_requests.HUNTER_SCHEMA)
     write_json(h_un / "B" / "response.json", {"files": [{"path": "p/b_test.go", "content": "package p\n"}]})
     monkeypatch.setattr(hunt, "_run_with_repair", lambda *_a, **_k: pytest.fail("must not run unaccepted response"))
     hunt.run_tag("1", h_un, "B")
     assert "run:B" in json.loads((h_un / "driver.json").read_text())["gaps"]
-
-    h_stale = tmp_path / "h_stale_d"
-    req_d1 = build_requests.write(h_stale, "D", "sys", {"v": 1}, build_requests.HUNTER_SCHEMA)
-    write_json(h_stale / "D" / "response.json", {"files": []})
-    hunt._record_accepted_response(h_stale, "D", req_d1)
-    write_json(h_stale / "diff_D.json", {})
-    write_json(h_stale / "diff_D.examples.json", {})
-    (h_stale / "diff_D.response.sha256").write_text(run.fingerprint([]))
-    assert hunt._run_committed(h_stale, "D") is True
-    build_requests.write(h_stale, "D", "sys", {"v": 2}, build_requests.HUNTER_SCHEMA)
-    assert hunt._run_committed(h_stale, "D") is False
-    hunt.run_diff("1", h_stale)
-    assert "run:D" in json.loads((h_stale / "driver.json").read_text())["gaps"]
 
     # 3. ledger.py: invalid row in later batch does not supersede valid archived KEEP
     h_inv = tmp_path / "h_inv"
@@ -3542,14 +3208,14 @@ def test_round24_coderabbit_fixes(tmp_path, monkeypatch):
     # 12. eval_bugs.py: cmd_fix_diff requires fresh base/fix records from all four executions even with <no record> example
     h_nr = tmp_path / "h_nr"
     write_json(h_nr / "diff_D.json", {"pkg::TestHuntD_X": Verdict.DIFF})
-    write_json(h_nr / "diff_D.examples.json", {"pkg::TestHuntD_X": {"examples": [{"i": 3, "input": 3, "base": run.NO_RECORD, "head": 9}]}})
+    write_json(h_nr / "diff_D.examples.json", {"pkg::TestHuntD_X": {"examples": [{"i": 3, "input": 3, "base": diff_mode.NO_RECORD, "head": 9}]}})
     write_json(h_nr / "D" / "response.json", {"files": [{"path": "pkg/hunt_d_test.go", "content": ""}]})
     omit_stem: dict[str, str | None] = {"v": None}
     with monkeypatch.context() as mp:
         mp.setattr(run, "ensure_clean", lambda *_a: None)
         mp.setattr(run, "place", lambda *_a: [])
         mp.setattr(run, "unplace", lambda *_a: None)
-        mp.setattr(run, "_diff_unit_pass", lambda _w, _s, _t, _u, _td, stem, **_k: (
+        mp.setattr(diff_mode, "_diff_unit_pass", lambda _w, _s, _t, _u, _td, stem, **_k: (
             run.Outcome(results={"pkg::TestHuntD_X": Verdict.PASS}, packages={"pkg": Verdict.PASS}),
             {} if stem == omit_stem["v"] else {("pkg", "HuntD_X"): {0: {"input": 0, "output": "ok"}}},
             {}, {}, [],
@@ -3602,18 +3268,7 @@ def test_round24_coderabbit_fixes(tmp_path, monkeypatch):
     write_json(h_oc / "D" / "response.json", {"files": [{"path": "pkg/hunt_d_test.go", "content": "package pkg\n"}]})
     (h_oc / "compile_D.log").write_text("ORIGINAL_LOG")
     with monkeypatch.context() as mp:
-        mp.setattr(run, "hunt_dir", lambda _pr: h_oc)
-        mp.setattr(run, "cmd_diff", lambda *_a, **_k: (_ for _ in ()).throw(run.CompileError("ONLY_ERR")))
-        assert run.main(["run.py", "diff", "1", "D", "--only", "pkg::TestHuntD_X"]) == 3
+        mp.setattr(diff_mode, "hunt_dir", lambda _pr: h_oc)
+        mp.setattr(diff_mode, "cmd_diff", lambda *_a, **_k: (_ for _ in ()).throw(run.CompileError("ONLY_ERR")))
+        assert diff_mode.main(["diff_mode.py", "run", "1", "--only", "pkg::TestHuntD_X"]) == 3
     assert (h_oc / "compile_D.log").read_text() == "ORIGINAL_LOG"
-
-
-
-
-
-
-
-
-
-
-

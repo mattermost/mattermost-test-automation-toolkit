@@ -32,6 +32,7 @@ from hunt_common import (
     read_state,
     sh,
     under,
+    wrap_untrusted,
     write_json,
 )
 from run import PACKAGE_FAILED, fingerprint
@@ -343,11 +344,17 @@ def review_targets(wt: Path, files: list[str], extra_paths: list[str] | None = N
         if not dpath.is_dir():
             continue
         seen.add((d, lang))
-        sample = None
+        sample: Path | None = None
         if lang == "go":
             # Prefer a non-test Go file in `d` for package name (a *_test.go file might use package foo_test).
             prod = sorted(p for p in dpath.glob("*.go") if not p.name.endswith("_test.go") and not p.name.startswith("hunt_"))
-            sample = prod[0] if prod else (wt / f if (wt / f).is_file() else next(iter(sorted(dpath.glob("*.go"))), None))
+            if prod:
+                sample = prod[0]
+            elif (wt / f).is_file():
+                sample = wt / f
+            else:
+                go_files = sorted(dpath.glob("*.go"))
+                sample = go_files[0] if go_files else None
         out.append(ctx_mod.target_entry(d, lang, "r", sample))
     return out
 
@@ -384,7 +391,7 @@ def build_review_context(pr: str, hdir: Path, state: dict[str, Any], ctx_data: d
             for stale in (
                 hdir / "R" / "response.json", hdir / "R" / "request.json",
                 hdir / "R" / "request.repair.json", hdir / "R" / "request.retry.json",
-                hdir / "run_R.json", hdir / "run_R.response.sha256",
+                hdir / "run_R.json", hdir / "run_R.counts.json", hdir / "run_R.response.sha256",
                 hdir / "base_R.json", hdir / "base_R.response.sha256",
                 hdir / "compile_R.log", hdir / "review_verdicts.json",
             ):
@@ -400,13 +407,28 @@ def build_review_context(pr: str, hdir: Path, state: dict[str, Any], ctx_data: d
         patches[f] = "\n".join(p.splitlines()[:900])
         if p:
             syms |= ctx_mod.changed_symbols(p, ctx_mod.lang_of(f))
+    raw_pr = ctx_data.get("pr")
+    pr_dict = raw_pr if isinstance(raw_pr, dict) else {"number": int(pr) if str(pr).isdigit() else 0, "title": "", "description": ""}
+    pr_payload = {
+        **pr_dict,
+        "title": wrap_untrusted(str(pr_dict.get("title") or ""), "pr_title"),
+        "description": wrap_untrusted(str(pr_dict.get("description") or ""), "pr_description"),
+    }
+    wrapped_threads: list[dict[str, Any]] = []
+    for t in included:
+        entry = {k: t[k] for k in ("id", "path", "line", "is_resolved", "is_outdated", "triage", "severity",
+                                   "title", "body", "replies", "url")}
+        entry["title"] = wrap_untrusted(str(entry.get("title") or ""), "review_thread_title")
+        entry["body"] = wrap_untrusted(str(entry.get("body") or ""), "review_thread_body")
+        entry["replies"] = [
+            {**r, "body": wrap_untrusted(str(r.get("body") or ""), "review_thread_reply")}
+            if isinstance(r, dict) else r
+            for r in (entry.get("replies") or [])
+        ]
+        wrapped_threads.append(entry)
     user: dict[str, Any] = {
-        "pr": ctx_data.get("pr", {"number": int(pr) if str(pr).isdigit() else 0, "title": "", "description": ""}),
-        "review_threads": [
-            {k: t[k] for k in ("id", "path", "line", "is_resolved", "is_outdated", "triage", "severity",
-                               "title", "body", "replies", "url")}
-            for t in included
-        ],
+        "pr": pr_payload,
+        "review_threads": wrapped_threads,
         "diff_production_code": "\n".join(patches[f] for f in diff_paths if patches[f]),
         "thread_files_head_source": [
             {"file": f, "source": thread_source_view(wt, f, patches[f], focus.get(f, []))}
@@ -464,6 +486,11 @@ def compute_verdicts(hdir: Path) -> dict[str, Any]:
     digest = fingerprint(valid_files) if isinstance(raw_files, list) and len(valid_files) == len(raw_files) else None
     run_fresh = _artifact_fresh(run_path, hdir / "run_R.response.sha256", digest)
     run_res: dict[str, str] = _read_json_dict(run_path) if run_fresh else {}
+    counts_path = hdir / "run_R.counts.json"
+    counts_raw: dict[str, Any] = _read_json_dict(counts_path) if (run_fresh and counts_path.exists()) else {}
+    counts: dict[str, int] = {
+        k: v for k, v in counts_raw.items() if isinstance(v, int) and not isinstance(v, bool) and v > 0
+    }
     base_mtime_ok = not run_path.exists() or base_path.stat().st_mtime >= run_path.stat().st_mtime if base_path.exists() else False
     base_fresh = run_fresh and _artifact_fresh(base_path, hdir / "base_R.response.sha256", digest, fallback_ok=base_mtime_ok)
     base_res: dict[str, Any] = _read_json_dict(base_path) if base_fresh else {}
@@ -526,7 +553,11 @@ def compute_verdicts(hdir: Path) -> dict[str, Any]:
         elif matched and all(s == Verdict.PASS for s in statuses.values()):
             entry["verdict"] = Verdict.DISPROVEN
             entry["base_verdict"] = ""
-            entry["reason"] = f"all linked tests passed 3/3 on head ({', '.join(matched)})"
+            if all(m in counts for m in matched):
+                n = min(counts[m] for m in matched)
+                entry["reason"] = f"all linked tests passed {n}/{n} on head ({', '.join(matched)})"
+            else:
+                entry["reason"] = f"all linked tests passed on head ({', '.join(matched)})"
         elif any(s in (Verdict.FLAKY, Verdict.SKIP) for s in statuses.values()):
             bad = [f"{m}={s}" for m, s in statuses.items() if s in (Verdict.FLAKY, Verdict.SKIP)]
             entry["verdict"] = Verdict.UNPROVABLE_DYNAMICALLY
