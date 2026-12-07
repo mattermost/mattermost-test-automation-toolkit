@@ -24,7 +24,7 @@ What `hunt.py` executes deterministically:
    - Completed hunts for the same `(target, head, merge_base, prompt_version)` skip cleanly (`exit 0`) unless `--force` or `--fresh` is passed.
    - If the PR touches `webapp/` or a server API a UI page calls and `../../verify/scripts/pr_server.py` is installed, you may also start `python3 <this dir>/../verify/scripts/pr_server.py images <target> --pull --hunt-dir <hunt_dir>` in parallel for a follow-up `/verify` check.
 3. **Parallel hunters and deterministic checks:**
-   - **Mode A** (caller invariants + `RELIABILITY.md` rules + Go fuzzing + changed-line coverage + one empty retry; auto-routed to `opus` on high-risk, critical-server, or >=80-line diffs, `sonnet` otherwise).
+   - **Mode A** (caller invariants + `RELIABILITY.md` rules + Go fuzzing + changed-line coverage + one empty retry; auto-routed to `opus` on high-risk, critical-server, or >=40-line diffs, `sonnet` otherwise).
    - **Mode B** (PR/release-promise falsifier + caller contract checks; skipped at $0 with `B/skipped.json` on range targets, `HUNT_BLIND=1`, or PR descriptions under 40 chars).
    - **Mode R** (CodeRabbit review-claim verifier; skipped automatically for range targets or 0 qualifying threads; runs passing tests 3x so flaky claims stay `UNPROVABLE_DYNAMICALLY`).
    - **Model-free checks:** `old_tests.py` (merge-base tests on head: `OLD_TEST_BREAKS`, `OLD_TEST_SOMETIMES_BREAKS`, `OLD_TEST_UNCOMPILABLE`) and `pr_tests.py` (PR tests under CI flags: `PR_TEST_FAILS_UNDER_CI`, `PR_TEST_FAILS`, `FLAKY`, `NOT_RUN`).

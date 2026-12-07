@@ -7,7 +7,7 @@ usage: run.py run <pr> <A|B|A2|R>      1 run on unmodified PR head, failures rer
        run.py base <pr> <A|B|A2|R>     the same tests on the merge-base worktree, a NEW_PR_BUG 3 times; writes base_<tag>.json
        run.py cover <pr> <A|A2>        each test alone with coverage (no -race); writes run_<tag>.coverage.json: which
                                        changed lines it reaches, VACUOUS if none
-       run.py fuzz <pr> A              fuzz pure FuzzHuntA_<Name> targets (HUNT_FUZZ_TIME, default 60s); a failure is frozen
+       run.py fuzz <pr> A              fuzz pure FuzzHuntA_<Name> targets (HUNT_FUZZ_TIME, default 15s); a failure is frozen
                                        into TestHuntA_<Name>_Fuzz<hash> in A/response.json; writes fuzz_A.json. `run A`
                                        does this itself before its 3 runs; HUNT_FUZZ=0 turns both off
 Run these one at a time, and not while prepare.py or ctx.py runs for the same PR (they share the worktrees and hunt dir;
@@ -414,8 +414,13 @@ def _jest_ro_paths(wt: Path, root: Path) -> list[Path]:
     for nm in candidates:
         if nm.exists() or nm.is_symlink():
             real_nm = Path(os.path.realpath(nm))
-            if real_nm.exists() and real_nm != wt_real and wt_real not in real_nm.parents and real_nm not in ro:
-                ro.append(real_nm)
+            if real_nm.exists() and real_nm != wt_real and wt_real not in real_nm.parents:
+                if real_nm not in ro:
+                    ro.append(real_nm)
+                # npm workspace symlinks (@mattermost/* -> ../../platform/*) resolve against real_nm.parent.
+                plat = real_nm.parent / "platform"
+                if plat.is_dir() and wt_real not in plat.parents and plat not in ro:
+                    ro.append(plat)
     return ro
 
 
@@ -2050,7 +2055,7 @@ def fuzz_enabled() -> bool:
 
 
 def fuzz_time() -> str:
-    return os.environ.get("HUNT_FUZZ_TIME", "60s")
+    return os.environ.get("HUNT_FUZZ_TIME", "15s")
 
 
 def func_body(src: str, name: str) -> str | None:

@@ -280,7 +280,7 @@ _CRITICAL_PREFIXES = (
 
 
 def _mode_a_tier(state: dict[str, Any]) -> str:
-    if float(state.get("max_risk") or 0.0) >= 6.0 or int(state.get("changed_lines") or 0) >= 80:
+    if float(state.get("max_risk") or 0.0) >= 6.0 or int(state.get("changed_lines") or 0) >= 40:
         return "opus"
     changed = [str(p) for p in (state.get("changed") or []) if isinstance(p, str)]
     return "opus" if any(p.startswith(_CRITICAL_PREFIXES) for p in changed) else "sonnet"

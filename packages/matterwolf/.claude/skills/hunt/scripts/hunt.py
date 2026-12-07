@@ -1580,8 +1580,12 @@ def run_entry_pipeline(
     step(hdir, "requests", lambda: _requests_done(hdir, modes),
          lambda: stage_requests(target, hdir, modes))
     if not pre_recorded:
-        step(hdir, "dispatch", lambda: dispatched(hdir, modes),
-             lambda: stage_dispatch(hdir, modes, no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            whole_pr_fut = pool.submit(whole_pr_step) if whole_pr_step is not None else None
+            step(hdir, "dispatch", lambda: dispatched(hdir, modes),
+                 lambda: stage_dispatch(hdir, modes, no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd))
+            if whole_pr_fut is not None:
+                whole_pr_fut.result()
     step(hdir, "run", lambda: _run_done(hdir, modes),
          lambda: stage_run(target, hdir, modes, no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd))
     step(hdir, "base", lambda: not any(base_pending(hdir, t) for t in base_tags),
@@ -1590,7 +1594,7 @@ def run_entry_pipeline(
         _ensure_review_verdicts(hdir)
         if (hdir / "review_verdicts.json").is_file():
             out["review"] = read_dict(hdir / "review_verdicts.json").get("verdicts", {})
-    if whole_pr_step is not None:
+    if whole_pr_step is not None and pre_recorded:
         whole_pr_step()
     if vet:
         step(hdir, "vet", lambda: vet_done(hdir, modes),

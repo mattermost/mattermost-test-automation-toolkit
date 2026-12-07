@@ -169,12 +169,12 @@ def test_wp2_effort_args_prefilter_tier_routing_mode_b_skip_and_skeptic_reserve(
     assert prefilter.risk(prefilter.FileDiff("webapp/channels/src/a.ts", 5, 0, "+const n = parseInt(s, 10);\n")) == 0.0
     assert prefilter.risk(prefilter.FileDiff("server/channels/app/auth.go", 2, 0, '+if role == "admin" {}')) >= 10.0
 
-    # 3. Auto-Opus routing for Mode A on max_risk >= 6.0 / critical dir / >= 80 changed lines; B/R stay sonnet
+    # 3. Auto-Opus routing for Mode A on max_risk >= 6.0 / critical dir / >= 40 changed lines; B/R stay sonnet
     hr = tmp_path / "route"
     for name, st_extra in (
         ("risk", {"max_risk": 6.0, "changed_lines": 5, "changed": ["pkg/a.go"]}),
         ("crit", {"max_risk": 3.0, "changed_lines": 5, "changed": ["server/channels/store/x.go"]}),
-        ("big", {"max_risk": 3.0, "changed_lines": 80, "changed": ["pkg/a.go"]}),
+        ("big", {"max_risk": 3.0, "changed_lines": 40, "changed": ["pkg/a.go"]}),
     ):
         hd = hr / name
         write_json(hd / "state.json", {
@@ -192,6 +192,22 @@ def test_wp2_effort_args_prefilter_tier_routing_mode_b_skip_and_skeptic_reserve(
         build_requests.main("1", "hunters")
         assert json.loads((hd / "A" / "request.json").read_text())["tier"] == "opus", name
         assert json.loads((hd / "B" / "request.json").read_text())["tier"] == "sonnet", name
+    # Below 40 changed lines without high risk / critical prefix routes Mode A to sonnet
+    hd_small = hr / "small"
+    write_json(hd_small / "state.json", {
+        "pr": "1", "wt": str(tmp_path), "wt_base": str(tmp_path), "head": "h", "merge_base": "b",
+        "targets": [{"lang": "go", "dir": "pkg", "path": "pkg/hunt_hunt<mode>_test.go", "package": "pkg"}],
+        "max_risk": 3.0, "changed_lines": 39, "changed": ["pkg/a.go"],
+    })
+    write_json(hd_small / "ctx.json", {
+        "pr": {"number": 1, "title": "t", "description": "Sufficiently detailed PR body describing invariant changes clearly."},
+        "diff_production_code": "", "changed_files_head_source": [],
+        "sibling_tests_and_helpers": [], "callers": [], "your_test_files": [],
+        "all_changed_files": [], "pr_tests_diff": [], "neighbors_same_file": [], "changed_functions_base_source": [],
+    })
+    monkeypatch.setattr(build_requests, "hunt_dir", lambda _pr, d=hd_small: d)
+    build_requests.main("1", "hunters")
+    assert json.loads((hd_small / "A" / "request.json").read_text())["tier"] == "sonnet"
 
     # 4. Mode B skips at $0 with B/skipped.json on range, HUNT_BLIND=1, and short PR body
     for reason_tag, ctx_pr, blind in (

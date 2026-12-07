@@ -30,10 +30,12 @@ if not sys.pycache_prefix:
 import fcntl
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
 import socket
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -367,20 +369,107 @@ def services_up() -> None:
             raise InfraError(f"nothing answers on 127.0.0.1:{port} (Postgres 5432, Redis 6379): start it or free port")
 
 
+def _copy_tree_cow(src: Path, dst: Path) -> None:
+    """Clone a directory tree via APFS CoW on macOS, falling back to shutil.copytree."""
+    tmp = dst.with_name(f".tmp-{dst.name}-{os.getpid()}")
+    if tmp.exists() or tmp.is_symlink():
+        shutil.rmtree(tmp, ignore_errors=True)
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cloned = False
+        if sys.platform == "darwin":
+            p = subprocess.run(
+                ["cp", "-cRP", str(src), str(tmp)],
+                cwd=tmp.parent,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            cloned = p.returncode == 0
+        if not cloned:
+            if tmp.exists() or tmp.is_symlink():
+                shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(src, tmp, symlinks=True)
+        if dst.is_symlink():
+            dst.unlink()
+        elif dst.exists():
+            shutil.rmtree(dst)
+        tmp.replace(dst)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def _build_webapp_workspaces(webapp: Path) -> None:
+    """Build @mattermost/platform/* libs offline when missing so @mattermost/* imports compile under Jest."""
+    if not (webapp / "package.json").is_file():
+        return
+    missing: list[str] = []
+    for ws, out_dir in (
+        ("platform/types", "lib"),
+        ("platform/client", "lib"),
+        ("platform/shared", "dist"),
+        ("platform/components", "dist"),
+    ):
+        ws_pkg = webapp / ws / "package.json"
+        if not ws_pkg.is_file() or (webapp / ws / out_dir).is_dir():
+            continue
+        try:
+            scripts = json.loads(ws_pkg.read_text()).get("scripts") or {}
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(scripts, dict) and "build" in scripts:
+            missing.append(ws)
+    if not missing:
+        return
+    args = ["npm", "run", "build", *(arg for ws in missing for arg in ("--workspace", ws))]
+    _exec(args, webapp, timeout=900, env=node_env(), network=False, mount_gomodcache=False)
+
+
 def npm_ci_for_lock(webapp: Path) -> None:
-    """`npm ci --ignore-scripts` in the sandbox (Linux bindings, no gomodcache) + offline patch-package."""
+    """`npm ci --ignore-scripts` (or CoW clone from sandbox-npmtrees) + patch-package + offline workspace builds."""
     lock = webapp / "package-lock.json"
     digest = hashlib.sha256(lock.read_bytes()).hexdigest() if lock.exists() else "no-lock"
-    expected = f"npm-ci:{'sandbox' if sandboxed() else 'host'}:{digest}"
+    mode = "sandbox" if sandboxed() else "host"
+    expected = f"npm-ci:{mode}:{digest}"
     stamp = webapp / "node_modules" / ".hunt-lock-sha256"
     if stamp.exists() and stamp.read_text().strip() == expected:
+        _build_webapp_workspaces(webapp)
+        return
+    tree_cache = scratch() / "sandbox-npmtrees" / f"{mode}-{digest}"
+    if (tree_cache / ".complete").is_file() and (tree_cache / "webapp_nm").is_dir():
+        with suppress(OSError):
+            os.utime(tree_cache, None)
+        _copy_tree_cow(tree_cache / "webapp_nm", webapp / "node_modules")
+        if (tree_cache / "channels_nm").is_dir() and (webapp / "channels").is_dir():
+            _copy_tree_cow(tree_cache / "channels_nm", webapp / "channels" / "node_modules")
+        _build_webapp_workspaces(webapp)
+        stamp.parent.mkdir(exist_ok=True)
+        stamp.write_text(expected)
         return
     _exec(["npm", "ci", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"],
           webapp, timeout=3600, env=node_env(), network=True, mount_gomodcache=False)
     if (webapp / "patches").is_dir() and (webapp / "node_modules" / ".bin" / "patch-package").exists():
         _exec(["node_modules/.bin/patch-package"], webapp, timeout=600, env=node_env(), network=False)
+    _build_webapp_workspaces(webapp)
     stamp.parent.mkdir(exist_ok=True)
     stamp.write_text(expected)
+    if (webapp / "node_modules").is_dir() and not (tree_cache / ".complete").is_file():
+        tmp_cache = tree_cache.with_name(f".tmp-{tree_cache.name}-{os.getpid()}")
+        try:
+            shutil.rmtree(tmp_cache, ignore_errors=True)
+            _copy_tree_cow(webapp / "node_modules", tmp_cache / "webapp_nm")
+            if (webapp / "channels" / "node_modules").is_dir():
+                _copy_tree_cow(webapp / "channels" / "node_modules", tmp_cache / "channels_nm")
+            (tmp_cache / ".complete").write_text(expected)
+            if not (tree_cache / ".complete").is_file():
+                if tree_cache.exists():
+                    shutil.rmtree(tree_cache, ignore_errors=True)
+                tmp_cache.replace(tree_cache)
+            else:
+                shutil.rmtree(tmp_cache, ignore_errors=True)
+        except OSError:
+            shutil.rmtree(tmp_cache, ignore_errors=True)
 
 
 def webapp_deps(wt: Path, wt_base: Path, mb: str, head: str) -> None:

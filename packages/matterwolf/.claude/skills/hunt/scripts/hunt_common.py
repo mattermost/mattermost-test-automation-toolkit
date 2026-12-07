@@ -388,8 +388,9 @@ def prune_scratch_caches(
     max_worktrees: int | None = None,
     max_gocache_gb: float | None = None,
     repo: Path | None = None,
+    max_npmtrees_gb: float | None = None,
 ) -> None:
-    """LRU-evict old wt* checkouts and sandbox-gocache/wt* directories so persistent scratch does not fill the disk."""
+    """LRU-evict old wt*, sandbox-gocache/wt*, and sandbox-npmtrees/* entries so scratch does not fill the disk."""
     s = scratch()
     if max_worktrees is None:
         try:
@@ -401,6 +402,11 @@ def prune_scratch_caches(
             max_gocache_gb = max(1.0, float(os.environ.get("HUNT_MAX_GOCACHE_GB", "8.0")))
         except ValueError:
             max_gocache_gb = 8.0
+    if max_npmtrees_gb is None:
+        try:
+            max_npmtrees_gb = max(1.0, float(os.environ.get("HUNT_MAX_NPMTREES_GB", "12.0")))
+        except ValueError:
+            max_npmtrees_gb = 12.0
 
     def _mtime(p: Path) -> float:
         try:
@@ -427,24 +433,37 @@ def prune_scratch_caches(
         sh(git_cmd("worktree", "prune"), repo, check=False)
 
     cache_root = s / "sandbox-gocache"
-    if not cache_root.is_dir():
-        return
-    live_wts = {p.name for p in s.glob("wt*") if p.is_dir()} | set(keep_names)
-    for c in list(cache_root.glob("wt*")):
-        if c.is_dir() and c.name not in live_wts:
-            shutil.rmtree(c, ignore_errors=True)
+    if cache_root.is_dir():
+        live_wts = {p.name for p in s.glob("wt*") if p.is_dir()} | set(keep_names)
+        for c in list(cache_root.glob("wt*")):
+            if c.is_dir() and c.name not in live_wts:
+                shutil.rmtree(c, ignore_errors=True)
 
-    max_bytes = int(max_gocache_gb * (1024**3))
-    remaining = sorted(
-        ((_mtime(c), c) for c in cache_root.glob("wt*") if c.is_dir() and c.name not in keep_names),
-        key=lambda item: item[0],
-    )
-    total = sum(_dir_bytes(c) for c in cache_root.iterdir() if c.is_dir())
-    while total > max_bytes and remaining:
-        _t, c = remaining.pop(0)
-        sz = _dir_bytes(c)
-        shutil.rmtree(c, ignore_errors=True)
-        total = max(0, total - sz)
+        max_bytes = int(max_gocache_gb * (1024**3))
+        remaining = sorted(
+            ((_mtime(c), c) for c in cache_root.glob("wt*") if c.is_dir() and c.name not in keep_names),
+            key=lambda item: item[0],
+        )
+        total = sum(_dir_bytes(c) for c in cache_root.iterdir() if c.is_dir())
+        while total > max_bytes and remaining:
+            _t, c = remaining.pop(0)
+            sz = _dir_bytes(c)
+            shutil.rmtree(c, ignore_errors=True)
+            total = max(0, total - sz)
+
+    npm_root = s / "sandbox-npmtrees"
+    if npm_root.is_dir():
+        max_npm_bytes = int(max_npmtrees_gb * (1024**3))
+        trees = sorted(
+            ((_mtime(c), c) for c in npm_root.iterdir() if c.is_dir()),
+            key=lambda item: item[0],
+        )
+        npm_total = sum(_dir_bytes(c) for _, c in trees)
+        while npm_total > max_npm_bytes and trees:
+            _t, c = trees.pop(0)
+            sz = _dir_bytes(c)
+            shutil.rmtree(c, ignore_errors=True)
+            npm_total = max(0, npm_total - sz)
 
 
 def _translate_path_arg(value: str, replacements: list[tuple[str, str]]) -> str:

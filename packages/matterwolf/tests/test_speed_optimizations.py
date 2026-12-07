@@ -142,9 +142,9 @@ def test_run_suite_concurrent_go_and_jest(tmp_path, monkeypatch):
     assert o.results == {"calc::TestA": "PASS", "web/a.test.tsx::HuntA_1": "PASS"}
 
 
-def test_fuzz_time_stays_60s_default_and_fuzz_only_cmd_run(tmp_path, monkeypatch):
+def test_fuzz_time_stays_15s_default_and_fuzz_only_cmd_run(tmp_path, monkeypatch):
     monkeypatch.delenv("HUNT_FUZZ_TIME", raising=False)
-    assert run.fuzz_time() == "60s"
+    assert run.fuzz_time() == "15s"
     monkeypatch.delenv("HUNT_FUZZ", raising=False)
     hdir = tmp_path / "h"
     wt = tmp_path / "wt"

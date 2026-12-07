@@ -482,3 +482,81 @@ def test_wp3_infra_classification_struct_literal_assertion_reached_and_l003(tmp_
         {"test_id": "pkg::TestRace", "lesson_id": "L003"},
         {"test_id": "pkg::TestRaceVal", "lesson_id": "L003"},
     ]
+
+
+def test_npm_tree_cow_cache_workspace_build_and_dispatch_overlap(monkeypatch, tmp_path):
+    # 1. sandbox-npmtrees CoW cache hit avoids a second npm ci and still builds missing platform libs.
+    s = hunt_common.scratch()
+    w1 = tmp_path / "wt1" / "webapp"
+    w2 = tmp_path / "wt2" / "webapp"
+    for w in (w1, w2):
+        w.mkdir(parents=True, exist_ok=True)
+        (w / "package.json").write_text('{"name":"webapp"}')
+        (w / "package-lock.json").write_text('{"lockfileVersion":3}')
+        (w / "channels").mkdir(parents=True)
+        (w / "platform" / "client").mkdir(parents=True)
+        (w / "platform" / "client" / "package.json").write_text('{"scripts":{"build":"tsc"}}')
+
+    exec_calls: list[list[str]] = []
+
+    def fake_exec(args, cwd, **kw):
+        exec_calls.append(list(args))
+        if args[:2] == ["npm", "ci"]:
+            (Path(cwd) / "node_modules" / "pkg").mkdir(parents=True, exist_ok=True)
+            (Path(cwd) / "node_modules" / "pkg" / "index.js").write_text("ok")
+            (Path(cwd) / "channels" / "node_modules" / "c").mkdir(parents=True, exist_ok=True)
+        elif args[:3] == ["npm", "run", "build"]:
+            (Path(cwd) / "platform" / "client" / "lib").mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(prepare, "_exec", fake_exec)
+    prepare.npm_ci_for_lock(w1)
+    assert any(c[:2] == ["npm", "ci"] for c in exec_calls)
+    assert any("--workspace" in c and "platform/client" in c for c in exec_calls)
+
+    exec_calls.clear()
+    prepare.npm_ci_for_lock(w2)
+    assert not any(c[:2] == ["npm", "ci"] for c in exec_calls)  # restored from sandbox-npmtrees
+    assert (w2 / "node_modules" / "pkg" / "index.js").read_text() == "ok"
+    assert (w2 / "channels" / "node_modules" / "c").is_dir()
+    assert any(c[:3] == ["npm", "run", "build"] for c in exec_calls)  # lib built offline in new wt
+
+    # 2. _jest_ro_paths includes real_nm.parent/platform when wt_base symlinks webapp/node_modules.
+    wt_base = tmp_path / "wt_base"
+    (wt_base / "webapp" / "channels").mkdir(parents=True)
+    (wt_base / "webapp" / "node_modules").symlink_to(w1 / "node_modules")
+    ro = run._jest_ro_paths(wt_base, wt_base / "webapp" / "channels")
+    assert (w1 / "node_modules").resolve() in ro and (w1 / "platform").resolve() in ro
+
+    # 3. prune_scratch_caches handles sandbox-npmtrees eviction even without sandbox-gocache.
+    assert (s / "sandbox-npmtrees").is_dir()
+    hunt_common.prune_scratch_caches(max_npmtrees_gb=1.0)
+    assert (s / "sandbox-npmtrees").is_dir()
+
+    # 4. run_entry_pipeline runs whole_pr_step concurrently during dispatch (pre_recorded=False).
+    import threading
+    hdir = tmp_path / "h_overlap"
+    hdir.mkdir()
+    (hdir / "steps.log").write_text("")
+    events: list[str] = []
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def fake_dispatch(*a, **k):
+        barrier.wait()
+        events.append("dispatch")
+        (hdir / "A").mkdir(parents=True, exist_ok=True)
+        (hdir / "A" / "response.json").write_text('{"files":[],"tests":[]}')
+        return {}
+
+    monkeypatch.setattr(hunt, "stage_requests", lambda *a, **k: (hdir / "A").mkdir(parents=True, exist_ok=True))
+    monkeypatch.setattr(hunt, "_requests_done", lambda *a, **k: True)
+    monkeypatch.setattr(hunt, "dispatched", lambda *a, **k: False)
+    monkeypatch.setattr(hunt, "stage_dispatch", fake_dispatch)
+    monkeypatch.setattr(hunt, "_run_done", lambda *a, **k: True)
+    monkeypatch.setattr(hunt, "base_pending", lambda *a, **k: False)
+    monkeypatch.setattr(hunt, "over_budget", lambda *a, **k: False)
+    hunt.run_entry_pipeline(
+        "1", hdir, {"targets": [], "changed": []}, modes=("A",),
+        vet=False, cover=False, write_report=False,
+        whole_pr_step=lambda: (barrier.wait(), events.append("whole_pr")),
+    )
+    assert set(events) == {"dispatch", "whole_pr"}
