@@ -560,3 +560,61 @@ def test_npm_tree_cow_cache_workspace_build_and_dispatch_overlap(monkeypatch, tm
         whole_pr_step=lambda: (barrier.wait(), events.append("whole_pr")),
     )
     assert set(events) == {"dispatch", "whole_pr"}
+
+
+def test_coderabbit_hardening_fixes(monkeypatch, tmp_path):
+    # 5. ensure_clone refuses to delete an invalid user-provided HUNT_MM checkout.
+    user_mm = tmp_path / "user_mm"
+    (user_mm / "keep").mkdir(parents=True)
+    (user_mm / "keep" / "note.txt").write_text("unpushed")
+    monkeypatch.setenv("HUNT_MM", str(user_mm))
+    with pytest.raises(hunt_common.InfraError, match="leaving untouched"):
+        prepare.ensure_clone(user_mm)
+    assert (user_mm / "keep" / "note.txt").read_text() == "unpushed"
+    monkeypatch.delenv("HUNT_MM")
+
+    # 6. sandbox-npmtrees snapshot stays pristine (pre patch-package), while patch changes invalidate stamp.
+    w3 = tmp_path / "wt3" / "webapp"
+    w3.mkdir(parents=True)
+    (w3 / "package.json").write_text('{"name":"webapp"}')
+    (w3 / "package-lock.json").write_text('{"lockfileVersion":3,"v":99}')
+    (w3 / "patches").mkdir()
+    (w3 / "patches" / "a.patch").write_text("patch-v1")
+    patched_markers: list[str] = []
+
+    def fake_exec2(args, cwd, **kw):
+        p = Path(cwd)
+        if args[:2] == ["npm", "ci"]:
+            (p / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+            (p / "node_modules" / ".bin" / "patch-package").write_text("")
+            (p / "node_modules" / "clean.txt").write_text("pristine")
+        elif args == ["node_modules/.bin/patch-package"]:
+            patched_markers.append((p / "patches" / "a.patch").read_text())
+            (p / "node_modules" / "clean.txt").write_text("mutated-by-pr")
+
+    monkeypatch.setattr(prepare, "_exec", fake_exec2)
+    prepare.npm_ci_for_lock(w3)
+    assert patched_markers == ["patch-v1"]
+    # Cached tree holds pristine copy, not PR-mutated copy; updating patches re-runs patch-package via CoW hit.
+    w4 = tmp_path / "wt4" / "webapp"
+    w4.mkdir(parents=True)
+    (w4 / "package.json").write_text('{"name":"webapp"}')
+    (w4 / "package-lock.json").write_text('{"lockfileVersion":3,"v":99}')
+    (w4 / "patches").mkdir()
+    (w4 / "patches" / "a.patch").write_text("patch-v2")
+    prepare.npm_ci_for_lock(w4)
+    assert patched_markers == ["patch-v1", "patch-v2"]
+
+    # 7. _hunt_complete stays True when all hunters answered even if vet crossed hunter reserve.
+    hc = tmp_path / "h_complete"
+    hc.mkdir()
+    (hc / "driver.json").write_text('{"modes":["A"],"gaps":{}}')
+    for fn in ("verdict.json", "findings.json", "audit.md"):
+        (hc / fn).write_text("{}")
+    (hc / "telemetry.jsonl").write_text(json.dumps({"stage": "dispatch_attempt", "cost_usd": 7.0}) + "\n")
+    monkeypatch.setenv("HUNT_BUDGET_USD", "8.0")
+    monkeypatch.setattr(hunt, "dispatched", lambda *a, **k: True)
+    monkeypatch.setattr(hunt, "_run_done", lambda *a, **k: True)
+    monkeypatch.setattr(hunt, "vet_done", lambda *a, **k: True)
+    assert hunt.over_hunter_budget(hc) and not hunt.over_budget(hc)
+    assert hunt._hunt_complete(hc, ("A",)) is True

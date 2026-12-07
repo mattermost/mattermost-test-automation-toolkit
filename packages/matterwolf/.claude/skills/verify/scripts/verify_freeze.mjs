@@ -126,10 +126,11 @@ export function freeze(plan, base, allowOrigins = [], authed = false) {
             if (hasMax) {
                 lines.push('await settle();');
             }
-            if (!hasMax || 'min' in e) {
+            if (hasMax && 'min' in e) {
+                lines.push(`await expect.poll(async () => { const n = await ${locatorCode(e.count)}.count(); return n >= ${Number(e.min)} && n <= ${Number(e.max)}; }, {timeout: TIMEOUT}).toBe(true);`);
+            } else if (!hasMax || 'min' in e) {
                 lines.push(`await expect.poll(() => ${locatorCode(e.count)}.count(), {timeout: TIMEOUT}).toBeGreaterThanOrEqual(${Number(e.min ?? 1)});`);
-            }
-            if (hasMax) {
+            } else {
                 lines.push(`await expect.poll(() => ${locatorCode(e.count)}.count(), {timeout: TIMEOUT}).toBeLessThanOrEqual(${Number(e.max)});`);
             }
         } else {

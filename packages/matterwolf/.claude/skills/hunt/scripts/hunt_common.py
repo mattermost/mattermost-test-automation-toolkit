@@ -368,18 +368,30 @@ def _dir_bytes(path: Path) -> int:
 
 
 def _seed_cow_gocache(go_cache: Path) -> None:
-    """Copy-on-Write seed an isolated per-checkout GOCACHE from a trusted master baseline cache when available."""
+    """Copy-on-Write seed an isolated per-checkout GOCACHE atomically from a trusted master baseline cache."""
     if go_cache.exists():
         return
     master_cache = scratch() / "gocache-master"
     if not master_cache.is_dir():
         return
     go_cache.parent.mkdir(parents=True, exist_ok=True)
-    args = (["cp", "-cR", str(master_cache), str(go_cache)] if sys.platform == "darwin"
-            else ["cp", "--reflink=auto", "-R", str(master_cache), str(go_cache)])
-    p = sh(args, Path("."), check=False)
-    if p.returncode != 0 and go_cache.exists():
-        shutil.rmtree(go_cache, ignore_errors=True)
+    lock_file = go_cache.parent / f".{go_cache.name}.seed.lock"
+    with lock_file.open("w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            if go_cache.exists():
+                return
+            tmp = go_cache.with_name(f".tmp-{go_cache.name}-{os.getpid()}")
+            shutil.rmtree(tmp, ignore_errors=True)
+            args = (["cp", "-cR", str(master_cache), str(tmp)] if sys.platform == "darwin"
+                    else ["cp", "--reflink=auto", "-R", str(master_cache), str(tmp)])
+            p = sh(args, Path("."), check=False)
+            if p.returncode == 0 and tmp.is_dir():
+                tmp.replace(go_cache)
+            else:
+                shutil.rmtree(tmp, ignore_errors=True)
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def prune_scratch_caches(

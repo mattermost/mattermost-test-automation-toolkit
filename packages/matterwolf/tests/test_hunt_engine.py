@@ -7,6 +7,7 @@ base-branch rules and RELIABILITY.md triggers. Fixtures are tiny git repos built
 /verify: verify_ui.mjs against a local fixture server (pass, pageerror, HTTP 500, step cap, no screenshots)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1796,8 +1797,10 @@ def test_webapp_deps_follow_lockfile_changes_across_reruns(tmp_path, monkeypatch
     _git(repo, "commit", "-qam", "lock")
     prepare.webapp_deps(repo, base_wt, mb, _git(repo, "rev-parse", "HEAD"))
     calls = log.read_text().splitlines()
-    assert calls[1:] == [str(repo / "webapp"), str(base_wt / "webapp")], calls  # head reinstalls, base gets its own
+    assert calls[1:] == [str(repo / "webapp")], calls  # head reinstalls, base restores from tree cache
     assert not (base_wt / "webapp" / "node_modules").is_symlink()
+    assert hashlib.sha256(b"{}").hexdigest() in (base_wt / "webapp" / "node_modules" / ".hunt-lock-sha256").read_text()
+    assert hashlib.sha256(b'{"v": 2}').hexdigest() in (repo / "webapp" / "node_modules" / ".hunt-lock-sha256").read_text()
 
 
 @needs_playwright
@@ -1903,7 +1906,8 @@ def test_base_worktree_with_its_own_install_follows_its_lockfile(tmp_path, monke
     (base_wt / "webapp" / "node_modules" / ".hunt-lock-sha256").write_text("stale")  # ...from another lockfile
     (base_wt / "webapp" / "package-lock.json").write_text("{}")
     prepare.webapp_deps(repo, base_wt, mb, mb)
-    assert str(base_wt / "webapp") in log.read_text().splitlines()
+    assert not (base_wt / "webapp" / "node_modules").is_symlink()
+    assert hashlib.sha256(b"{}").hexdigest() in (base_wt / "webapp" / "node_modules" / ".hunt-lock-sha256").read_text()
 
 
 # ------------------------------------------------------------------ fourth CodeRabbit round

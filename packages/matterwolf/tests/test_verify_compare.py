@@ -281,3 +281,12 @@ def test_wp4_nested_empty_contains_rejected_and_check_feature_map(tmp_path):
     fm.write_text(f"Pin: mattermost/mattermost@{sha}\n\n## Sec\n- `testid missing-btn`\n")
     bad_p = subprocess.run(["node", str(chk), str(repo), str(fm)], capture_output=True, text=True, check=False)
     assert bad_p.returncode == 1 and "MISSING missing-btn" in bad_p.stdout
+
+    # verify_freeze checks min+max bounds in one atomic poll expression.
+    vf = VERIFY_UI.with_name("verify_freeze.mjs")
+    out = subprocess.check_output([
+        "node", "--input-type=module", "-e",
+        (f"import {{freeze}} from {str(vf)!r}; "
+         "console.log(freeze({name:'c',steps:[],expect:[{count:{role:'row'},min:1,max:1}]},'http://127.0.0.1:1',false))"),
+    ], text=True)
+    assert "n >= 1 && n <= 1" in out

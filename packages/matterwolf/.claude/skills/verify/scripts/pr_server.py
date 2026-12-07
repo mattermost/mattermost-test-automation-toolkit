@@ -508,10 +508,18 @@ def wait_ping(side: str, port: int, timeout: float = PING_TIMEOUT_S, slot: str =
     raise InfraError(f"{side} server on 127.0.0.1:{port} not up after {timeout:.0f}s:\n{(tail.stdout + tail.stderr)[-1500:]}")
 
 
-def pair_down(slot: str = DEFAULT_SLOT) -> None:
+def _pair_down_unlocked(slot: str) -> None:
     s = _validate_slot(slot)
     docker("rm", "-f", "-v", *_pair_containers(s))
     docker("network", "rm", s)
+
+
+def pair_down(slot: str = DEFAULT_SLOT) -> None:
+    s = _validate_slot(slot)
+    lock_file = Path(tempfile.gettempdir()) / f"mm-pr-server-{s}.lock"
+    with open(lock_file, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pair_down_unlocked(s)
 
 
 def resolve_pair_images(target: str, base_image: str | None) -> tuple[dict[str, str], str | None]:
@@ -547,17 +555,20 @@ def pair_up(target: str, base_image: str | None = None, flags: list[str] | tuple
         err = pull(imgs[side])
         if err:
             raise InfraError(f"{side} image {imgs[side]}: {err}")
-    pair_down(s)
-    net_res = docker("network", "create", s)
-    if net_res.returncode:
-        raise InfraError(f"docker network create {s} failed: {(net_res.stderr.strip().splitlines() or ['?'])[-1]}")
-    for side in ("head", "base"):
-        start_side(side, imgs[side], flags, pair_ports[side], s)
-    for side in ("head", "base"):
-        wait_ping(side, pair_ports[side], slot=s)
-    for side in ("head", "base"):
-        url = f"http://127.0.0.1:{pair_ports[side]}"
-        seed(url, user, password, license_text) if license_text else seed(url, user, password)
+    lock_file = Path(tempfile.gettempdir()) / f"mm-pr-server-{s}.lock"
+    with open(lock_file, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pair_down_unlocked(s)
+        net_res = docker("network", "create", s)
+        if net_res.returncode:
+            raise InfraError(f"docker network create {s} failed: {(net_res.stderr.strip().splitlines() or ['?'])[-1]}")
+        for side in ("head", "base"):
+            start_side(side, imgs[side], flags, pair_ports[side], s)
+        for side in ("head", "base"):
+            wait_ping(side, pair_ports[side], slot=s)
+        for side in ("head", "base"):
+            url = f"http://127.0.0.1:{pair_ports[side]}"
+            seed(url, user, password, license_text) if license_text else seed(url, user, password)
     return {
         "VERIFY_BASE_URL": f"http://127.0.0.1:{pair_ports['head']}",
         "VERIFY_COMPARE_URL": f"http://127.0.0.1:{pair_ports['base']}",

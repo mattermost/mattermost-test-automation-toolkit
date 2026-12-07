@@ -1427,7 +1427,7 @@ def _hunt_complete(hdir: Path, modes: tuple[str, ...]) -> bool:
         return False
     if not all((hdir / f).is_file() for f in ("verdict.json", "findings.json", "audit.md")):
         return False
-    if over_budget(hdir) or over_hunter_budget(hdir):
+    if over_budget(hdir):
         return False
     gaps = read_dict(hdir / "driver.json").get("gaps", {})
     if isinstance(gaps, dict) and any(_gap_for_active_modes(str(k), modes) for k in gaps):

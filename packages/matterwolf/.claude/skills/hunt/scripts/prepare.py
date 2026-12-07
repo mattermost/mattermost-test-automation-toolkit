@@ -136,6 +136,10 @@ def _clone_valid(mm: Path) -> bool:
 
 
 def ensure_clone(mm: Path) -> None:
+    if os.environ.get("HUNT_MM", "").strip():
+        if not _clone_valid(mm):
+            raise InfraError(f"HUNT_MM checkout at {mm} is missing or invalid git clone (leaving untouched)")
+        return
     mm.parent.mkdir(parents=True, exist_ok=True)
     with (mm.parent / f".{mm.name}.clone.lock").open("w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
@@ -270,10 +274,17 @@ def _docker_services() -> None:
     with lock_file.open("w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
+            def pg_ready() -> bool:
+                return sh(
+                    ["docker", "exec", PG_CONTAINER, "pg_isready", "-h", "localhost", "-U", "postgres", "-q"],
+                    Path("."),
+                    check=False,
+                ).returncode == 0
             state = _container_running(PG_CONTAINER)
             if state is not None:
                 if not state:
                     sh(["docker", "start", PG_CONTAINER], Path("."), check=False)
+                    _wait_until(pg_ready, timeout=60.0)
                 if not _pg_container_matches_policy():
                     sh(["docker", "rm", "-f", "-v", PG_CONTAINER], Path("."), check=False)
                     state = None
@@ -281,11 +292,7 @@ def _docker_services() -> None:
                 sh(["docker", "run", "-d", "--name", PG_CONTAINER, "--label", f"matterwolf.pg_hba={PG_HBA_LABEL}",
                     "-e", "POSTGRES_HOST_AUTH_METHOD=trust", *_publish(5432), PG_IMAGE,
                     "-c", f"max_connections={PG_MAX_CONNECTIONS}"], Path("."))
-            if not _wait_until(
-                lambda: sh(["docker", "exec", PG_CONTAINER, "pg_isready", "-h", "localhost", "-U", "postgres", "-q"],
-                           Path("."), check=False).returncode == 0,
-                timeout=60.0,
-            ):
+            if not _wait_until(pg_ready, timeout=60.0):
                 raise InfraError(f"Postgres container {PG_CONTAINER} not ready after 60s")
             psql = ["docker", "exec", PG_CONTAINER, "psql", "-U", "postgres"]
             sh([*psql, "-qc",
@@ -426,12 +433,25 @@ def _build_webapp_workspaces(webapp: Path) -> None:
     _exec(args, webapp, timeout=900, env=node_env(), network=False, mount_gomodcache=False)
 
 
+def _patches_digest(webapp: Path) -> str:
+    patches = webapp / "patches"
+    if not patches.is_dir():
+        return "no-patches"
+    h = hashlib.sha256()
+    for p in sorted(patches.rglob("*")):
+        if p.is_file():
+            h.update(p.relative_to(patches).as_posix().encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
 def npm_ci_for_lock(webapp: Path) -> None:
-    """`npm ci --ignore-scripts` (or CoW clone from sandbox-npmtrees) + patch-package + offline workspace builds."""
+    """`npm ci --ignore-scripts` (or pristine CoW clone from sandbox-npmtrees) + patch-package + workspace builds."""
     lock = webapp / "package-lock.json"
     digest = hashlib.sha256(lock.read_bytes()).hexdigest() if lock.exists() else "no-lock"
     mode = "sandbox" if sandboxed() else "host"
-    expected = f"npm-ci:{mode}:{digest}"
+    expected = f"npm-ci:{mode}:{digest}:{_patches_digest(webapp)}"
     stamp = webapp / "node_modules" / ".hunt-lock-sha256"
     if stamp.exists() and stamp.read_text().strip() == expected:
         _build_webapp_workspaces(webapp)
@@ -443,33 +463,31 @@ def npm_ci_for_lock(webapp: Path) -> None:
         _copy_tree_cow(tree_cache / "webapp_nm", webapp / "node_modules")
         if (tree_cache / "channels_nm").is_dir() and (webapp / "channels").is_dir():
             _copy_tree_cow(tree_cache / "channels_nm", webapp / "channels" / "node_modules")
-        _build_webapp_workspaces(webapp)
-        stamp.parent.mkdir(exist_ok=True)
-        stamp.write_text(expected)
-        return
-    _exec(["npm", "ci", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"],
-          webapp, timeout=3600, env=node_env(), network=True, mount_gomodcache=False)
+    else:
+        _exec(["npm", "ci", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"],
+              webapp, timeout=3600, env=node_env(), network=True, mount_gomodcache=False)
+        # Cache pristine npm-ci tree BEFORE PR-controlled patch-package or workspace build scripts run.
+        if (webapp / "node_modules").is_dir() and not (tree_cache / ".complete").is_file():
+            tmp_cache = tree_cache.with_name(f".tmp-{tree_cache.name}-{os.getpid()}")
+            try:
+                shutil.rmtree(tmp_cache, ignore_errors=True)
+                _copy_tree_cow(webapp / "node_modules", tmp_cache / "webapp_nm")
+                if (webapp / "channels" / "node_modules").is_dir():
+                    _copy_tree_cow(webapp / "channels" / "node_modules", tmp_cache / "channels_nm")
+                (tmp_cache / ".complete").write_text(f"npm-ci:{mode}:{digest}")
+                if not (tree_cache / ".complete").is_file():
+                    if tree_cache.exists():
+                        shutil.rmtree(tree_cache, ignore_errors=True)
+                    tmp_cache.replace(tree_cache)
+                else:
+                    shutil.rmtree(tmp_cache, ignore_errors=True)
+            except OSError:
+                shutil.rmtree(tmp_cache, ignore_errors=True)
     if (webapp / "patches").is_dir() and (webapp / "node_modules" / ".bin" / "patch-package").exists():
         _exec(["node_modules/.bin/patch-package"], webapp, timeout=600, env=node_env(), network=False)
     _build_webapp_workspaces(webapp)
     stamp.parent.mkdir(exist_ok=True)
     stamp.write_text(expected)
-    if (webapp / "node_modules").is_dir() and not (tree_cache / ".complete").is_file():
-        tmp_cache = tree_cache.with_name(f".tmp-{tree_cache.name}-{os.getpid()}")
-        try:
-            shutil.rmtree(tmp_cache, ignore_errors=True)
-            _copy_tree_cow(webapp / "node_modules", tmp_cache / "webapp_nm")
-            if (webapp / "channels" / "node_modules").is_dir():
-                _copy_tree_cow(webapp / "channels" / "node_modules", tmp_cache / "channels_nm")
-            (tmp_cache / ".complete").write_text(expected)
-            if not (tree_cache / ".complete").is_file():
-                if tree_cache.exists():
-                    shutil.rmtree(tree_cache, ignore_errors=True)
-                tmp_cache.replace(tree_cache)
-            else:
-                shutil.rmtree(tmp_cache, ignore_errors=True)
-        except OSError:
-            shutil.rmtree(tmp_cache, ignore_errors=True)
 
 
 def webapp_deps(wt: Path, wt_base: Path, mb: str, head: str) -> None:

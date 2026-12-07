@@ -1163,7 +1163,12 @@ async function checkExpect(reqHost, page, base, origin, e, env, vars) {
         return `${method} ${apiPath} returned ${res.status()}, want ${status}`;
     }
     if (e.api.json_has || e.api.json_lacks) {
-        const body = await res.json().catch(() => null);
+        let body;
+        try {
+            body = await res.json();
+        } catch {
+            return `${method} ${apiPath} returned invalid JSON`;
+        }
         if (e.api.json_has) {
             const want = expandBody(e.api.json_has, vars);
             if (!subset(want, body, Array.isArray(want))) {
