@@ -529,6 +529,7 @@ def test_prepare_docker_services_waits_for_cold_container_and_passes_immediately
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
     monkeypatch.setattr(prepare.threading, "Event", FakeEvent)
+    monkeypatch.setattr(prepare, "_port_free", lambda _port: True)
     monkeypatch.setattr(prepare, "sh", fake_sh)
     prepare._docker_services()
     assert pg_probes["n"] == 3 and len(waits) == 2

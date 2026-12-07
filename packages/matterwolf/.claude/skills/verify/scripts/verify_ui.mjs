@@ -20,7 +20,7 @@
 // Compare mode (--compare <base_url>): the differential oracle. The same plan runs against the usual target (the "head":
 // plan.base_url / $VERIFY_BASE_URL / $MM_URL) and against <base_url> (the "base"), one after the other, with the same
 // credentials env and the same steps. Code decides, never a model: every {"capture": {"api": PATH}} body, every snapshot
-// and every expect result of the two runs is compared after normalisation (26-character ids, *_at / *At / timestamp
+// and every expect result of the two runs is compared after normalisation (26-character ids, *_at / *At / *_update / timestamp
 // fields, ISO dates and clock times, version / build fields, the two origins and any localhost / 127.0.0.1 port, plus the plan's
 // "ignore" paths). Output is one `DIFF <step#> <json-path>: base=<v> head=<v>` line per difference (expects print as
 // `DIFF expect<N> result: ...`), then one verdict line:
@@ -76,10 +76,18 @@
 //                                                  indexes arrays, "*" matches any run of characters, a path also
 //                                                  covers everything under it)
 //   "expect": [ at least one of
-//     {"visible": LOC} | {"text": LOC, "contains": "x"} | {"count": LOC, "min"?: 1} |
+//     {"visible": LOC} | {"text": LOC, "contains": "x"} | {"count": LOC, "min"?: 1, "max"?: 0} |
 //     {"api": {"path": "/api/v4/users/me", "method"?: "GET"|"POST"|"PUT"|"PATCH"|"DELETE", "body"?: ...,
-//              "status"?: 200, "json_has"?: {"username": "sysadmin"}}} ]
+//              "status"?: 200, "json_has"?: {"username": "sysadmin"} | [{"username": "sysadmin"}],
+//              "json_lacks"?: {"username": "gone"} | [{"username": "gone"}]}} ]
 // }
+// json_has / json_lacks take a partial pattern (object or array, $var allowed). Nested arrays match exactly (same length,
+// element by element). A top-level array pattern, or {"$contains": [...]} anywhere inside a pattern, matches an array
+// that holds, for each pattern element, a distinct element matching it, in any order and with extras allowed. json_has
+// must match the body. json_lacks fails when any pattern element (the object itself, or each top-level array element)
+// matches the body (an object) or any element of the body (an array); a pattern that is {} or [] is rejected.
+// count: without "max" it waits for at least "min" (default 1) matches; "max" (>= 0, so {"count": LOC, "max": 0} means
+// absent) waits for at most that many, after the page settles, and "min" is then optional.
 // LOC: exactly one of {"role": "button", "name"?: "Save", "exact"?: true} | {"testid"} | {"label"} | {"placeholder"} |
 //      {"text"} | {"css"}, plus an optional integer "nth" (not in "count", which counts every match). Locators are
 //      strict by default: omitting "nth" requires a unique match.
@@ -108,7 +116,7 @@ const DEFAULT_BASE = 'http://localhost:8065';
 const LOC_KINDS = ['role', 'testid', 'label', 'placeholder', 'text', 'css'];
 const STEP_EXTRAS = {goto: [], click: [], fill: ['value'], press: ['on'], select: ['value'], check: [], wait_for: [],
     drag: [], mouse_up: [], snapshot: [], capture: []};
-const EXPECT_EXTRAS = {visible: [], text: ['contains'], count: ['min'], api: []};
+const EXPECT_EXTRAS = {visible: [], text: ['contains'], count: ['min', 'max'], api: []};
 const API_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 const MAX_BODY_BYTES = 65536;
 const MAX_DRAG_OFFSET = 2000;
@@ -196,7 +204,7 @@ function isApiPath(p, origin, allowVars = false) {
 }
 
 function checkApiSpec(spec, origin, where, allowExpectKeys = false) {
-    const allowedKeys = allowExpectKeys ? ['path', 'method', 'body', 'status', 'json_has'] : ['path', 'method', 'body'];
+    const allowedKeys = allowExpectKeys ? ['path', 'method', 'body', 'status', 'json_has', 'json_lacks'] : ['path', 'method', 'body'];
     if (!isObj(spec) || Object.keys(spec).some((k) => !allowedKeys.includes(k))) {
         throw new PlanError(`${where}: api takes only ${allowedKeys.join(', ')}`);
     }
@@ -287,6 +295,19 @@ function exactlyOne(obj, table, where) {
         throw new PlanError(`${where}: unknown key(s) ${unknown.join(', ')} for ${kinds[0]}`);
     }
     return kinds[0];
+}
+
+function checkContainsNonEmpty(val, where) {
+    if (Array.isArray(val)) {
+        val.forEach((v) => checkContainsNonEmpty(v, where));
+        return;
+    }
+    if (isObj(val)) {
+        if ('$contains' in val && (!Array.isArray(val.$contains) || val.$contains.length === 0)) {
+            throw new PlanError(`${where}: $contains must be a non-empty array`);
+        }
+        Object.values(val).forEach((v) => checkContainsNonEmpty(v, where));
+    }
 }
 
 export function validatePlan(plan, env = process.env) {
@@ -411,8 +432,16 @@ export function validatePlan(plan, env = process.env) {
             if ('status' in api && !(Number.isInteger(api.status) && api.status >= 100 && api.status < 500)) {
                 throw new PlanError(`${where}: api.status must be an integer from 100 to 499 (a server error always fails)`);
             }
-            if ('json_has' in api && !isObj(api.json_has)) {
-                throw new PlanError(`${where}: api.json_has must be an object`);
+            for (const key of ['json_has', 'json_lacks']) {
+                if (key in api && !(Array.isArray(api[key]) || isObj(api[key]))) {
+                    throw new PlanError(`${where}: api.${key} must be an object or an array`);
+                }
+                if (key in api && (Array.isArray(api[key]) ? api[key].length : Object.keys(api[key]).length) === 0) {
+                    throw new PlanError(`${where}: api.${key} must not be empty (it would match everything)`);
+                }
+                if (key in api) {
+                    checkContainsNonEmpty(api[key], `${where}: api.${key}`);
+                }
             }
             return;
         }
@@ -425,6 +454,9 @@ export function validatePlan(plan, env = process.env) {
         }
         if (kind === 'count' && 'min' in e && !(Number.isInteger(e.min) && e.min >= 1)) {
             throw new PlanError(`${where}: min must be an integer >= 1 (0 would always pass)`);
+        }
+        if (kind === 'count' && 'max' in e && !(Number.isInteger(e.max) && e.max >= 0 && e.max >= (e.min ?? 0))) {
+            throw new PlanError(`${where}: max must be an integer >= 0 and >= min`);
         }
     });
     return {steps, base, origin, allowed};
@@ -577,15 +609,43 @@ export async function apiLogin(context, base, env) {
 }
 
 // Same semantics as Playwright's toMatchObject: objects may have extra keys, arrays must match element by element.
-export function subset(want, got) {
-    if (Array.isArray(want)) {
+export function subset(want, got, contains = false) {
+    if (want !== null && typeof want === 'object' && !Array.isArray(want) && Array.isArray(want.$contains) && Object.keys(want).length === 1) {
+        return subset(want.$contains, got, true);
+    }
+    if (Array.isArray(want) && !contains) {
         return Array.isArray(got) && got.length === want.length && want.every((w, i) => subset(w, got[i]));
+    }
+    if (Array.isArray(want)) {
+        if (!Array.isArray(got)) {
+            return false;
+        }
+        const owner = got.map(() => -1);
+        const take = (i, seen) => {
+            for (let j = 0; j < got.length; j++) {
+                if (!seen[j] && subset(want[i], got[j])) {
+                    seen[j] = true;
+                    if (owner[j] < 0 || take(owner[j], seen)) {
+                        owner[j] = i;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        return want.every((_, i) => take(i, []));
     }
     if (want !== null && typeof want === 'object') {
         return got !== null && typeof got === 'object' && !Array.isArray(got) &&
             Object.entries(want).every(([k, v]) => subset(v, got[k]));
     }
     return want === got; // JSON numbers: -0 equals 0, as in the response's own JSON
+}
+
+export function matchesAny(want, got) {
+    const wants = Array.isArray(want) ? want : [want];
+    const items = Array.isArray(got) ? got : [got];
+    return wants.some((w) => items.some((g) => subset(w, g)));
 }
 
 // Self-contained (--freeze copies it): a forward proxy on 127.0.0.1 that Chromium sends every connection through.
@@ -1083,9 +1143,10 @@ async function checkExpect(reqHost, page, base, origin, e, env, vars) {
                 const got = await poll(() => locate(page, e.text).innerText({timeout: ACTION_TIMEOUT_MS}), (t) => t.includes(e.contains));
                 return got.includes(e.contains) ? null : `text of ${JSON.stringify(e.text)} is ${JSON.stringify(got.slice(0, 200))}, want it to contain ${JSON.stringify(e.contains)}`;
             }
-            const min = e.min ?? 1;
-            const n = await poll(() => locateAll(page, e.count).count(), (c) => c >= min);
-            return n >= min ? null : `count of ${JSON.stringify(e.count)} is ${n}, want >= ${min}`;
+            const min = e.min ?? ('max' in e ? 0 : 1);
+            const max = e.max ?? Infinity;
+            const n = await poll(() => locateAll(page, e.count).count(), (c) => c >= min && c <= max);
+            return n >= min && n <= max ? null : `count of ${JSON.stringify(e.count)} is ${n}, want ${[min > 0 ? `>= ${min}` : '', 'max' in e ? `<= ${max}` : ''].filter(Boolean).join(' and ')}`;
         } catch (err) {
             if (err instanceof Error && !(err instanceof StepFailureError)) {
                 err._verifyNonTransport = true;
@@ -1101,10 +1162,19 @@ async function checkExpect(reqHost, page, base, origin, e, env, vars) {
     if (res.status() !== status) {
         return `${method} ${apiPath} returned ${res.status()}, want ${status}`;
     }
-    if (e.api.json_has) {
+    if (e.api.json_has || e.api.json_lacks) {
         const body = await res.json().catch(() => null);
-        if (!subset(e.api.json_has, body)) {
-            return `${method} ${apiPath} body lacks ${JSON.stringify(e.api.json_has)}: ${JSON.stringify(body).slice(0, 300)}`;
+        if (e.api.json_has) {
+            const want = expandBody(e.api.json_has, vars);
+            if (!subset(want, body, Array.isArray(want))) {
+                return `${method} ${apiPath} body lacks ${JSON.stringify(want)}: ${JSON.stringify(body).slice(0, 300)}`;
+            }
+        }
+        if (e.api.json_lacks) {
+            const unwanted = expandBody(e.api.json_lacks, vars);
+            if (matchesAny(unwanted, body)) {
+                return `${method} ${apiPath} body has ${JSON.stringify(unwanted)}: ${JSON.stringify(body).slice(0, 300)}`;
+            }
         }
     }
     return null;
@@ -1270,6 +1340,9 @@ export async function verify(plan, log = console.log, freezeTo = null, env = pro
         for (const [i, e] of plan.expect.entries()) {
             let why;
             try {
+                if (e.count && 'max' in e) {
+                    await afterStep();
+                }
                 why = await checkExpect(reqHost, page, base, origin, e, env, vars);
             } catch (err) {
                 why = await classifyStepErr(`expect ${i + 1}`, err, base);
@@ -1325,7 +1398,8 @@ const ISO_RE = /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[
 const CLOCK_RE = /\b\d{1,2}:\d{2}(?::\d{2})?(?:\s?[AP]M)?\b/gi;  // times of day the webapp prints ("3:33 PM")
 const DAY_RE = /\b(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day, (?:January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}\b/g;
 const LOCAL_ORIGIN_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?/g;
-const TIME_KEY_RE = /(?:_at|At|^timestamp|^Timestamp)$/;
+// Mattermost also names epoch-ms fields last_password_update / last_picture_update (model/user.go)
+const TIME_KEY_RE = /(?:_at|At|_update|^timestamp|^Timestamp)$/;
 const VERSION_KEY_RE = /^(?:[a-z_]+_)?version$|^[a-zA-Z0-9]*Version$|^build(?:[A-Z_]|$)|^Build(?:[A-Z_]|$)/;
 
 const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1575,19 +1649,37 @@ export {
     ACTION_TIMEOUT_MS,
     API_TIMEOUT_MS,
     DEFAULT_SETTLE_MS,
+    InfraError,
     MAX_BODY_BYTES,
+    PlanError,
     QUIET_MS,
     SERVER_PATH_RE,
+    apiCall,
     attachPageGuards,
+    captureApi,
+    checkApiSpec,
+    checkExpect,
+    checkLocator,
+    classifyStepErr,
     expandBody,
     expandPath,
+    firstLine,
     freeze,
+    guardArgs,
+    hasCredentials,
+    isApiPath,
     landingPageSeen,
+    loadPlaywright,
+    locate,
+    locateAll,
     locatorCall,
     normApi,
     originOf,
     readJsonPath,
+    runStep,
     sendApiRequest,
+    settleMs,
+    snapshot,
     waitSettle,
 };
 

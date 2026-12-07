@@ -260,15 +260,13 @@ def test_services_use_docker_containers_on_fixed_ports_when_docker_is_usable(mon
         return subprocess.CompletedProcess(args, rc, stdout=out, stderr="")
 
     monkeypatch.setattr(prepare, "docker_usable", lambda: True)
+    monkeypatch.setattr(prepare, "_port_free", lambda port: True)
     monkeypatch.setattr(prepare, "sh", fake_sh)
     prepare.services_up()
-    sock = os.path.realpath(prepare.sandbox_socket_dir())
-    assert ["docker", "run", "-d", "--name", "hunt-pg", "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
-            "-p", "127.0.0.1:5432:5432", "-v", f"{sock}:/var/run/hunt:rw", "postgres:18.3",
-            "-c", "max_connections=400", "-c", "unix_socket_directories=/var/run/hunt"] in calls
-    assert ["docker", "run", "-d", "--name", "hunt-redis", "-p", "127.0.0.1:6379:6379",
-            "-v", f"{sock}:/var/run/hunt:rw", "redis:7", "--unixsocket", "/var/run/hunt/redis.sock",
-            "--unixsocketperm", "777"] in calls
+    assert ["docker", "run", "-d", "--name", "hunt-pg", "--label", f"matterwolf.pg_hba={prepare.PG_HBA_LABEL}",
+            "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-p", "127.0.0.1:5432:5432", "postgres:18.3",
+            "-c", "max_connections=400"] in calls
+    assert ["docker", "run", "-d", "--name", "hunt-redis", "-p", "127.0.0.1:6379:6379", "redis:7"] in calls
     assert not any(c[:1] == ["pg_isready"] for c in calls)  # the host tools were not needed
 
 
@@ -280,9 +278,10 @@ def test_without_docker_services_use_the_host_tools(monkeypatch):
         return subprocess.CompletedProcess(args, 0, stdout="PONG" if args[0] == "redis-cli" else "", stderr="")
 
     monkeypatch.setattr(prepare, "docker_usable", lambda: False)
-    monkeypatch.setattr(prepare, "sh", fake_sh)
+    monkeypatch.setattr(prepare, "_pg_answers", lambda: True)
+    monkeypatch.setattr(prepare, "_redis_pong", lambda: True)
     prepare.services_up()
-    assert calls == [["pg_isready", "-h", "localhost"], ["pg_isready", "-h", "localhost"], ["redis-cli", "ping"]]
+    assert calls == []  # TCP probes answered immediately; no start_pg.sh or redis-server needed
 
 
 # ------------------------------------------------------------------ report.py
@@ -382,7 +381,9 @@ def test_end_to_end_go_bug_driver_writes_findings_audit_and_telemetry_and_resume
             "dispatch"} <= stages
     assert all(r["exit"] == "ok" for r in rows)
     calls_first = log.read_text().splitlines()
-    assert {"A", "B", "vet"} <= set(calls_first)
+    assert {"A", "vet"} <= set(calls_first)
+    assert "B" not in calls_first
+    assert (hdir / "B" / "skipped.json").is_file()
     assert "D" not in calls_first
     # Resume: every output exists, so nothing is dispatched again and the findings are unchanged.
     assert _run_driver(monkeypatch, tmp_path, "master..feature", responses, log, cmd) == 0

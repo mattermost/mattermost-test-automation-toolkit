@@ -254,3 +254,30 @@ def test_normalize_json_preserves_multiple_id_keyed_entries():
     assert len(no_collide["posts"]) == 3 and {"msg": "literal"} in no_collide["posts"].values()
     reordered = json.loads(_module("m.diffLines('First\\nSecond', 'Second\\nFirst')"))
     assert reordered and any("First" in json.dumps(d) for d in reordered)
+
+
+@needs_node
+def test_wp4_nested_empty_contains_rejected_and_check_feature_map(tmp_path):
+    # Recursive empty $contains rejected in validatePlan
+    for bad in ({"$contains": []}, {"items": {"$contains": []}}, {"items": {"$contains": "not-array"}}):
+        with pytest.raises(subprocess.CalledProcessError):
+            _module(f"m.validatePlan({{steps: [], expect: [{{api: {{path: '/api/v4/x', json_has: {json.dumps(bad)}}}}}]}})")
+        with pytest.raises(subprocess.CalledProcessError):
+            _module(f"m.validatePlan({{steps: [], expect: [{{api: {{path: '/api/v4/x', json_lacks: {json.dumps(bad)}}}}}]}})")
+
+    # check_feature_map.mjs validates pinned sha against synthetic webapp git repo
+    repo = tmp_path / "mm"
+    (repo / "webapp" / "src").mkdir(parents=True)
+    (repo / "webapp" / "src" / "a.tsx").write_text('<button data-testid="real-btn" id="real-id" />\n')
+    for cmd in (["init", "-q"], ["config", "user.email", "a@b.c"], ["config", "user.name", "a"],
+                ["add", "-A"], ["commit", "-qm", "init"]):
+        subprocess.run(["git", "-C", str(repo), *cmd], check=True)
+    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    fm = tmp_path / "FEATURE_MAP.md"
+    fm.write_text(f"Pin: mattermost/mattermost@{sha}\n\n## Sec\n- `testid real-btn` and `css #real-id`\n")
+    chk = VERIFY_UI.with_name("check_feature_map.mjs")
+    ok = subprocess.run(["node", str(chk), str(repo), str(fm)], capture_output=True, text=True, check=False)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    fm.write_text(f"Pin: mattermost/mattermost@{sha}\n\n## Sec\n- `testid missing-btn`\n")
+    bad_p = subprocess.run(["node", str(chk), str(repo), str(fm)], capture_output=True, text=True, check=False)
+    assert bad_p.returncode == 1 and "MISSING missing-btn" in bad_p.stdout

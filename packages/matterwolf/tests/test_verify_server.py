@@ -238,3 +238,52 @@ def test_images_pull_failure_raises_infra_error(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         pr_server.run_cli(["images", "40100", "--pull"])
     assert exc.value.code == 2
+
+
+def test_wp4_pair_up_down_fixes_slot_ports_network_pr_len_password_127_and_default_branch(monkeypatch):
+    # 1. >=7-digit PR number treated as PR (not SHA); default branch resolved dynamically
+    gh_calls: list[str] = []
+
+    def fake_gh(path: str):
+        gh_calls.append(path)
+        if path == f"repos/{pr_server.REPO}":
+            return {"default_branch": "main"}
+        if path == f"repos/{pr_server.REPO}/pulls/1234567":
+            return {"head": {"sha": "a" * 40}, "base": {"sha": "b" * 40}}
+        if "/compare/" in path:
+            return {"merge_base_commit": {"sha": "c" * 40}}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(pr_server, "gh_json", fake_gh)
+    monkeypatch.setattr(pr_server, "published", lambda _img: True)
+    imgs, sub = pr_server.resolve_pair_images("1234567", "master")
+    assert sub is None
+    assert imgs == {"head": f"{pr_server.IMAGE_REPO}:aaaaaaa", "base": f"{pr_server.IMAGE_REPO}:main"}
+
+    # 2. pair_up uses --slot/--head-port/--base-port, 127.0.0.1 consistently, VERIFY_MEMBER_PASSWORD, and pair_down removes network
+    docker_cmds: list[list[str]] = []
+    pinged: list[tuple[str, int, str]] = []
+    seeded: list[tuple[str, str, str]] = []
+    monkeypatch.setenv("VERIFY_USER", "admin")
+    monkeypatch.setenv("VERIFY_PASSWORD", "secretpw")
+    monkeypatch.setattr(pr_server, "resolve_pair_images", lambda _t, _b: ({"head": "h:1", "base": "b:1"}, None))
+    monkeypatch.setattr(pr_server, "pull", lambda _img: None)
+    monkeypatch.setattr(pr_server, "docker", lambda *a: docker_cmds.append(list(a)) or type("P", (), {"returncode": 0, "stderr": "", "stdout": ""})())
+    monkeypatch.setattr(pr_server, "wait_ping", lambda side, port, slot="mwv": pinged.append((side, port, slot)))
+    monkeypatch.setattr(pr_server, "seed", lambda url, user, pw, *rest: seeded.append((url, user, pw)))
+
+    out = pr_server.pair_up("40163", slot="s1", ports={"head": 18068, "base": 18067})
+    assert out["VERIFY_BASE_URL"] == "http://127.0.0.1:18068"
+    assert out["VERIFY_COMPARE_URL"] == "http://127.0.0.1:18067"
+    assert out["VERIFY_MEMBER_PASSWORD"] == "secretpw"
+    assert out["slot"] == "s1"
+    assert any(c == ["network", "rm", "s1"] for c in docker_cmds)
+    assert any(c == ["network", "create", "s1"] for c in docker_cmds)
+    assert any("127.0.0.1:18068:8065" in c and "MM_SERVICESETTINGS_SITEURL=http://127.0.0.1:18068" in c for c in docker_cmds)
+    assert pinged == [("head", 18068, "s1"), ("base", 18067, "s1")]
+    assert seeded == [("http://127.0.0.1:18068", "admin", "secretpw"), ("http://127.0.0.1:18067", "admin", "secretpw")]
+
+    docker_cmds.clear()
+    pr_server.pair_down("s1")
+    assert ["rm", "-f", "-v", "s1-head", "s1-base", "s1-pg-head", "s1-pg-base"] in docker_cmds
+    assert ["network", "rm", "s1"] in docker_cmds

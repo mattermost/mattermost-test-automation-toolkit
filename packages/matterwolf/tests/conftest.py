@@ -132,7 +132,7 @@ def make_hunt(tmp: Path, name: str) -> tuple[Path, dict[str, Any]]:
     hdir = tmp / "hunt"
     prep = {"repo": str(repo), "wt": str(wt), "wt_base": str(wt_base), "merge_base": mb,
             "head": _git(repo, "rev-parse", "feature"), "hunt_dir": str(hdir)}
-    state = ctx.build("1", 1, prep, {"title": f"fixture {name}", "body": "Clamp keeps values in range."})
+    state = ctx.build("1", 1, prep, {"title": f"fixture {name}", "body": "Clamp keeps values within the configured minimum and maximum range."})
     shutil.copytree(FIX / name / "responses", hdir, dirs_exist_ok=True)
     return hdir, state
 

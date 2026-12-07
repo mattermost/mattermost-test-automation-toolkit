@@ -271,13 +271,50 @@ def _backup_prev_response(hdir: Path, tag: str) -> tuple[Path, Path]:
     return prev, kept
 
 
+_CRITICAL_PREFIXES = (
+    "server/channels/app/",
+    "server/channels/api4/",
+    "server/channels/store/",
+    "server/public/model/",
+)
+
+
+def _mode_a_tier(state: dict[str, Any]) -> str:
+    if float(state.get("max_risk") or 0.0) >= 6.0 or int(state.get("changed_lines") or 0) >= 80:
+        return "opus"
+    changed = [str(p) for p in (state.get("changed") or []) if isinstance(p, str)]
+    return "opus" if any(p.startswith(_CRITICAL_PREFIXES) for p in changed) else "sonnet"
+
+
+def _mode_b_skip_reason(ctx: dict[str, Any]) -> str:
+    if os.environ.get("HUNT_BLIND", "").strip() == "1":
+        return "HUNT_BLIND=1 (blind eval: PR description hidden)"
+    raw_pr = ctx.get("pr")
+    pr: dict[str, Any] = raw_pr if isinstance(raw_pr, dict) else {}
+    if pr.get("range"):
+        return "range target (no PR description)"
+    if len(str(pr.get("description") or "").strip()) < 40:
+        return "PR body < 40 chars"
+    return ""
+
+
 def main(pr: str, what: str, arg: str = "", tag: str = "") -> None:
     hdir = hunt_dir(pr)
     state = read_state(hdir)
     ctx = json.loads((hdir / "ctx.json").read_text())
     if what == "hunters":
-        for mode in ("A", "B"):
-            print(write(hdir, mode, hunter_system(mode, state, ctx, strategies=True), hunter_user(mode, ctx),
+        print(write(hdir, "A", hunter_system("A", state, ctx, strategies=True), hunter_user("A", ctx),
+                    HUNTER_SCHEMA, tier=_mode_a_tier(state)))
+        skip_b = _mode_b_skip_reason(ctx)
+        b_skipped = hdir / "B" / "skipped.json"
+        if skip_b:
+            for stale in ("request.json", "request.md", "request.opus.json"):
+                (hdir / "B" / stale).unlink(missing_ok=True)
+            write_json(b_skipped, {"skipped": True, "skipped_reason": skip_b})
+            print(f"[B] {skip_b}; no request written")
+        else:
+            b_skipped.unlink(missing_ok=True)
+            print(write(hdir, "B", hunter_system("B", state, ctx, strategies=True), hunter_user("B", ctx),
                         HUNTER_SCHEMA))
     elif what == "review":
         meta, user = review_threads.build_review_context(pr, hdir, state, ctx)

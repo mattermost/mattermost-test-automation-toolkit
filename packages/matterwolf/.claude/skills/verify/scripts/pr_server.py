@@ -3,11 +3,18 @@
 # See LICENSE.txt for license information.
 """A PR's server for /verify, from the mattermost repo's own e2e stack (e2e-tests/.ci): a published image, no build.
 
-usage: pr_server.py images <pr> [--pull] [--hunt-dir <path>] [--json]
+usage: pr_server.py images <pr | base...head> [--pull] [--hunt-dir <path>] [--json]
                                            print the enterprise image tags of the PR head and its merge-base;
                                            --pull pulls both at once (start it in the background when the hunt starts:
                                            a cold pull is 10-15 min, the check itself seconds); --json includes
                                            "base_substitution"; --hunt-dir (or $HUNT_DIR) records verify_server.json
+       pr_server.py pair up <pr | sha | base...head> [--base-image merge-base|master|<image>] [--flags A,B]
+                            [--flags-from-diff <base>..<head>] [--require-license] [--hunt-dir <path>]
+                            [--slot mwv] [--head-port 8068] [--base-port 8067]
+                                           start isolated head and base Docker containers (default 127.0.0.1:8068
+                                           and 127.0.0.1:8067 on network `mwv`), seed both alike, print JSON
+       pr_server.py pair down [--slot mwv]
+                                           remove pair containers and network for <slot>
        pr_server.py up <image> [--e2e <dir>] [--flags A,B] [--flags-from-diff <base>..<head>] [--require-license]
                                            run the repo stack on that image (http://localhost:8065), replacing a server
                                            on another build (its volumes are dropped), check the running build is that image, then seed an admin for /verify
@@ -54,7 +61,12 @@ from typing import Any
 REPO = os.environ.get("HUNT_REPO", "mattermost/mattermost")
 IMAGE_REPO = "mattermostdevelopment/mattermost-enterprise-edition"
 SERVER_URL = "http://localhost:8065"  # the e2e stack's fixed port (e2e-tests/.ci/server.generate.sh)
+DEFAULT_SLOT = "mwv"
+DEFAULT_PAIR_PORTS = {"head": 8068, "base": 8067}
+POSTGRES_IMAGE = "postgres:18.3"
+PING_TIMEOUT_S = 240
 MEMBER_USER = "verify_member"  # regular non-admin account seeded alongside VERIFY_USER for RBAC / permission checks
+SLOT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 STACK_ENV = {"TEST": "none", "ENABLED_DOCKER_SERVICES": "postgres inbucket"}
 # Onboarding preferences that put an overlay over the app (webapp components/onboarding_tasks/constants.ts).
 ONBOARDING_OFF = [("onboarding_task_list", "onboarding_task_list_show", "false"),
@@ -404,7 +416,8 @@ def down(e2e: Path) -> None:
         make(e2e, "stop-server", f"{IMAGE_REPO}:master")
 
 
-def record_verify_server(hdir: Path, substitution: str | None, imgs: dict[str, str] | None = None) -> Path:
+def record_verify_server(hdir: Path, substitution: str | None, imgs: dict[str, str] | None = None,
+                         urls: dict[str, str] | None = None) -> Path:
     """Persist BASE_SUBSTITUTION metadata into <hdir>/verify_server.json (clearing to null when None)."""
     hdir.mkdir(parents=True, exist_ok=True)
     path = hdir / "verify_server.json"
@@ -417,14 +430,163 @@ def record_verify_server(hdir: Path, substitution: str | None, imgs: dict[str, s
     data["base_substitution"] = substitution
     if imgs is not None:
         data["images"] = dict(imgs)
+    if urls is not None:
+        data["urls"] = dict(urls)
     path.write_text(json.dumps(data, indent=2) + "\n")
     return path
+
+
+def _validate_slot(slot: str) -> str:
+    if not SLOT_RE.match(slot):
+        raise InfraError(f"invalid --slot {slot!r}: expected lowercase [a-z0-9-] (max 32 chars)")
+    return slot
+
+
+def _pair_containers(slot: str) -> tuple[str, str, str, str]:
+    s = _validate_slot(slot)
+    return (f"{s}-head", f"{s}-base", f"{s}-pg-head", f"{s}-pg-base")
+
+
+def default_branch() -> str:
+    try:
+        name = str((gh_json(f"repos/{REPO}") or {}).get("default_branch") or "").strip()
+        return name or "master"
+    except InfraError:
+        return "master"
+
+
+def require_head(imgs: dict[str, str]) -> None:
+    if not published(imgs["head"]):
+        raise InfraError(f"no head image for {imgs['head'].rsplit(':', 1)[-1]}: {imgs['head']} is not published "
+                         "(a community fork PR, or CI has not built it yet)")
+
+
+def docker(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, check=False)
+
+
+def mm_env(side: str, flags: list[str], port: int, slot: str = DEFAULT_SLOT) -> list[str]:
+    pairs = [
+        "MM_SQLSETTINGS_DRIVERNAME=postgres",
+        f"MM_SQLSETTINGS_DATASOURCE=postgres://mmuser:mostest@{slot}-pg-{side}:5432/mattermost?sslmode=disable&connect_timeout=10",
+        f"MM_SERVICESETTINGS_SITEURL=http://127.0.0.1:{port}",
+        "MM_SERVICESETTINGS_ALLOWEDUNTRUSTEDINTERNALCONNECTIONS=localhost 127.0.0.1",
+        "MM_SERVICESETTINGS_ENABLEINCOMINGWEBHOOKS=true",
+        "MM_SERVICESETTINGS_ENABLEOUTGOINGWEBHOOKS=true",
+        "MM_SERVICESETTINGS_ENABLEPOSTUSERNAMEOVERRIDE=true",
+        "MM_PLUGINSETTINGS_AUTOMATICPREPACKAGEDPLUGINS=false",
+        "MM_PLUGINSETTINGS_ENABLE=false",
+        "MM_LOGSETTINGS_CONSOLELEVEL=WARN",
+        *(f"MM_FEATUREFLAGS_{f.upper()}=true" for f in flags),
+    ]
+    return [a for p in pairs for a in ("-e", p)]
+
+
+def start_side(side: str, image: str, flags: list[str], port: int, slot: str = DEFAULT_SLOT) -> None:
+    runs = [
+        ["run", "-d", "--name", f"{slot}-pg-{side}", "--network", slot, "-e", "POSTGRES_USER=mmuser",
+         "-e", "POSTGRES_PASSWORD=mostest", "-e", "POSTGRES_DB=mattermost", POSTGRES_IMAGE],
+        ["run", "-d", "--name", f"{slot}-{side}", "--network", slot, "--platform", "linux/amd64",
+         "-p", f"127.0.0.1:{port}:8065", *mm_env(side, flags, port, slot), image],
+    ]
+    for argv in runs:
+        p = docker(*argv)
+        if p.returncode:
+            raise InfraError(f"docker {' '.join(argv[:4])} failed: {(p.stderr.strip().splitlines() or ['?'])[-1]}")
+
+
+def wait_ping(side: str, port: int, timeout: float = PING_TIMEOUT_S, slot: str = DEFAULT_SLOT) -> None:
+    url = f"http://127.0.0.1:{port}/api/v4/system/ping"
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            request("GET", url, timeout=5)
+            return
+        except (urllib.error.URLError, OSError, ValueError):
+            time.sleep(2)
+    tail = docker("logs", "--tail", "30", f"{slot}-{side}")
+    raise InfraError(f"{side} server on 127.0.0.1:{port} not up after {timeout:.0f}s:\n{(tail.stdout + tail.stderr)[-1500:]}")
+
+
+def pair_down(slot: str = DEFAULT_SLOT) -> None:
+    s = _validate_slot(slot)
+    docker("rm", "-f", "-v", *_pair_containers(s))
+    docker("network", "rm", s)
+
+
+def resolve_pair_images(target: str, base_image: str | None) -> tuple[dict[str, str], str | None]:
+    branch = default_branch()
+    if ".." not in target and not (target.isdigit() and len(target) <= 8):
+        head = gh_json(f"repos/{REPO}/commits/{target}")["sha"]
+        mb = gh_json(f"repos/{REPO}/compare/{branch}...{head}")["merge_base_commit"]["sha"]
+        imgs = {"head": image_for(head), "base": image_for(mb)}
+    else:
+        imgs = pr_images(target)
+    require_head(imgs)
+    if base_image in (None, "merge-base"):
+        return substitute_base(imgs)
+    return {**imgs, "base": f"{IMAGE_REPO}:{branch}" if base_image == "master" else base_image}, None
+
+
+def pair_up(target: str, base_image: str | None = None, flags: list[str] | tuple[str, ...] = (),
+            require_license: bool = False, *, slot: str = DEFAULT_SLOT,
+            ports: dict[str, int] | None = None) -> dict[str, Any]:
+    s = _validate_slot(slot)
+    pair_ports = dict(ports or DEFAULT_PAIR_PORTS)
+    if pair_ports["head"] == pair_ports["base"]:
+        raise InfraError(f"--head-port and --base-port must differ (both {pair_ports['head']})")
+    user, password = os.environ.get("VERIFY_USER"), os.environ.get("VERIFY_PASSWORD")
+    if not (user and password):
+        raise InfraError("set VERIFY_USER and VERIFY_PASSWORD (the admin /verify will log in as)")
+    flags = sorted(set(flags), key=str.upper)
+    license_text = read_license()
+    if require_license and not license_text:
+        raise InfraError("--require-license: set MM_LICENSE_FILE (a path) or MM_LICENSE (the license text)")
+    imgs, substitution = resolve_pair_images(target, base_image)
+    for side in ("head", "base"):
+        err = pull(imgs[side])
+        if err:
+            raise InfraError(f"{side} image {imgs[side]}: {err}")
+    pair_down(s)
+    net_res = docker("network", "create", s)
+    if net_res.returncode:
+        raise InfraError(f"docker network create {s} failed: {(net_res.stderr.strip().splitlines() or ['?'])[-1]}")
+    for side in ("head", "base"):
+        start_side(side, imgs[side], flags, pair_ports[side], s)
+    for side in ("head", "base"):
+        wait_ping(side, pair_ports[side], slot=s)
+    for side in ("head", "base"):
+        url = f"http://127.0.0.1:{pair_ports[side]}"
+        seed(url, user, password, license_text) if license_text else seed(url, user, password)
+    return {
+        "VERIFY_BASE_URL": f"http://127.0.0.1:{pair_ports['head']}",
+        "VERIFY_COMPARE_URL": f"http://127.0.0.1:{pair_ports['base']}",
+        "head": imgs["head"],
+        "base": imgs["base"],
+        "base_substituted": substitution,
+        "flags": flags,
+        "license": "uploaded" if license_text else "none",
+        "slot": s,
+        "VERIFY_MEMBER_USER": MEMBER_USER,
+        "VERIFY_MEMBER_PASSWORD": password,
+    }
+
+
+def _parse_port(raw: str, flag: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as e:
+        raise InfraError(f"invalid {flag} {raw!r}: expected integer port") from e
+    if not (1 <= val <= 65535):
+        raise InfraError(f"invalid {flag} {val}: expected 1..65535")
+    return val
 
 
 def main(argv: list[str]) -> None:
     argv = list(argv)
     opts: dict[str, str] = {}
-    for name in ("--e2e", "--flags", "--flags-from-diff", "--hunt-dir"):
+    for name in ("--e2e", "--flags", "--flags-from-diff", "--hunt-dir", "--base-image",
+                 "--slot", "--head-port", "--base-port"):
         if name in argv:
             i = argv.index(name)
             if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
@@ -437,13 +599,21 @@ def main(argv: list[str]) -> None:
     json_out = "--json" in argv
     args = [a for a in argv if a not in ("--require-license", "--pull", "--json")]
     cmd = args[:1]
-    if (("--flags" in opts or "--flags-from-diff" in opts) or require_license) and cmd != ["up"]:
+    pair_up_cmd = args[:2] == ["pair", "up"]
+    pair_down_cmd = args == ["pair", "down"]
+    if (("--flags" in opts or "--flags-from-diff" in opts) or require_license) and not (cmd == ["up"] or pair_up_cmd):
         sys.exit(__doc__)
-    if (pull_too or "--hunt-dir" in opts or json_out) and cmd != ["images"]:
+    if ("--base-image" in opts or "--head-port" in opts or "--base-port" in opts) and not pair_up_cmd:
         sys.exit(__doc__)
+    if "--slot" in opts and not (pair_up_cmd or pair_down_cmd):
+        sys.exit(__doc__)
+    if (pull_too or json_out) and cmd != ["images"]:
+        sys.exit(__doc__)
+    if "--hunt-dir" in opts and cmd != ["images"] and not pair_up_cmd:
+        sys.exit(__doc__)
+    hunt_dir_raw = opts.get("--hunt-dir") or os.environ.get("HUNT_DIR")
     if cmd == ["images"] and len(args) == 2:
         imgs, substitution = substitute_base(pr_images(args[1]))
-        hunt_dir_raw = opts.get("--hunt-dir") or os.environ.get("HUNT_DIR")
         if hunt_dir_raw:
             record_verify_server(Path(hunt_dir_raw), substitution, imgs)
         if json_out:
@@ -473,6 +643,23 @@ def main(argv: list[str]) -> None:
         up(args[1], e2e, **extra)
     elif args == ["down"]:
         down(e2e)
+    elif pair_up_cmd and len(args) == 3:
+        flags = parse_flags(opts.get("--flags", "")) if "--flags" in opts else []
+        if "--flags-from-diff" in opts:
+            flags = sorted({*flags, *flags_from_diff(opts["--flags-from-diff"])}, key=str.upper)
+        slot = opts.get("--slot", DEFAULT_SLOT)
+        ports = {
+            "head": _parse_port(opts["--head-port"], "--head-port") if "--head-port" in opts else DEFAULT_PAIR_PORTS["head"],
+            "base": _parse_port(opts["--base-port"], "--base-port") if "--base-port" in opts else DEFAULT_PAIR_PORTS["base"],
+        }
+        result = pair_up(args[2], opts.get("--base-image"), flags, require_license, slot=slot, ports=ports)
+        if hunt_dir_raw:
+            record_verify_server(Path(hunt_dir_raw), result["base_substituted"],
+                                 {"head": result["head"], "base": result["base"]},
+                                 {"head": result["VERIFY_BASE_URL"], "base": result["VERIFY_COMPARE_URL"]})
+        print(json.dumps(result))
+    elif pair_down_cmd:
+        pair_down(opts.get("--slot", DEFAULT_SLOT))
     else:
         sys.exit(__doc__)
 

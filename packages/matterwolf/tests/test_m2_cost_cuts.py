@@ -13,6 +13,7 @@ import build_requests
 import ctx
 import dispatch
 import hunt
+import prefilter
 import prepare
 import pytest
 import report
@@ -140,6 +141,115 @@ def test_parse_modes_rejects_invalid_and_cli_returns_1():
     assert hunt.main(["hunt.py", "master..feature", "--modes", "Z"]) == 1
 
 
+def test_wp2_effort_args_prefilter_tier_routing_mode_b_skip_and_skeptic_reserve(tmp_path, monkeypatch):
+    # 1. effort_args default + override + scrub DISABLE_PROMPT_CACHING when no_prompt_cache=False
+    monkeypatch.setenv("HUNT_TRUSTED_REF", trusted.WORKTREE)
+    monkeypatch.delenv("HUNT_EFFORT", raising=False)
+    assert dispatch.effort_args() == ["--effort", "high"]
+    monkeypatch.setenv("HUNT_EFFORT", "none")
+    assert dispatch.effort_args() == []
+    monkeypatch.delenv("HUNT_EFFORT", raising=False)
+
+    envs: list[dict[str, str]] = []
+    monkeypatch.setenv("DISABLE_PROMPT_CACHING", "1")
+    monkeypatch.delenv("HUNT_DISPATCH_CMD", raising=False)
+
+    def fake_run(argv, **kw):
+        envs.append(kw.get("env", {}))
+        return subprocess.CompletedProcess(argv, 0, stdout=_inline_cli_json({"files": [], "tests": []}), stderr="")
+
+    monkeypatch.setattr(dispatch.subprocess, "run", fake_run)
+    hdir = tmp_path / "npc"
+    req = build_requests.write(hdir, "A", "sys", {"x": 1}, build_requests.HUNTER_SCHEMA)
+    dispatch.dispatch(req, hdir=hdir, tag="A", no_prompt_cache=False)
+    assert "DISABLE_PROMPT_CACHING" not in envs[-1]
+
+    # 2. JSX role="..." & JS parseInt/parseFloat don't inflate risk; Go RBAC/parse untouched
+    assert prefilter.risk(prefilter.FileDiff("webapp/channels/src/a.tsx", 5, 0, '+<div role="button" />')) == 0.0
+    assert prefilter.risk(prefilter.FileDiff("webapp/channels/src/a.ts", 5, 0, "+const n = parseInt(s, 10);\n")) == 0.0
+    assert prefilter.risk(prefilter.FileDiff("server/channels/app/auth.go", 2, 0, '+if role == "admin" {}')) >= 10.0
+
+    # 3. Auto-Opus routing for Mode A on max_risk >= 6.0 / critical dir / >= 80 changed lines; B/R stay sonnet
+    hr = tmp_path / "route"
+    for name, st_extra in (
+        ("risk", {"max_risk": 6.0, "changed_lines": 5, "changed": ["pkg/a.go"]}),
+        ("crit", {"max_risk": 3.0, "changed_lines": 5, "changed": ["server/channels/store/x.go"]}),
+        ("big", {"max_risk": 3.0, "changed_lines": 80, "changed": ["pkg/a.go"]}),
+    ):
+        hd = hr / name
+        write_json(hd / "state.json", {
+            "pr": "1", "wt": str(tmp_path), "wt_base": str(tmp_path), "head": "h", "merge_base": "b",
+            "targets": [{"lang": "go", "dir": "pkg", "path": "pkg/hunt_hunt<mode>_test.go", "package": "pkg"}],
+            **st_extra,
+        })
+        write_json(hd / "ctx.json", {
+            "pr": {"number": 1, "title": "t", "description": "Sufficiently detailed PR body describing invariant changes clearly."},
+            "diff_production_code": "", "changed_files_head_source": [],
+            "sibling_tests_and_helpers": [], "callers": [], "your_test_files": [],
+            "all_changed_files": [], "pr_tests_diff": [], "neighbors_same_file": [], "changed_functions_base_source": [],
+        })
+        monkeypatch.setattr(build_requests, "hunt_dir", lambda _pr, d=hd: d)
+        build_requests.main("1", "hunters")
+        assert json.loads((hd / "A" / "request.json").read_text())["tier"] == "opus", name
+        assert json.loads((hd / "B" / "request.json").read_text())["tier"] == "sonnet", name
+
+    # 4. Mode B skips at $0 with B/skipped.json on range, HUNT_BLIND=1, and short PR body
+    for reason_tag, ctx_pr, blind in (
+        ("range", {"number": 0, "title": "r", "description": "Long enough range commit summary here........", "range": "a...b"}, False),
+        ("short", {"number": 1, "title": "t", "description": "too short"}, False),
+        ("blind", {"number": 1, "title": "t", "description": "Long enough PR description explaining invariant."}, True),
+    ):
+        hd = hr / reason_tag
+        write_json(hd / "state.json", {
+            "pr": "1", "wt": str(tmp_path), "wt_base": str(tmp_path), "head": "h", "merge_base": "b",
+            "targets": [{"lang": "go", "dir": "pkg", "path": "pkg/hunt_hunt<mode>_test.go", "package": "pkg"}],
+        })
+        write_json(hd / "ctx.json", {
+            "pr": ctx_pr, "diff_production_code": "", "changed_files_head_source": [],
+            "sibling_tests_and_helpers": [], "callers": [], "your_test_files": [],
+            "all_changed_files": [], "pr_tests_diff": [], "neighbors_same_file": [], "changed_functions_base_source": [],
+        })
+        if blind:
+            monkeypatch.setenv("HUNT_BLIND", "1")
+        else:
+            monkeypatch.delenv("HUNT_BLIND", raising=False)
+        monkeypatch.setattr(build_requests, "hunt_dir", lambda _pr, d=hd: d)
+        build_requests.main("1", "hunters")
+        assert not (hd / "B" / "request.json").exists() and (hd / "B" / "skipped.json").is_file(), reason_tag
+    monkeypatch.delenv("HUNT_BLIND", raising=False)
+
+    # 5. Skeptic $1.50 budget reservation stops A/B/R at $6.50 on default $8 budget while vet can still run
+    import telemetry
+    hb = tmp_path / "bud"
+    telemetry.record(hb, "dispatch", tag="A", cost_usd=6.60)
+    monkeypatch.delenv("HUNT_BUDGET_USD", raising=False)
+    monkeypatch.setattr(hunt.dispatch, "dispatch", lambda *a, **k: dispatch.DispatchResult(status="ok"))
+    req_b = build_requests.write(hb, "B", "sys", {"x": 1}, build_requests.HUNTER_SCHEMA)
+    req_v = build_requests.write(hb, "vet", "sys", {"x": 1}, build_requests.HUNTER_SCHEMA)
+    ok_b, _, _ = hunt.dispatch_with_result(hb, "B", req_b)
+    ok_v, _, _ = hunt.dispatch_with_result(hb, "vet", req_v)
+    assert ok_b is False and ok_v is True
+    assert "hunter_budget" in json.loads((hb / "driver.json").read_text())["gaps"]
+
+
+def test_wp2_early_gate_zero_huntable_writes_gate_and_hunt_done(tmp_path, monkeypatch):
+    # Early $0 gate writes gate.json + hunt_done.json on 0-huntable diff and skips second run cleanly
+    repo = make_repo(
+        tmp_path / "gate_repo",
+        {"calc/calc_test.go": "package calc\n"},
+        {"calc/calc_test.go": "package calc\nfunc TestX() {}\n"},
+        head_msg="test only change",
+    )
+    monkeypatch.setenv("HUNT_MM", str(repo))
+    monkeypatch.setenv("HUNT_TRUSTED_REF", trusted.WORKTREE)
+    assert hunt.main(["hunt.py", "master..feature"]) == 0
+    gh = hunt_dir("master..feature")
+    assert json.loads((gh / "gate.json").read_text())["skip"] is True
+    assert (gh / "hunt_done.json").is_file()
+    assert not (gh / "old_tests.json").exists() and not (gh / "pr_tests.json").exists()
+    assert hunt.main(["hunt.py", "master..feature"]) == 0
+
+
 # ------------------------------------------------------------------ Step 4: Sonnet default, Skeptic Opus, --model, Schema & Escalation
 
 def test_request_tiers_default_sonnet_skeptic_opus_and_retry_repair_preserve(tmp_path, monkeypatch):
@@ -149,7 +259,7 @@ def test_request_tiers_default_sonnet_skeptic_opus_and_retry_repair_preserve(tmp
         "targets": [{"lang": "go", "dir": "calc", "path": "calc/hunt_hunt<mode>_test.go", "package": "calc"}],
     })
     write_json(hdir / "ctx.json", {
-        "pr": {"number": 1, "title": "t", "description": "d"},
+        "pr": {"number": 1, "title": "t", "description": "Fix range validation bug across callers so boundary clamping works."},
         "diff_production_code": "", "changed_files_head_source": [],
         "sibling_tests_and_helpers": [], "callers": [], "your_test_files": [],
         "all_changed_files": [], "pr_tests_diff": [], "neighbors_same_file": [], "changed_functions_base_source": [],

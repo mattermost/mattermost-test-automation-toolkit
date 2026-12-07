@@ -52,10 +52,11 @@ def _fake_sandbox(monkeypatch):
 def test_sandbox_run_docker_argv_is_locked_down_and_leaks_no_host_token(monkeypatch, tmp_path):
     calls = _fake_sandbox(monkeypatch)
     monkeypatch.setattr(hunt_common, "docker_usable", lambda: True)
+    monkeypatch.setattr(hunt_common, "sandbox_network", lambda: "hunt-net")
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_leak")
     hunt_common.sandbox_run(["go", "test", "./..."], tmp_path, rw_paths=[tmp_path])
     argv = next(c for c in calls if c[:2] == ["docker", "run"])
-    assert {"--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges"} <= set(argv)
+    assert {"--network=hunt-net", "--cap-drop=ALL", "--security-opt=no-new-privileges"} <= set(argv)
     assert not any("GITHUB_TOKEN" in a or "ghp_leak" in a for a in argv)
 
 
@@ -79,15 +80,29 @@ def _webapp(tmp_path: Path, *, patches: bool) -> Path:
 
 def test_npm_ci_ignores_scripts_and_patches_inside_sandbox(monkeypatch, tmp_path):
     web = _webapp(tmp_path, patches=True)
-    plain: list[list[str]] = []
-    boxed: list[list[str]] = []
-    monkeypatch.setattr(prepare, "sh", lambda args, cwd, **kw: plain.append(list(args)))
-    monkeypatch.setattr(prepare, "sandbox_run", lambda args, cwd, **kw: boxed.append(list(args)))
+    host: list[list[str]] = []
+    boxed: list[tuple[list[str], dict]] = []
+    monkeypatch.setattr(prepare, "sh", lambda args, cwd, **kw: host.append(list(args)))
+    monkeypatch.setattr(prepare, "sandbox_run", lambda args, cwd, **kw: boxed.append((list(args), kw)))
+
+    # Host mode (conftest sets HUNT_ALLOW_UNSANDBOXED=1)
     prepare.npm_ci_for_lock(web)
-    assert plain == [["npm", "ci", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"]]
-    assert boxed == [["node_modules/.bin/patch-package"]]
     prepare.npm_ci_for_lock(web)
-    assert len(plain) == 1 and len(boxed) == 1
+    assert host == [
+        ["npm", "ci", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"],
+        ["node_modules/.bin/patch-package"],
+    ]
+    assert boxed == []
+
+    # Switching to sandboxed mode reinstalls with Linux bindings and never mounts sandbox-gomodcache
+    monkeypatch.delenv("HUNT_ALLOW_UNSANDBOXED")
+    prepare.npm_ci_for_lock(web)
+    prepare.npm_ci_for_lock(web)
+    assert len(boxed) == 2
+    assert boxed[0][0] == ["npm", "ci", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"]
+    assert boxed[0][1]["network"] is True and boxed[0][1]["mount_gomodcache"] is False
+    assert boxed[1][0] == ["node_modules/.bin/patch-package"]
+    assert boxed[1][1]["network"] is False
 
 
 def test_wrap_untrusted_neutralises_embedded_closing_tag():
@@ -238,14 +253,15 @@ def test_base_trusted_check_runs_the_trusted_ref_copy_not_the_worktree_copy(monk
 def test_sandbox_run_mounts_git_read_only_and_pins_offline_go(monkeypatch, tmp_path):
     calls = _fake_sandbox(monkeypatch)
     monkeypatch.setattr(hunt_common, "docker_usable", lambda: True)
+    monkeypatch.setattr(hunt_common, "sandbox_network", lambda: "hunt-net")
     monkeypatch.delenv("HUNT_SANDBOX_IMAGE", raising=False)
     monkeypatch.setenv("TEST_DATABASE_POSTGRESQL_DSN", "postgres://mmuser@localhost:5432/x")
     wt, other = (tmp_path / "wt").resolve(), (tmp_path / "other").resolve()
     (wt / "server").mkdir(parents=True)
     (wt / ".git").write_text("gitdir: /elsewhere\n")
     (wt / "server" / "go.mod").write_text("module m\n\ngo 1.27.3\n")
+    (wt / ".nvmrc").write_text("v24.11.1\n")
     (other / ".git").mkdir(parents=True)
-    hunt_common.sandbox_socket_dir().mkdir(parents=True)
     hunt_common.sandbox_run(["go", "test"], other, rw_paths=[wt])  # cwd outside rw_paths: mounted rw, its .git ro
     argv = next(c for c in calls if c[:2] == ["docker", "run"])
     mounts = [argv[i + 1] for i, a in enumerate(argv) if a == "-v"]
@@ -253,18 +269,24 @@ def test_sandbox_run_mounts_git_read_only_and_pins_offline_go(monkeypatch, tmp_p
         assert f"{root}:{root}:rw" in mounts and f"{root}/.git:{root}/.git:ro" in mounts
         assert mounts.index(f"{root}/.git:{root}/.git:ro") > mounts.index(f"{root}:{root}:rw")
     assert any(m.endswith(":/go/pkg/mod:ro") for m in mounts)
-    assert "--network=none" in argv and "GOPROXY=off" in argv and "GOTOOLCHAIN=local" in argv
-    sock = hunt_common._DEFAULT_SOCKET_DATASOURCE
-    assert f"TEST_DATABASE_POSTGRESQL_DSN={sock}" in argv and f"MM_SQLSETTINGS_DATASOURCE={sock}" in argv
+    assert "--network=hunt-net" in argv and "GOPROXY=off" in argv and "GOTOOLCHAIN=local" in argv
+    assert "IS_CI=true" in argv and "MM_SQLSETTINGS_DRIVERNAME=postgres" in argv
+    dsn = hunt_common._SANDBOX_DSN
+    assert f"TEST_DATABASE_POSTGRESQL_DSN={dsn}" in argv and f"MM_SQLSETTINGS_DATASOURCE={dsn}" in argv
+    assert "TEST_REDIS_ADDR=hunt-redis:6379" in argv
     assert any(a.startswith("--memory=") for a in argv) and "--pids-limit=4096" in argv
     assert ["docker", "image", "inspect", "matterwolf-sandbox:local"] in calls  # cwd `other` has no server/go.mod
     calls.clear()
-    hunt_common.sandbox_run(["go", "mod", "download"], wt, rw_paths=[wt], fetch_modules=True)
+    hunt_common.sandbox_run(["go", "mod", "download"], wt, rw_paths=[wt], network=True)
     argv = next(c for c in calls if c[:2] == ["docker", "run"])
-    assert ["docker", "image", "inspect", "matterwolf-sandbox:go1.27.3"] in calls
-    assert "--network=none" not in argv and "GOPROXY=off" not in argv
+    assert ["docker", "image", "inspect", "matterwolf-sandbox:go1.27.3-node24.11.1"] in calls
+    assert not any(a.startswith("--network") for a in argv) and "GOPROXY=off" not in argv
     assert any(m.endswith(":/go/pkg/mod:rw") for m in (argv[i + 1] for i, a in enumerate(argv) if a == "-v"))
-    assert not any(a.endswith(":/var/run/hunt:rw") for a in argv)  # the networked download never sees the sockets
+    assert any(m.endswith(":/npm-cache:rw") for m in (argv[i + 1] for i, a in enumerate(argv) if a == "-v"))
+    calls.clear()
+    hunt_common.sandbox_run(["npm", "ci", "--ignore-scripts"], wt, rw_paths=[wt], network=True, mount_gomodcache=False)
+    argv = next(c for c in calls if c[:2] == ["docker", "run"])
+    assert not any(":/go/pkg/mod" in a for a in argv)
 
 
 def test_git_cmd_disables_fsmonitor_and_hooks():
@@ -284,6 +306,7 @@ def test_sandbox_run_removes_the_container_when_the_docker_cli_times_out(monkeyp
     _fake_sandbox(monkeypatch)
     monkeypatch.setattr(hunt_common, "sh", fake_sh)
     monkeypatch.setattr(hunt_common, "docker_usable", lambda: True)
+    monkeypatch.setattr(hunt_common, "sandbox_network", lambda: "hunt-net")
     with pytest.raises(hunt_common.InfraError, match="timed out"):
         hunt_common.sandbox_run(["go", "test"], tmp_path, timeout=1)
     run_argv = next(c for c in calls if c[:2] == ["docker", "run"])
@@ -302,36 +325,99 @@ def test_go_toolchain_and_module_failures_are_infra_not_compile_errors(out, infr
     assert isinstance(err, hunt_common.InfraError) is infra and isinstance(err, run.GoBuildError) is not infra
 
 
-def test_ensure_container_refuses_to_remove_a_container_of_another_scratch(monkeypatch, tmp_path):
-    calls: list[list[str]] = []
+def test_sandbox_network_must_be_internal(monkeypatch):
+    monkeypatch.setattr(hunt_common, "sh", lambda args, cwd, **kw: subprocess.CompletedProcess(args, 0, "false", ""))
+    hunt_common.sandbox_network.cache_clear()
+    with pytest.raises(hunt_common.InfraError, match="not --internal"):
+        hunt_common.sandbox_network()
+    hunt_common.sandbox_network.cache_clear()
 
-    def fake_sh(args, cwd, **kw):
+
+def test_sandboxed_services_recover_stale_pg_and_join_internal_network(monkeypatch):
+    monkeypatch.delenv("HUNT_ALLOW_UNSANDBOXED")
+    monkeypatch.setattr(prepare, "docker_usable", lambda: True)
+    monkeypatch.setattr(prepare, "sandbox_network", lambda: "hunt-net")
+    monkeypatch.setattr(prepare, "_port_free", lambda port: False)
+    calls: list[list[str]] = []
+    # hunt-pg starts with stale/missing label; hunt-redis is running without hunt-net alias.
+    pg_state = {"exists": True, "label": ""}
+    nets = {"hunt-pg": {"bridge": {}, "hunt-net": {"Aliases": None}}, "hunt-redis": {"bridge": {}}}
+
+    def fake_sh(args, cwd, *, check=True, timeout=1800, env=None):
         calls.append(list(args))
-        if "{{.State.Running}}" in args:
+        if args[:3] == ["docker", "inspect", "-f"] and "{{.State.Running}}" in args:
+            if args[-1] == "hunt-pg" and not pg_state["exists"]:
+                return subprocess.CompletedProcess(args, 1, "", "")
             return subprocess.CompletedProcess(args, 0, "true\n", "")
-        return subprocess.CompletedProcess(args, 0, "/other/socks:/var/run/hunt\n", "")
-
-    monkeypatch.setattr(prepare, "sh", fake_sh)
-    with pytest.raises(hunt_common.InfraError, match="another HUNT_SCRATCH"):
-        prepare._ensure_container("hunt-pg", ["img"], str(tmp_path))
-    assert not any(c[:3] == ["docker", "rm", "-f"] for c in calls)
-
-
-def test_mmuser_is_created_and_altered_without_superuser(monkeypatch):
-    calls: list[list[str]] = []
-
-    def fake_sh(args, cwd, **kw):
-        calls.append(list(args))
-        out = "PONG\n" if "redis-cli" in args else ""
+        if args[:3] == ["docker", "inspect", "-f"] and "matterwolf.pg_hba" in args[3]:
+            return subprocess.CompletedProcess(args, 0, f"{pg_state['label']}\n", "")
+        if args[:3] == ["docker", "rm", "-f"]:
+            pg_state["exists"] = False
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args[:3] == ["docker", "run", "-d"] and "hunt-pg" in args:
+            pg_state["exists"] = True
+            pg_state["label"] = prepare.PG_HBA_LABEL
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args[:3] == ["docker", "inspect", "-f"] and "NetworkSettings.Networks" in args[3]:
+            return subprocess.CompletedProcess(args, 0, json.dumps(nets[args[-1]]), "")
+        if args[:3] == ["docker", "network", "disconnect"]:
+            del nets[args[-1]][args[-2]]
+        if args[:3] == ["docker", "network", "connect"]:
+            nets[args[-1]][args[-2]] = {"Aliases": [args[4]]}
+        out = "PONG\n" if args[-1:] == ["ping"] else ("1\n" if "datname='mattermost_test'" in args[-1] else "")
         return subprocess.CompletedProcess(args, 0, out, "")
 
     monkeypatch.setattr(prepare, "sh", fake_sh)
-    monkeypatch.setattr(prepare, "_ensure_container", lambda *a, **k: None)
-    prepare._docker_services()
-    sql = [c[-1] for c in calls if "-qc" in c]
-    assert "CREATE ROLE mmuser LOGIN NOSUPERUSER CREATEDB PASSWORD 'mostest'" in sql
-    assert "ALTER ROLE mmuser NOSUPERUSER CREATEDB" in sql and not any(" SUPERUSER" in q for q in sql)
-    assert any("local all postgres reject" in c[-1] for c in calls if c[:2] == ["docker", "exec"])
+    prepare.services_up()
+    flat = [" ".join(c) for c in calls]
+    assert any(c.startswith("docker rm -f -v hunt-pg") for c in flat)
+    assert any(f"--label matterwolf.pg_hba={prepare.PG_HBA_LABEL}" in c for c in flat)
+    assert any("CREATE ROLE mmuser LOGIN NOSUPERUSER CREATEDB PASSWORD 'mostest'" in c for c in flat)
+    assert any("ALTER ROLE mmuser NOSUPERUSER CREATEDB" in c for c in flat)
+    assert any("host all postgres all reject" in c for c in flat)
+    assert {c for c in flat if c.startswith("docker network ")} == {
+        "docker network disconnect hunt-net hunt-pg",
+        "docker network connect --alias postgres hunt-net hunt-pg",
+        "docker network connect --alias redis hunt-net hunt-redis",
+    }
+
+
+def test_ensure_clone_heals_corrupted_clone(monkeypatch, tmp_path):
+    mm = tmp_path / "mmfull"
+    (mm / ".git").mkdir(parents=True)
+    calls: list[list[str]] = []
+
+    def fake_sh(args, cwd, *, check=True, timeout=1800, env=None):
+        calls.append(list(args))
+        if "rev-parse" in args:
+            return subprocess.CompletedProcess(args, 128, "", "fatal: not a git repository")
+        (mm / ".git").mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(prepare, "sh", fake_sh)
+    prepare.ensure_clone(mm)
+    assert any(c[:2] == ["git", "clone"] for c in calls)
+
+
+def test_prune_scratch_caches_evicts_oldest_worktrees_and_orphans(tmp_path):
+    s = hunt_common.scratch()
+    (s / "wt1").mkdir(parents=True)
+    (s / "wt1.base").mkdir(parents=True)
+    (s / "wt2").mkdir(parents=True)
+    (s / "wt3").mkdir(parents=True)
+    (s / "sandbox-gocache" / "wt1").mkdir(parents=True)
+    (s / "sandbox-gocache" / "wt_orphan").mkdir(parents=True)
+    (s / "sandbox-gocache" / "wt3").mkdir(parents=True)
+    import os
+    os.utime(s / "wt1", (100, 100))
+    os.utime(s / "wt1.base", (100, 100))
+    os.utime(s / "wt2", (200, 200))
+    os.utime(s / "wt3", (300, 300))
+    hunt_common.prune_scratch_caches(keep_names={"wt3"}, max_worktrees=2)
+    assert not (s / "wt1").exists() and not (s / "wt1.base").exists()
+    assert not (s / "sandbox-gocache" / "wt1").exists()
+    assert not (s / "sandbox-gocache" / "wt_orphan").exists()
+    assert (s / "wt2").exists() and (s / "wt3").exists() and (s / "sandbox-gocache" / "wt3").exists()
 
 
 def test_export_refuses_two_kept_groups_with_the_same_destination(monkeypatch, tmp_path):
@@ -351,3 +437,48 @@ def test_match_response_file_matches_whole_test_names():
     files = [{"path": "p/hunt_hunta_test.go", "content": "func TestHuntA_X2(t *testing.T) {}"},
              {"path": "p/hunt_huntb_test.go", "content": "func TestHuntA_X(t *testing.T) {}"}]
     assert hunt._match_response_file(files, "p", "TestHuntA_X")[0] == "p/hunt_huntb_test.go"
+
+
+def test_wp3_infra_classification_struct_literal_assertion_reached_and_l003(tmp_path):
+    from verdicts import Verdict
+
+    # 1. SandboxEnvError for Go tool mismatch
+    err = run.go_build_failure("./p", "compile: version \"go1.24.0\" does not match go tool version \"go1.27.3\"", "p")
+    assert isinstance(err, run.SandboxEnvError) and isinstance(err, hunt_common.InfraError)
+
+    # 2. Struct-literal unknown field recognized as Go undefined symbol + receiver type
+    m_undef = run.GO_UNDEFINED.search("unknown field CollectErrors in struct literal of type model.Job")
+    assert m_undef and m_undef.group(3) == "CollectErrors"
+    m_recv = run._RECV_TYPE_ERR.search("x_test.go:10: unknown field CollectErrors in struct literal of type model.Job")
+    assert m_recv and (m_recv.group(1), m_recv.group(2)) == ("model", "Job")
+
+    # 3. is_infra + base_verdict / base_table behavior
+    assert run.is_infra("FATAL: sorry, too many clients already") is True
+    assert run.is_infra("Error: Cannot find module '@unrs/resolver'") is True
+    head = {"p::TestA": Verdict.FAIL_3_OF_3}
+    assert run.base_verdict("p::TestA", Verdict.FAIL, head, {"p::TestA": "got 1 want 2"},
+                            "FATAL: remaining connection slots are reserved") == Verdict.NOT_RUN_ON_BASE
+    assert run.base_verdict("p::TestA", Verdict.FAIL, head, {"p::TestA": "err"},
+                            "Cannot find module './new_mod'") == Verdict.NEW_API
+    assert run.base_verdict("p::TestA", Verdict.FAIL, head, {"p::TestA": "dial tcp 127.0.0.1:1: connection refused"},
+                            "dial tcp 127.0.0.1:2: connection refused") == Verdict.PRE_EXISTING
+    o = run.Outcome(results={}, packages={"p": Verdict.FAIL},
+                    messages={"p::(package failed)": "dial tcp 172.18.0.2:5432: connect: connection refused"})
+    assert run.base_table(head, {"p::TestA": "got 1"}, o) == {"p::TestA": Verdict.NOT_RUN_ON_BASE}
+
+    # 4. assertion_reached handles preceding helper file:line in Go
+    assert run.assertion_reached("p/hunt_hunta_test.go", "helper.go:12: log\nhunt_hunta_test.go:42: expected x", "go") is True
+    assert run.assertion_reached("p/hunt_hunta_test.go", "setup.go:5: db fail\nhelper.go:9: abort", "go") is False
+
+    # 5. L003 in lessons.jsonl matches Broker.UpdateConfig in post_filter
+    import lessons
+    all_lessons = [json.loads(line) for line in (hunt_common.SKILL_DIR / "lessons.jsonl").read_text().splitlines() if line.strip()]
+    hunt_common.write_json(tmp_path / "run_A.messages.json", {
+        "pkg::TestRace": "WARNING: DATA RACE at searchengine.(*Broker).UpdateConfig",
+        "pkg::TestRaceVal": "WARNING: DATA RACE at searchengine.Broker.UpdateConfig",
+    })
+    matched = lessons.post_filter(tmp_path, all_lessons)
+    assert matched == [
+        {"test_id": "pkg::TestRace", "lesson_id": "L003"},
+        {"test_id": "pkg::TestRaceVal", "lesson_id": "L003"},
+    ]

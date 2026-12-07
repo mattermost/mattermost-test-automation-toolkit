@@ -1,0 +1,32 @@
+# Minimal runtime for untrusted PR Go & Jest tests. hunt_common.sandbox_run runs it on the --internal hunt-net network
+# (only hunt-pg and hunt-redis reachable), without host secrets.
+# GO_VERSION must satisfy the `go` line of the target's server/go.mod: the sandbox runs with GOTOOLCHAIN=local.
+# NODE_VERSION is the target's .nvmrc: the webapp's .npmrc sets engine-strict, so `npm ci` refuses any other Node.
+# hunt_common.sandbox_run builds matterwolf-sandbox:go<go>-node<node> from this file on first use; by hand:
+# docker build --build-arg GO_VERSION=1.27.3 --build-arg NODE_VERSION=24.11.1 \
+#   -f packages/matterwolf/.claude/skills/hunt/Dockerfile.sandbox \
+#   -t matterwolf-sandbox:go1.27.3-node24.11.1 <empty dir>
+ARG GO_VERSION=1.27.3
+FROM golang:${GO_VERSION}-bookworm
+ARG NODE_VERSION=24.11.1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch="$(dpkg --print-architecture | sed 's/amd64/x64/')" \
+    && tarball="node-v${NODE_VERSION}-linux-${arch}.tar.gz" \
+    && cd /tmp \
+    && curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/${tarball}" \
+    && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" | grep " ${tarball}\$" | sha256sum -c - \
+    && tar -xzf "${tarball}" -C /usr/local --strip-components=1 --no-same-owner \
+    && rm "${tarball}" \
+    && node --version && npm --version
+
+RUN groupadd -r -g 10001 sandbox \
+    && useradd -m -r -u 10001 -g sandbox -s /bin/bash sandbox \
+    && mkdir -p /go/cache /go/pkg/mod \
+    && chmod 0777 /go /go/cache /go/pkg /go/pkg/mod
+
+USER sandbox
+WORKDIR /tmp

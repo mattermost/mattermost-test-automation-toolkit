@@ -16,6 +16,7 @@ import {
     expandPath,
     landingPageSeen,
     locatorCall,
+    matchesAny,
     normApi,
     originOf,
     readJsonPath,
@@ -66,6 +67,11 @@ export function freeze(plan, base, allowOrigins = [], authed = false) {
         const simpleKey = Object.keys(frozenSimple).find((k) => k in s);
         if ('goto' in s) {
             lines.push(`await page.goto(new URL(expandPath(${q(s.goto)}, BASE_ORIGIN, vars, false), BASE).toString(), {waitUntil: 'domcontentloaded'});`);
+        } else if ('type' in s) {
+            lines.push(`await ${one(s.type)}.fill('');`,
+                `await ${one(s.type)}.pressSequentially(${q(s.value)}, {delay: ${Number(s.delay ?? 0)}});`);
+        } else if ('reload' in s) {
+            lines.push("await page.reload({waitUntil: 'domcontentloaded'});");
         } else if (simpleKey) {
             lines.push(`await ${frozenSimple[simpleKey](s)};`);
         } else if ('drag' in s) {
@@ -106,7 +112,9 @@ export function freeze(plan, base, allowOrigins = [], authed = false) {
         } else {
             continue;
         }
-        lines.push('await settle();');
+        if (!s._fast) {
+            lines.push('await settle();');
+        }
     }
     for (const e of plan.expect) {
         if (e.visible) {
@@ -114,15 +122,30 @@ export function freeze(plan, base, allowOrigins = [], authed = false) {
         } else if (e.text) {
             lines.push(`await expect.poll(() => ${one(e.text)}.innerText(), {timeout: TIMEOUT}).toContain(${q(e.contains)});`);
         } else if (e.count) {
-            lines.push(`await expect.poll(() => ${locatorCode(e.count)}.count(), {timeout: TIMEOUT}).toBeGreaterThanOrEqual(${Number(e.min ?? 1)});`);
+            const hasMax = 'max' in e;
+            if (hasMax) {
+                lines.push('await settle();');
+            }
+            if (!hasMax || 'min' in e) {
+                lines.push(`await expect.poll(() => ${locatorCode(e.count)}.count(), {timeout: TIMEOUT}).toBeGreaterThanOrEqual(${Number(e.min ?? 1)});`);
+            }
+            if (hasMax) {
+                lines.push(`await expect.poll(() => ${locatorCode(e.count)}.count(), {timeout: TIMEOUT}).toBeLessThanOrEqual(${Number(e.max)});`);
+            }
         } else {
             const method = (e.api.method ?? 'GET').toUpperCase();
             const bodyArg = 'body' in e.api ? `expandBody(JSON.parse(${q(q(e.api.body))}), vars)` : 'undefined';
             lines.push('{', `  const res = await sendApiRequest(context, BASE, ${q(method)}, expandPath(${q(e.api.path)}, BASE_ORIGIN, vars, true), ${bodyArg}, AUTHED ? process.env : {}, MAX_BODY_BYTES, API_TIMEOUT);`,
                 "  expect(res.status(), 'no server error').toBeLessThan(500);",
                 `  expect(res.status()).toBe(${Number(e.api.status ?? 200)});`);
+            if (e.api.json_has || e.api.json_lacks) {
+                lines.push('  const body: unknown = await res.json();');
+            }
             if (e.api.json_has) {
-                lines.push(`  expect(subset(${q(e.api.json_has)}, await res.json())).toBe(true);`);
+                lines.push(`  expect(subset(expandBody(JSON.parse(${q(q(e.api.json_has))}), vars), body, ${Array.isArray(e.api.json_has)})).toBe(true);`);
+            }
+            if (e.api.json_lacks) {
+                lines.push(`  expect(matchesAny(expandBody(JSON.parse(${q(q(e.api.json_lacks))}), vars), body)).toBe(false);`);
             }
             lines.push('}');
         }
@@ -148,7 +171,8 @@ const apiLogin: (context: BrowserContext, base: string, env: NodeJS.ProcessEnv) 
         ...(plan.verified_at ? [`// verified-at: ${plan.verified_at}`] : []),
     ];
     const metaBlock = metaLines.length ? `${metaLines.join('\n')}\n` : '';
-    const sharedHelpers = `${typedFn(subset, ['function subset(want, got) {', 'function subset(want: any, got: any): boolean {'])}
+    const sharedHelpers = `${typedFn(subset, ['function subset(want, got, contains = false) {', 'function subset(want: any, got: any, contains = false): boolean {'], ['const take = (i, seen) => {', 'const take = (i: number, seen: boolean[]): boolean => {'])}
+${typedFn(matchesAny, ['function matchesAny(want, got) {', 'function matchesAny(want: any, got: any): boolean {'])}
 const sendApiRequest: (reqHost: BrowserContext, base: string, method: string, apiPath: string, body: unknown, env: NodeJS.ProcessEnv, maxBytes: number, timeoutMs: number) => Promise<APIResponse> = ${typedFn(sendApiRequest, ["const headers = {'X-Requested-With': 'XMLHttpRequest'};", "const headers: Record<string, string> = {'X-Requested-With': 'XMLHttpRequest'};"])};
 const readJsonPath: (obj: unknown, dotPath: string) => unknown = ${typedFn(readJsonPath, ['cur = cur[seg];', 'cur = (cur as Record<string, unknown>)[seg];'])};
 const expandPath: (raw: string, origin: string, vars: Record<string, string>, mustBeApi: boolean) => string = ${expandPath.toString()};
@@ -230,7 +254,7 @@ test(${q(plan.name ?? 'frozen /verify plan')}, async () => {
   const vars: Record<string, string> = {};
   guard = await startOriginGuard(http, net, ALLOWED, () => {});
   browser = await chromium.launch({args: [\`--proxy-server=http://127.0.0.1:\${guard.port}\`, '--proxy-bypass-list=<-loopback>']});
-  const context = await browser.newContext({viewport: {width: 1280, height: 800}});
+  const context = await browser.newContext({viewport: ${plan.viewport ? q(plan.viewport) : '{width: 1280, height: 800}'}});
   await context.addInitScript(${landingPageSeen.toString().replace('(origin)', '(origin: string)')}, BASE_ORIGIN);
   const page = await context.newPage();
   const problems: string[] = [];

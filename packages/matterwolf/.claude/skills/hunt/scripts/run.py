@@ -34,8 +34,9 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -93,16 +94,48 @@ class GoBuildError(CompileError):
         self.pkg_dir = pkg_dir
 
 
+class SandboxEnvError(InfraError):
+    """Sandbox toolchain, module cache, or container resource failure (no repair round can fix it)."""
+
+
+GoEnvError = SandboxEnvError
+
+
 # The sandbox (toolchain older than go.mod, module missing from the offline cache, memory limit), not the hunter's
 # test, broke the build: no repair round can fix that, so it is an INFRA_ERROR.
 GO_ENV_FAILURE = re.compile(r"^go: .*(?:requires go >= |dial tcp |no such host)|module lookup disabled|"
-                            r"missing go\.sum entry|signal: killed", re.M)
+                            r"missing go\.sum entry|signal: killed|does not match go tool version", re.M)
 
 
 def go_build_failure(pkg: str, out: str, d: str) -> Exception:
     if GO_ENV_FAILURE.search(out):
-        return InfraError(f"sandbox Go environment failed building {pkg}:\n{out[-2500:]}")
+        return SandboxEnvError(f"sandbox Go environment failed building {pkg}:\n{out[-2500:]}")
     return GoBuildError(f"{pkg}:\n{out[-2500:]}", d)
+
+
+_INFRA_MSG = re.compile(
+    r"dial tcp|connection refused|no such host|Cannot find module|Test suite failed to run|"
+    r"too many clients|remaining connection slots",
+    re.I,
+)
+_GO_LOC = re.compile(r"([\w.\-]+\.go):\d+")
+_JEST_FRAME = re.compile(r"^\s*>\s*\d+\s*\|", re.M)
+
+
+def is_infra(message: str) -> bool:
+    """True when failure output reflects Postgres/Redis/Jest/toolchain infrastructure rather than a test bug."""
+    return bool(message and (_INFRA_MSG.search(message) or GO_ENV_FAILURE.search(message)))
+
+
+def assertion_reached(test_file: str, message: str, lang: str) -> bool:
+    """True when failure output reached an assertion in `test_file`, not setup or infra."""
+    if not message:
+        return False
+    if lang == "go":
+        return os.path.basename(test_file) in _GO_LOC.findall(message)
+    if "Test suite failed to run" in message or "Cannot find module" in message:
+        return False
+    return "expect(" in message or bool(_JEST_FRAME.search(message))
 
 
 @dataclass
@@ -336,6 +369,14 @@ def go_package_runtime(out: str) -> float | None:
     return float(times[-1]) if times else None
 
 
+@contextmanager
+def _writable_tmpdir() -> Iterator[Path]:
+    with tempfile.TemporaryDirectory() as td:
+        with suppress(OSError):
+            os.chmod(td, 0o777)
+        yield Path(td)
+
+
 def _sandbox_run(
     args: list[str],
     cwd: Path,
@@ -562,21 +603,21 @@ def jest_run(wt: Path, files: list[str], prefix: str, into: Outcome) -> None:
     for (root, rargs), raw_rels in by_group.items():
         rels = list(dict.fromkeys(raw_rels))
         abs_to_rel = {(wt / rel).resolve(): rel for rel in rels}
-        with tempfile.TemporaryDirectory() as td:
-            out = Path(td) / "out.json"
+        with _writable_tmpdir() as td_p:
+            out = td_p / "out.json"
             # --runTestsByPath: a bare path is a regex and would also run e.g. src/packages/.../actions/hunt_a.test.tsx
             # --ci=false: Jest turns --ci on by itself when CI is set, and then a test whose snapshot is missing fails
             # instead of writing one (removed after the run). Verdicts must not depend on where the hunt runs.
             args = [*_jest_bin(root), *rargs, *(["--bail=false"] if len(rels) > 1 else []),
                     "--runTestsByPath", *[_rel(wt, rel, root) for rel in rels],
-                    "--watchAll=false", "--ci=false", "--json", f"--outputFile={out}"]
+                    "--watchAll=false", "--watchman=false", "--ci=false", "--json", f"--outputFile={out}"]
             p = _sandbox_run(
                 args,
                 root,
                 check=False,
                 timeout=min(3600, 1200 * len(rels)),
                 env=node_env(),
-                rw_paths=[wt, Path(td), *_diff_out_rw_paths()],
+                rw_paths=[wt, td_p, *_diff_out_rw_paths()],
                 ro_paths=_jest_ro_paths(wt, root),
             )
             if not out.exists():
@@ -757,9 +798,9 @@ def _run_lazy_phase(
             full = Suite(go_patterns=f_patterns)
         if full.empty():
             return {}, {}, {}, full_pkgs, outcomes, {}
-        with tempfile.TemporaryDirectory() as bin_td:
+        with _writable_tmpdir() as bin_td:
             go_bins = (
-                _precompile_go_bins(wt, full.go_patterns, True, Path(bin_td))
+                _precompile_go_bins(wt, full.go_patterns, True, bin_td)
                 if runs > 1 and run_suite is _REAL_RUN_SUITE else None
             )
             first = _call_run_suite(wt, full, True, go_bins)
@@ -934,7 +975,7 @@ def cmd_run(hdir: Path, state: dict[str, Any], tag: str, runs: int = 3) -> dict[
 
 
 GO_ERROR = re.compile(r"^(\S+?\.go):(\d+):\d+: (.+)$", re.M)
-GO_UNDEFINED = re.compile(r"^(?:undefined: (\S+)|(\S+) undefined \()")
+GO_UNDEFINED = re.compile(r"^(?:undefined: (\S+)|(\S+) undefined \(|unknown field (\w+) in struct literal of type )")
 GO_UNUSED_IMPORT = re.compile(r'^"[^"]+" imported (?:as \S+ )?and not used')
 JS_MISSING = re.compile(r"\(0 , (?:\w+\.)?(\w+)\) is not a function|(\S+) is not a function|(\w+) is not defined|"
                         r"Cannot find module '([^']+)'")
@@ -1180,15 +1221,25 @@ def base_verdict(name: str, base_status: str, head: dict[str, str], head_msgs: d
     """Only a test that failed 3/3 on head gets a bug verdict; anything else is labelled as not a failure."""
     if head.get(name) != Verdict.FAIL_3_OF_3:
         return Verdict.NOT_A_HEAD_FAILURE
+    head_msg = head_msgs.get(name, "")
+    if base_status == Verdict.FAIL and name in head_msgs and normalize_for_compare(head_msg) == normalize_for_compare(base_msg):
+        return Verdict.PRE_EXISTING
+    if is_infra(head_msg):
+        return Verdict.NOT_RUN_ON_BASE
+    if (
+        base_status == Verdict.FAIL
+        and MISSING_ON_BASE.search(base_msg)
+        and "node_modules" not in base_msg
+        and "@unrs/" not in base_msg
+    ):
+        # Jest (Babel, no type check) loads a test of a function/module the PR adds; on base it fails as missing.
+        return Verdict.NEW_API
+    if is_infra(base_msg):
+        return Verdict.NOT_RUN_ON_BASE
     if base_status == Verdict.PASS:
         return Verdict.NEW_PR_BUG
     if base_status != Verdict.FAIL:
         return base_status
-    if name in head_msgs and normalize_for_compare(head_msgs[name]) == normalize_for_compare(base_msg):
-        return Verdict.PRE_EXISTING
-    if MISSING_ON_BASE.search(base_msg):
-        # Jest (Babel, no type check) loads a test of a function the PR adds; on base it fails as "not a function".
-        return Verdict.NEW_API
     return Verdict.BASE_FAILS_DIFFERENTLY  # decide from the diff, as for BASE_UNCOMPILABLE
 
 
@@ -1227,10 +1278,14 @@ def base_table(head: dict[str, str], head_msgs: dict[str, str], o: Outcome) -> d
         if status == Verdict.FAIL_3_OF_3 and n not in o.results:
             # No result line for it on base. A package-level failure (teardown, a late race or panic) on head is new
             # if the same package exited cleanly on base; otherwise the package died on base or the test is absent.
-            pkg = o.packages.get(n.split("::", 1)[0])
-            if n.endswith(f"::{PACKAGE_FAILED}") and pkg == Verdict.PASS:
+            pkg_name = n.split("::", 1)[0]
+            pkg = o.packages.get(pkg_name)
+            pkg_msg = o.messages.get(pkg_name + f"::{PACKAGE_FAILED}", "")
+            if is_infra(head_msgs.get(n, "")) or is_infra(pkg_msg) or is_infra(o.messages.get(n, "")):
+                out[n] = Verdict.NOT_RUN_ON_BASE
+            elif n.endswith(f"::{PACKAGE_FAILED}") and pkg == Verdict.PASS:
                 out[n] = Verdict.NEW_PR_BUG
-            elif pkg == Verdict.FAIL or o.results.get(n.split("::", 1)[0] + f"::{PACKAGE_FAILED}") == Verdict.FAIL:
+            elif pkg == Verdict.FAIL or o.results.get(pkg_name + f"::{PACKAGE_FAILED}") == Verdict.FAIL:
                 out[n] = Verdict.BASE_FAILS_DIFFERENTLY
             else:
                 out[n] = Verdict.NOT_RUN_ON_BASE
@@ -1238,7 +1293,7 @@ def base_table(head: dict[str, str], head_msgs: dict[str, str], o: Outcome) -> d
 
 
 _GO_COMMENT_OR_STR = re.compile(r'"(?:\\.|[^"\\])*"|`[^`]*`|//[^\n]*|/\*[\s\S]*?\*/')
-_RECV_TYPE_ERR = re.compile(r"\(type \*?(?:(\w+)\.)?(\w+) has no field or method \w+")
+_RECV_TYPE_ERR = re.compile(r"(?:\(type|in struct literal of type) \*?(?:(\w+)\.)?(\w+)(?: has no field or method \w+|$)")
 _GO_IMPORT_SPEC = re.compile(r'^(?:\s*(?:import\s+)?(?:(\w+)\s+)?"([^"]+)")', re.M)
 
 
@@ -1678,16 +1733,16 @@ def go_test_coverage(wt: Path, d: str, name: str, changed: dict[str, set[int]],
                      prebuilt: tuple[Path | None, list[str]] | None = None) -> dict[str, tuple[set[int], set[int]]] | None:
     """Run one Go test alone with coverage of the changed packages in its module; None if no profile was written."""
     if prebuilt is None:
-        with tempfile.TemporaryDirectory() as bin_td:
-            return go_test_coverage(wt, d, name, changed, prebuilt=go_cover_binary(wt, d, changed, Path(bin_td)))
+        with _writable_tmpdir() as bin_td:
+            return go_test_coverage(wt, d, name, changed, prebuilt=go_cover_binary(wt, d, changed, bin_td))
     root = go_root(wt, d)
     bin_path, go_files = prebuilt
     if not go_files:
         return {}
     if bin_path is None:
         return None
-    with tempfile.TemporaryDirectory() as td:
-        prof = Path(td) / "cover.out"
+    with _writable_tmpdir() as td:
+        prof = td / "cover.out"
         with maybe_pg_pool_lock(d):
             _sandbox_run(
                 [str(bin_path), f"-test.run=^{name}$", f"-test.coverprofile={prof}"],
@@ -1695,7 +1750,7 @@ def go_test_coverage(wt: Path, d: str, name: str, changed: dict[str, set[int]],
                 check=False,
                 timeout=1800,
                 env=go_env(),
-                rw_paths=[wt, Path(td)],
+                rw_paths=[wt, td],
                 ro_paths=[bin_path.parent],
             )
         if not prof.exists():
@@ -1712,9 +1767,9 @@ def jest_test_coverage(wt: Path, rel: str, full_name: str,
                 and any((wt / f).resolve().is_relative_to(d.resolve()) for d in (root, pkg) if d is not None)]
     if not js_files:
         return {}
-    with tempfile.TemporaryDirectory() as td:
+    with _writable_tmpdir() as td:
         args = [*_jest_bin(root), *jest_roots_args(wt, rel, root), "--runTestsByPath", _rel(wt, rel, root),
-                "--watchAll=false", "--ci=false",
+                "--watchAll=false", "--watchman=false", "--ci=false",
                 "-t", f"^{js_regex_escape(full_name)}$", "--coverage", "--coverageReporters=json",
                 f"--coverageDirectory={td}"]
         for f in js_files:
@@ -1725,10 +1780,10 @@ def jest_test_coverage(wt: Path, rel: str, full_name: str,
             check=False,
             timeout=1200,
             env=node_env(),
-            rw_paths=[wt, Path(td)],
+            rw_paths=[wt, td],
             ro_paths=_jest_ro_paths(wt, root),
         )
-        final = Path(td) / "coverage-final.json"
+        final = td / "coverage-final.json"
         if not final.exists():
             return None
         cov = json.loads(final.read_text())
@@ -1832,8 +1887,7 @@ def _jest_file_coverage(wt: Path, rel: str, tests: list[tuple[str, str]],
     if not js_files:
         return {ident: {} for ident, _ in tests}
     abs_by_file = {f: str((wt / f).resolve()) for f in js_files}
-    with tempfile.TemporaryDirectory() as td:
-        td_p = Path(td)
+    with _writable_tmpdir() as td_p:
         hook = td_p / "hook.cjs"
         hook.write_text(_JEST_COV_HOOK)
         events = td_p / "events.jsonl"
@@ -1843,7 +1897,7 @@ def _jest_file_coverage(wt: Path, rel: str, tests: list[tuple[str, str]],
         if extra_setup is None:
             return _jest_per_test_coverage(wt, rel, tests, changed)
         args = [*_jest_bin(root), *jest_roots_args(wt, rel, root), "--runTestsByPath", _rel(wt, rel, root),
-                "--runInBand", "--watchAll=false", "--ci=false", "--coverage", "--coverageReporters=json",
+                "--runInBand", "--watchAll=false", "--watchman=false", "--ci=false", "--coverage", "--coverageReporters=json",
                 f"--coverageDirectory={td_p}"]
         for s in extra_setup:
             args.append(f"--setupFilesAfterEnv={s}")
@@ -1950,7 +2004,7 @@ def cmd_cover(hdir: Path, state: dict[str, Any], tag: str) -> dict[str, Any]:
     try:
         placed = place(wt, files, {t["dir"] for t in state["targets"]})
         jest_by_file: dict[str, list[tuple[str, str]]] = {}
-        with tempfile.TemporaryDirectory() as bin_td:
+        with _writable_tmpdir() as bin_td:
             go_bins: dict[str, tuple[Path | None, list[str]]] = {}
             for ident in sorted(table):
                 loc, name = ident.split("::", 1)
@@ -1960,7 +2014,7 @@ def cmd_cover(hdir: Path, state: dict[str, Any], tag: str) -> dict[str, Any]:
                     jest_by_file.setdefault(loc, []).append((ident, name))
                 else:
                     if loc not in go_bins:
-                        go_bins[loc] = go_cover_binary(wt, loc, changed, Path(bin_td))
+                        go_bins[loc] = go_cover_binary(wt, loc, changed, bin_td)
                     per_test[ident] = go_test_coverage(wt, loc, name, changed, prebuilt=go_bins[loc])
         for loc, tests in jest_by_file.items():
             per_test.update(_jest_file_coverage(wt, loc, tests, changed))
@@ -2094,7 +2148,7 @@ def cmd_fuzz(hdir: Path, state: dict[str, Any], tag: str) -> dict[str, Any]:
                         out = p.stdout + p.stderr
                         if "[build failed]" in out or "[setup failed]" in out:
                             if GO_ENV_FAILURE.search(out):
-                                raise InfraError(f"sandbox Go environment failed building {name}:\n{out[-2500:]}")
+                                raise SandboxEnvError(f"sandbox Go environment failed building {name}:\n{out[-2500:]}")
                             raise CompileError(f"{name}:\n{out[-2500:]}")
                         return i, name, "ERROR " + normalize_failure(out[-1500:], wt), None, None
                     args = corpus_args(entries[0].read_text())

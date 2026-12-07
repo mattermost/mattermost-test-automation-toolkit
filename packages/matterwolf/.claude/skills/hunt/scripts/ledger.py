@@ -326,6 +326,8 @@ def _aggregate_modes(hdir: Path) -> tuple[dict[str, int], dict[str, set[str]], i
                         head_fails.add(str(k))
                     if v in _BAD_RUN or "::(package failed)" in str(k):
                         mode_gaps = True
+            elif tag == "B" and (bdir / "B" / "skipped.json").is_file() and not (bdir / "B" / "request.json").exists():
+                pass
             elif (tag in recorded_modes if recorded_modes is not None
                   else (tag in ("A", "B") and (root_modes is None or tag in root_modes))) \
                     or (bdir / f"compile_{tag}.log").exists():

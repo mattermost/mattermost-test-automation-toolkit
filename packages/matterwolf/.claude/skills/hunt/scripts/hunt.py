@@ -92,6 +92,7 @@ MAX_PAYLOAD_CHARS = 20000  # per request: a candidate's test source and failure 
 _CITED_LINE_RE = re.compile(r"(?<![A-Za-z0-9_./:-])([A-Za-z0-9_./-]+\.(?:go|tsx?|jsx?|sql)):(\d+)\b")
 
 DEFAULT_BUDGET_USD = 8.0
+SKEPTIC_RESERVE_USD = 1.50
 
 
 class Stop(RuntimeError):
@@ -288,16 +289,39 @@ def over_budget(hdir: Path) -> bool:
     return True
 
 
+def _is_vet_tag(tag: str) -> bool:
+    base = tag.split(":", 1)[0]
+    return base == "vet" or base.startswith("vet_")
+
+
+def over_hunter_budget(hdir: Path) -> bool:
+    """True once hunter calls exhaust budget minus SKEPTIC_RESERVE_USD so vet can still run."""
+    if over_budget(hdir):
+        return True
+    limit = budget_usd()
+    if limit <= SKEPTIC_RESERVE_USD:
+        return False
+    spent = float(telemetry.summarize(hdir).get("total_cost_usd") or 0.0)
+    if spent < limit - SKEPTIC_RESERVE_USD:
+        set_gap(hdir, "hunter_budget", None)
+        return False
+    set_gap(hdir, "hunter_budget",
+            f"model calls cost ${spent:.2f}, reserved ${SKEPTIC_RESERVE_USD:.2f} of ${limit:.2f} for skeptic: "
+            "later hunter calls not made")
+    return True
+
+
 def dispatch_with_result(hdir: Path, tag: str, request: Path, *, strict_schema: bool = False,
                          no_prompt_cache: bool | None = None) -> tuple[
                              bool, dispatch.DispatchResult | None, dispatch.DispatchError | None]:
     """One model call for one request. A failed call is a gap, not a stop: the hunter is reported as failed."""
-    if not dispatch.is_answered(request, strict_schema=strict_schema) and over_budget(hdir):
+    budget_fn = over_budget if _is_vet_tag(tag) else over_hunter_budget
+    if not dispatch.is_answered(request, strict_schema=strict_schema) and budget_fn(hdir):
         print(f"[dispatch {tag}] skipped: budget reached")
         return False, None, None
     try:
         res = dispatch.dispatch(request, hdir=hdir, tag=tag, strict_schema=strict_schema,
-                                no_prompt_cache=no_prompt_cache, budget_check=lambda: over_budget(hdir))
+                                no_prompt_cache=no_prompt_cache, budget_check=lambda: budget_fn(hdir))
     except dispatch.DispatchError as e:
         print(f"[dispatch {tag}] FAILED {str(e)[:300]}")
         set_gap(hdir, f"dispatch:{tag}", str(e)[:500])
@@ -393,9 +417,20 @@ def _promote_opus_response(hdir: Path, tag: str) -> bool:
     return False
 
 
-def _dispatch_via_cmd(dispatch_cmd: str, hdir: Path, req_path: Path) -> None:
+def _effective_no_prompt_cache(tag: str, no_prompt_cache: bool | None) -> bool | None:
+    if no_prompt_cache is not None:
+        return no_prompt_cache
+    return True if tag.split(":", 1)[0] in HUNTER_TAGS else None
+
+
+def _dispatch_via_cmd(dispatch_cmd: str, hdir: Path, req_path: Path,
+                      *, no_prompt_cache: bool | None = None) -> None:
     req = json.loads(req_path.read_text())
     env = {**os.environ, "HUNT_TELEMETRY": str((hdir / telemetry.LEDGER).resolve())}
+    if no_prompt_cache is True:
+        env["DISABLE_PROMPT_CACHING"] = "1"
+    elif no_prompt_cache is False:
+        env.pop("DISABLE_PROMPT_CACHING", None)
     p = subprocess.run(
         f"{dispatch_cmd} {shlex.quote(str(req_path))}",
         shell=True,
@@ -413,14 +448,15 @@ def _call_dispatch(hdir: Path, tag: str, request: Path, *, strict_schema: bool =
                    no_prompt_cache: bool | None = None,
                    dispatch_cmd: str | None = None) -> tuple[
                        bool, dispatch.DispatchResult | None, dispatch.DispatchError | None]:
+    npc = _effective_no_prompt_cache(tag, no_prompt_cache)
     if dispatch_cmd is not None:
-        _dispatch_via_cmd(dispatch_cmd, hdir, request)
+        _dispatch_via_cmd(dispatch_cmd, hdir, request, no_prompt_cache=npc)
         ok, res, err = True, None, None
     elif dispatch_one is not _ORIG_DISPATCH_ONE:
         ok = dispatch_one(hdir, tag, request)
         res, err = None, None
     else:
-        ok, res, err = dispatch_with_result(hdir, tag, request, strict_schema=strict_schema, no_prompt_cache=no_prompt_cache)
+        ok, res, err = dispatch_with_result(hdir, tag, request, strict_schema=strict_schema, no_prompt_cache=npc)
     if ok:
         _maybe_record_accepted(hdir, tag.split(":", 1)[0], request)
     return ok, res, err
@@ -574,7 +610,7 @@ def _batch_has_risky_file(hdir: Path) -> bool:
 
 def escalate_tag(hdir: Path, tag: str, reason: str, *, no_prompt_cache: bool | None = None) -> tuple[
         bool, dispatch.DispatchResult | None, dispatch.DispatchError | None]:
-    if not can_escalate(hdir) or over_budget(hdir):
+    if not can_escalate(hdir) or over_hunter_budget(hdir):
         return False, None, None
     orig = hdir / tag / "request.json"
     opus_req = hdir / tag / "request.opus.json"
@@ -646,6 +682,10 @@ def _r_requests_done(hdir: Path) -> bool:
     return tpath.is_file() and not read_dict(tpath).get("included")
 
 
+def _b_requests_done(hdir: Path) -> bool:
+    return (hdir / "B" / "request.json").exists() or (hdir / "B" / "skipped.json").is_file()
+
+
 def stage_requests(target: str, hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES) -> None:
     # Review first: a failure there leaves no hunter request behind, so the next run builds everything again.
     if "R" in modes and not _r_requests_done(hdir):
@@ -654,7 +694,7 @@ def stage_requests(target: str, hdir: Path, modes: tuple[str, ...] = DEFAULT_MOD
         expect_ok(script("build_requests.py", target, "hunters"), "build_requests hunters")
         for m in ("A", "B"):
             if m not in modes:
-                for name in ("request.json", "request.md"):
+                for name in ("request.json", "request.md", "skipped.json"):
                     (hdir / m / name).unlink(missing_ok=True)
 
 
@@ -722,7 +762,7 @@ def stage_dispatch(hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES, *,
 def dispatched(hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES) -> bool:
     active_tags = tuple(t for t in HUNTER_TAGS if t in modes)
     reqs = requests_present(hdir, active_tags)
-    if over_budget(hdir):
+    if over_hunter_budget(hdir):
         return True  # the breaker tripped: run on the answers that exist
     if reqs:
         for t, path in reqs:
@@ -735,7 +775,7 @@ def dispatched(hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES) -> bool:
                     and _escalation_reason(hdir, t, path, None, None) is not None):
                 return False
         return True
-    return set(modes) == {"R"} and _r_requests_done(hdir)
+    return set(modes) <= {"B", "R"} and _requests_done(hdir, modes)
 
 
 def repair_round(target: str, hdir: Path, tag: str, *, no_prompt_cache: bool | None = None,
@@ -894,7 +934,7 @@ def stage_run(target: str, hdir: Path, modes: tuple[str, ...] = DEFAULT_MODES, *
               no_prompt_cache: bool | None = None, dispatch_cmd: str | None = None) -> None:
     if "A" in modes:
         run_tag(target, hdir, "A", retry_empty=True, no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd)
-    if "B" in modes:
+    if "B" in modes and (hdir / "B" / "request.json").exists():
         run_tag(target, hdir, "B", no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd)
     if "R" in modes and (hdir / "R" / "request.json").exists():
         run_tag(target, hdir, "R", no_prompt_cache=no_prompt_cache, dispatch_cmd=dispatch_cmd)
@@ -1266,7 +1306,7 @@ def _completed_hunt_meta(hdir: Path, pv: str) -> dict[str, Any] | None:
 
 def is_completed_hunt(hdir: Path, pv: str, requested_modes: tuple[str, ...], *,
                       first_batch: bool = False) -> dict[str, Any] | None:
-    if not ((hdir / "findings.json").is_file() and (hdir / "audit.md").is_file()):
+    if not ((hdir / "gate.json").is_file() or ((hdir / "findings.json").is_file() and (hdir / "audit.md").is_file())):
         return None
     done = _completed_hunt_meta(hdir, pv)
     if done is None:
@@ -1303,10 +1343,26 @@ def _record_hunt_done(hdir: Path, target: str, pv: str, modes: tuple[str, ...]) 
         fh.write(json.dumps(doc) + "\n")
 
 
+def _write_early_gate(hdir: Path, target: str, pv: str, modes: tuple[str, ...], reason: str) -> None:
+    prep = read_dict(hdir / "prepare.json")
+    write_atomic(hdir / "gate.json", {
+        "skip": True,
+        "reason": reason,
+        "target": target,
+        "head": prep.get("head", ""),
+        "merge_base": prep.get("merge_base", ""),
+        "base_mode": prep.get("base_mode"),
+        "prompt_version": pv,
+        "huntable_files": int(prep.get("huntable_files") or 0),
+    })
+    _record_hunt_done(hdir, target, pv, modes)
+
+
 def _requests_done(hdir: Path, modes: tuple[str, ...]) -> bool:
-    for t in ("A", "B"):
-        if t in modes and not (hdir / t / "request.json").exists():
-            return False
+    if "A" in modes and not (hdir / "A" / "request.json").exists():
+        return False
+    if "B" in modes and not _b_requests_done(hdir):
+        return False
     if "R" in modes:
         return _r_requests_done(hdir)
     return True
@@ -1317,8 +1373,10 @@ def _run_done(hdir: Path, modes: tuple[str, ...]) -> bool:
     g = gaps if isinstance(gaps, dict) else {}
     if "A" in modes and (not (_run_committed(hdir, "A") and (hdir / "A" / "retry.done").exists()) or "run:A" in g):
         return False
-    if "B" in modes and (not _run_committed(hdir, "B") or "run:B" in g):
-        return False
+    if "B" in modes:
+        b_skipped = (hdir / "B" / "skipped.json").is_file() and not (hdir / "B" / "request.json").exists()
+        if not b_skipped and (not _run_committed(hdir, "B") or "run:B" in g):
+            return False
     return not ("R" in modes and (hdir / "R" / "request.json").exists()
                 and (not _run_committed(hdir, "R") or "run:R" in g))
 
@@ -1369,7 +1427,7 @@ def _hunt_complete(hdir: Path, modes: tuple[str, ...]) -> bool:
         return False
     if not all((hdir / f).is_file() for f in ("verdict.json", "findings.json", "audit.md")):
         return False
-    if over_budget(hdir):
+    if over_budget(hdir) or over_hunter_budget(hdir):
         return False
     gaps = read_dict(hdir / "driver.json").get("gaps", {})
     if isinstance(gaps, dict) and any(_gap_for_active_modes(str(k), modes) for k in gaps):
@@ -1387,9 +1445,10 @@ def _archived_batches_missing_modes(hdir: Path, modes: tuple[str, ...]) -> bool:
     for bdir in broot.iterdir():
         if not bdir.is_dir() or not bdir.name.startswith("batch_"):
             continue
-        for t in ("A", "B"):
-            if t in modes and not (bdir / t / "request.json").exists():
-                return True
+        if "A" in modes and not (bdir / "A" / "request.json").exists():
+            return True
+        if "B" in modes and not _b_requests_done(bdir):
+            return True
     return False
 
 
@@ -1581,9 +1640,10 @@ def drive(target: str, fresh: bool = False, *, force: bool = False, modes: tuple
                         st["all_batches"] = True
                         write_atomic(hdir / "state.json", st)
                 else:
-                    for stale in ("vetted.json", "verdict.json", "findings.json", "audit.md", "hunt_done.json"):
+                    for stale in ("gate.json", "vetted.json", "verdict.json", "findings.json", "audit.md", "hunt_done.json"):
                         (hdir / stale).unlink(missing_ok=True)
         if read_dict(hdir / "prepare.json").get("huntable_files") == 0:
+            _write_early_gate(hdir, target, pv, modes, "no_huntable_source_files")
             print("[hunt] skip: no huntable source files (docs-only/test-only diff)")
             return 0
         _update_driver(hdir, lambda doc: doc.__setitem__("modes", list(modes)))
@@ -1591,6 +1651,7 @@ def drive(target: str, fresh: bool = False, *, force: bool = False, modes: tuple
         step(hdir, "ctx", lambda: (hdir / "ctx.json").exists() or read_dict(hdir / "state.json").get("batches") == 0,
              lambda: expect_ok(script("ctx.py", *ctx_args), "ctx.py"))
         if read_dict(hdir / "state.json").get("batches") == 0:
+            _write_early_gate(hdir, target, pv, modes, "no_huntable_source_files")
             print("[hunt] skip: no huntable source files (docs-only/test-only diff; see skipped.log)")
             return 0
         base_tags = tuple(t for t in BASE_TAGS if t in modes)
@@ -1619,7 +1680,7 @@ def drive(target: str, fresh: bool = False, *, force: bool = False, modes: tuple
             total_batches = int(state.get("batches") or 1)
             if (first_batch and not state.get("forced_all_batches")) or not state.get("all_batches") or cur_batch >= total_batches:
                 break
-            if not _batch_settled(hdir, modes, base_tags) or not vet_done(hdir, modes) or over_budget(hdir):
+            if not _batch_settled(hdir, modes, base_tags) or not vet_done(hdir, modes) or over_hunter_budget(hdir):
                 break
             next_batch = cur_batch + 1
             with telemetry.stage(hdir, "step:ctx"):

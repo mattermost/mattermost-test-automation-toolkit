@@ -153,6 +153,7 @@ jobs:
             ${{ env.HUNT_SCRATCH }}/hunt_ledger.jsonl
             ${{ env.HUNT_SCRATCH }}/hunt*/audit.md
             ${{ env.HUNT_SCRATCH }}/hunt*/findings.json
+            ${{ env.HUNT_SCRATCH }}/hunt*/gate.json
             ${{ env.HUNT_SCRATCH }}/hunt*/verdict.json
             ${{ env.HUNT_SCRATCH }}/hunt*/telemetry.jsonl
             ${{ env.HUNT_SCRATCH }}/hunt*/driver.json

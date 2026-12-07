@@ -1,4 +1,5 @@
 # Allowlisted runtime files synced from .claude/skills/ into plugins/matterwolf/skills/
+hunt/Dockerfile.sandbox
 hunt/GLOSSARY.md
 hunt/RELIABILITY.md
 hunt/SKILL.md
@@ -38,6 +39,7 @@ hunt/scripts/verdict.py
 hunt/scripts/verdicts.py
 verify/FEATURE_MAP.md
 verify/SKILL.md
+verify/scripts/check_feature_map.mjs
 verify/scripts/pr_server.py
 verify/scripts/verify_freeze.mjs
 verify/scripts/verify_ui.mjs
