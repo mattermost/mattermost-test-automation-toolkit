@@ -4706,13 +4706,14 @@ function diagnoseLane(facts) {
     return { label: "machine failure", state: "failure", fault: "infrastructure", action: rerunKind === "lane" ? "re-run all jobs" : "re-run the failed jobs", what, rerun: rerunKind, evidence: ev };
   }
   const lead = causes[0];
-  const prTouchesLane = !facts.trunkRun && (facts.prFiles ?? []).some((f) => facts.lanePaths.some((p) => p && f.startsWith(p.endsWith("/") ? p : `${p}/`)));
+  const outOfTime = !lead && !facts.jobsError && !mineUnfinished.length && unfinished.some((u) => u.state === "completed_fail");
+  const prTouchesLane = !facts.trunkRun && !outOfTime && (facts.prFiles ?? []).some((f) => facts.lanePaths.some((p) => p && f.startsWith(p.endsWith("/") ? p : `${p}/`)));
   return {
     label: prTouchesLane ? "caused by PR" : "machine failure",
     state: "failure",
     fault: prTouchesLane ? "PR" : "infrastructure",
     action: prTouchesLane ? "fix the change: it changes this lane's code" : rerunKind === "lane" ? "re-run all jobs" : "re-run the failed jobs",
-    what: lead ? `${lead.job.short}: ${lead.job.step ?? "a step"} \u2014 ${quote(lead.cause.line)}` : facts.jobsError ? `the run's jobs could not be read (${clip2(facts.jobsError, 60)})` : o && unfinished.length ? `${plural(unfinished.length, "spec")} never finished and no job says why` : o ? "every spec finished, no test failed in TSIO, and no job failed: the lane's status says why" : "no TSIO results and no failed job",
+    what: lead ? `${lead.job.short}: ${lead.job.step ?? "a step"} \u2014 ${quote(lead.cause.line)}` : facts.jobsError ? `the run's jobs could not be read (${clip2(facts.jobsError, 60)})` : o && unfinished.length ? `${plural(unfinished.length, "spec")} never finished ${outOfTime ? "before the workers' deadline" : "and no job says why"}` : o ? "every spec finished, no test failed in TSIO, and no job failed: the lane's status says why" : "no TSIO results and no failed job",
     rerun: prTouchesLane ? "none" : rerunKind,
     evidence: [...facts.orchestrationError ? [`TSIO orchestration unreadable: ${facts.orchestrationError}`] : [], ...evidence]
   };
