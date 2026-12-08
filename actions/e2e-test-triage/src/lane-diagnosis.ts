@@ -304,13 +304,16 @@ export function diagnoseLane(facts: LaneFacts): LaneVerdict {
   // 7. Nothing above shows the code failed. A PR that changes the lane's own code (its specs or support paths) owns the
   // red lane; otherwise it is re-run as a machine failure, naming the step and its error.
   const lead = causes[0];
-  const prTouchesLane = !facts.trunkRun && (facts.prFiles ?? []).some((f) => facts.lanePaths.some((p) => p && f.startsWith(p.endsWith("/") ? p : `${p}/`)));
+  // A worker at its deadline exits green and TSIO fails the spec it killed with no lease reporting (see unitResult). No
+  // job dead and none of the PR's specs left: the workers ran out of time, and the PR's code does not explain that.
+  const outOfTime = !lead && !facts.jobsError && !mineUnfinished.length && unfinished.some((u) => u.state === "completed_fail");
+  const prTouchesLane = !facts.trunkRun && !outOfTime && (facts.prFiles ?? []).some((f) => facts.lanePaths.some((p) => p && f.startsWith(p.endsWith("/") ? p : `${p}/`)));
   return {
     label: prTouchesLane ? "caused by PR" : "machine failure",
     state: "failure",
     fault: prTouchesLane ? "PR" : "infrastructure",
     action: prTouchesLane ? "fix the change: it changes this lane's code" : rerunKind === "lane" ? "re-run all jobs" : "re-run the failed jobs",
-    what: lead ? `${lead.job.short}: ${lead.job.step ?? "a step"} — ${quote(lead.cause.line)}` : facts.jobsError ? `the run's jobs could not be read (${clip(facts.jobsError, 60)})` : o && unfinished.length ? `${plural(unfinished.length, "spec")} never finished and no job says why` : o ? "every spec finished, no test failed in TSIO, and no job failed: the lane's status says why" : "no TSIO results and no failed job",
+    what: lead ? `${lead.job.short}: ${lead.job.step ?? "a step"} — ${quote(lead.cause.line)}` : facts.jobsError ? `the run's jobs could not be read (${clip(facts.jobsError, 60)})` : o && unfinished.length ? `${plural(unfinished.length, "spec")} never finished ${outOfTime ? "before the workers' deadline" : "and no job says why"}` : o ? "every spec finished, no test failed in TSIO, and no job failed: the lane's status says why" : "no TSIO results and no failed job",
     rerun: prTouchesLane ? "none" : rerunKind,
     evidence: [...(facts.orchestrationError ? [`TSIO orchestration unreadable: ${facts.orchestrationError}`] : []), ...evidence],
   };
