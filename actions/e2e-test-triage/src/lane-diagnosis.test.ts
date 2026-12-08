@@ -297,6 +297,19 @@ test("a lane red for no reason shown is re-run as a machine failure, or the PR's
   for (const v of [machine, mine]) assert.doesNotMatch(laneDescription(v, false, "master"), /needs investigation|out of date/);
 });
 
+test("specs left when the workers hit their deadline are a machine failure, even for a PR that changes the lane's code", () => {
+  // mattermost run 47877006701: TSIO checkout answered 504 for ~12 min, so all 30 workers reached their 20-min deadline
+  // with 198 specs never leased and 29 killed mid-run. Every job succeeded; the PR changed playwright lib and one spec.
+  const killed = (spec: string) => ({ spec_path: spec, state: "completed_fail", attempts: [{ status: "interrupted", error_message: "killed at worker deadline" }] });
+  const out = (left: object[]) => orchestrationFrom({ status: "timed_out", units: [...passing(216), ...left] as never });
+  const v = diagnoseLane(facts({ orchestration: out([killed("specs/functional/k.spec.ts"), unit("specs/functional/p.spec.ts", "pending", [])]), prFiles: ["e2e-tests/playwright/lib/src/ui/x.ts", "e2e-tests/playwright/specs/functional/s3.spec.ts"] }));
+  assert.deepEqual([v.label, v.fault, v.rerun], ["machine failure", "infrastructure", "lane"]);
+  assert.match(v.what, /2 specs never finished before the workers' deadline/);
+  // One of the PR's own specs among those left: still the PR's to look at.
+  const mine = diagnoseLane(facts({ orchestration: out([killed("specs/functional/k.spec.ts")]), prFiles: ["e2e-tests/playwright/specs/functional/k.spec.ts"] }));
+  assert.deepEqual([mine.label, mine.fault, mine.rerun], ["caused by PR", "PR", "none"]);
+});
+
 test("a lane the base branch explains turns the run green only with complete results; all specs ran always may", () => {
   assert.equal(laneTurnsGreen({ state: "success", label: "all specs ran" }, true), true, "the orchestration vouches for every spec");
   assert.equal(laneTurnsGreen({ state: "success", label: "broken on main" }, false), true, "results complete");
