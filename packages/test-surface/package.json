@@ -1,7 +1,7 @@
 {
   "name": "@mattermost/test-surface",
   "version": "0.1.0",
-  "description": "Static scanner that turns the webapp's data-testids into a version 4 surface report",
+  "description": "Static scanner that turns the webapp's data-testids into a version 4 surface report and a typed Playwright page-object SDK",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

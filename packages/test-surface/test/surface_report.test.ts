@@ -10,7 +10,46 @@ import { FIXTURES, scanSource, withSource } from "./helpers.ts";
 
 import { scanProject } from "../src/cli.ts";
 import { loadConfig } from "../src/config.ts";
+import { generate } from "../src/generate/index.ts";
 import { serialize } from "../src/report_types.ts";
+
+test("post items retain markdown rendered by an imported value helper without manufacturing an undefined scope", () => {
+  withSource(
+    {
+      "message_html_to_component.tsx":
+        'export function messageHtmlToComponent(message: string) {const instructions = {render: () => <a data-testid="markdown.link--link">{message}</a>}; return instructions.render();}',
+      "markdown.tsx":
+        "import {messageHtmlToComponent} from './message_html_to_component'; export function Markdown({message}: {message: string}) {return messageHtmlToComponent(message);}",
+      "source.tsx": [
+        "import React from 'react'; import {Markdown} from './markdown';",
+        "class PostMarkdown extends React.Component<{message: string}> {render() {return <Markdown message={this.props.message}/>;}}",
+        "function PostMessageView({message}: {message: string}) {return <PostMarkdown message={message}/>;}",
+        "function MessageWithAdditionalContent({message}: {message: string}) {return <div><Wrapper0 message={message}/></div>;}",
+        ...Array.from(
+          { length: 30 },
+          (_, index) =>
+            `function Wrapper${index}({message}: {message: string}) {return <${index === 29 ? "PostMessageView" : `Wrapper${index + 1}`} message={message}/>;}`,
+        ),
+        "function OptionalScope({testId}: {testId?: string}) {return <span data-testid={`${testId}.label--text`}/>;}",
+        'export function PostComponent({post}: {post: {id: "first" | "second"; message: string}}) {return <article role="region" data-testid={`center.post_list.post:${post.id}--region`}><div data-testid="center.post_list.post.body"><MessageWithAdditionalContent message={post.message}/></div><OptionalScope/></article>;}',
+      ].join("\n"),
+    },
+    { include: ["*.tsx"], config: { output: { report: "surface.json", generated: "generated" } } },
+    ({ root, scan, readConfig }) => {
+      const config = readConfig();
+      const scanned = scan(config);
+      assert.ok(
+        typeof scanned.result.stats.renderScopeStates === "number" && scanned.result.stats.renderScopeStates > 0,
+      );
+      assert.equal(scanned.result.stats.renderScopeEvaluated, scanned.result.stats.renderScopeStates);
+      const parsed = JSON.parse(serialize(scanned.report));
+      assert.equal(parsed.scopes.undefined, undefined);
+      assert.deepEqual(parsed.families[parsed.scopes["center.post_list.post"].family].renders, ["markdown"]);
+      assert.deepEqual(generate(scanned.report, config).diagnostics, []);
+      assert.match(fs.readFileSync(path.join(root, "generated/center.ts"), "utf8"), /get markdown\(\)/);
+    },
+  );
+});
 
 test("deep shared renderers keep each mount scope isolated after irrelevant wrapper paths", () => {
   withSource(
@@ -67,6 +106,29 @@ test("recursive components and render helpers close their scope unions independe
     assert.equal(first.result.stats.renderScopeEvaluated, first.result.stats.renderScopeStates);
     assert.equal(serialize(run(true).report), serialize(first.report));
   });
+});
+
+test("rendered scope accessors follow inline paths and exclude portal paths per container", () => {
+  withSource(
+    {
+      "source.tsx": [
+        "import {createPortal as placePortal} from 'react-dom'; function Portal({children}: {children?: unknown}) {return placePortal(children, document.body);}",
+        'function Shared() {return <span data-testid="shared.value--text"/>;}',
+        'function Mention() {return <><button data-testid="markdown.mention--button"/><Portal><span data-testid="profile_popover.name--text"/><span data-testid="portal_only.value--text"/></Portal></>;}',
+        'export function Post({index}: {index: number}) {return <article data-testid={`posts.post:${index}--region`}><span data-testid="posts.post.title--text"/><img data-testid="markdown.emoji--img"/><Mention/><Shared/></article>;}',
+        'export function Other() {return <section data-testid="other"><span data-testid="other.title--text"/><Portal><Shared/></Portal></section>;}',
+      ].join("\n"),
+    },
+    { include: ["source.tsx"], lib: false, config: { output: { report: "surface.json", generated: "generated" } } },
+    ({ root, scan, readConfig }) => {
+      const config = readConfig();
+      const { report } = scan(config);
+      assert.deepEqual(report.families[report.scopes["posts.post"].family].renders, ["markdown", "shared"]);
+      assert.deepEqual(report.families[report.scopes.other.family].renders ?? [], []);
+      assert.deepEqual(generate(report, config).diagnostics, []);
+      assert.match(fs.readFileSync(path.join(root, "generated/posts.ts"), "utf8"), /get markdown\(\)/);
+    },
+  );
 });
 
 test("shared render diamonds expand each context state once", () => {
@@ -147,6 +209,50 @@ test("parts distinguish portal landings and reject mixed inline and portal looku
             diagnostic.message.includes("source.tsx:"),
         ),
       );
+    },
+  );
+});
+
+test("surface report retains embedded top-level scopes on containers and keyed child families, excluding portals", () => {
+  withSource(
+    {
+      "source.tsx": [
+        'function Markdown() {return <div data-testid="markdown"><span data-testid="markdown.body--text"/></div>;}',
+        "import {createPortal as placePortal} from 'react-dom'; function Portal({children}: {children?: unknown}) {return placePortal(children, document.body);}",
+        'function Excluded() {return <div data-testid="unlisted"><span data-testid="unlisted.body--text"/></div>;}',
+        'function Dialog() {return <Portal><div data-testid="confirm_dialog"><button data-testid="confirm_dialog.confirm--button"/></div></Portal>;}',
+        "function openModal(value: unknown) {return value;}",
+        'export function Panel() {return <section data-testid="panel"><Markdown/><Excluded/><button data-testid="panel.open--button" onClick={() => openModal({dialogType: Dialog})}/><Dialog/></section>;}',
+        'export function Posts({items}: {items: number[]}) {return <div data-testid="posts">{items.map((_, index) => <article role="region" data-testid={`posts.post:${index}--region`}><Markdown/><button data-testid="posts.post.open--button" onClick={() => openModal({dialogType: Dialog})}/></article>)}</div>;}',
+      ].join("\n"),
+    },
+    {
+      include: ["source.tsx"],
+      lib: false,
+      config: {
+        generateScopes: ["panel", "posts", "markdown", "confirm_dialog"],
+        output: { report: "surface.json", generated: "generated" },
+      },
+    },
+    ({ root, scan, readConfig }) => {
+      const config = readConfig();
+      const scanned = scan(config);
+      const { report } = scanned;
+      assert.ok(
+        scanned.manifest.components.find((component) => component.name === "Dialog")?.scopes.includes("confirm_dialog"),
+        "an opened component retains its own scopes inside its portal",
+      );
+      assert.deepEqual(
+        scanned.manifest.elements.find((element) => element.template === "posts.post:{key}--region")?.renders,
+        ["markdown"],
+      );
+      assert.deepEqual(report.families[report.scopes.panel.family].renders, ["markdown"]);
+      assert.deepEqual(report.families[report.scopes["posts.post"].family].renders, ["markdown"]);
+      assert.ok(!Object.values(report.families).some((family) => family.renders?.includes("confirm_dialog")));
+      assert.deepEqual(generate(report, config).diagnostics, []);
+      const generated = fs.readFileSync(path.join(root, "generated/posts.ts"), "utf8");
+      assert.match(generated, /get markdown\(\)/);
+      assert.match(generated, /return new Markdown\(this\.page, 'markdown', markdownMount, this\.locator\);/);
     },
   );
 });

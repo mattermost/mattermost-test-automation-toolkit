@@ -55,6 +55,74 @@ export const RESERVED_MEMBERS: ReadonlySet<string> = new Set([
 
 export const isIdentifier = (s: string) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(s);
 
+/** Words that cannot name a class, a type or a constant in a strict module, or that TypeScript reserves for its own types. */
+const NOT_BINDING_NAMES: ReadonlySet<string> = new Set([
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "debugger",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "enum",
+  "export",
+  "extends",
+  "false",
+  "finally",
+  "for",
+  "function",
+  "if",
+  "import",
+  "in",
+  "instanceof",
+  "new",
+  "null",
+  "return",
+  "super",
+  "switch",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "typeof",
+  "var",
+  "void",
+  "while",
+  "with",
+  "yield",
+  "let",
+  "static",
+  "implements",
+  "interface",
+  "package",
+  "private",
+  "protected",
+  "public",
+  "await",
+  "arguments",
+  "eval",
+  "any",
+  "bigint",
+  "boolean",
+  "never",
+  "number",
+  "object",
+  "string",
+  "symbol",
+  "undefined",
+  "unknown",
+]);
+
+/** Whether a name can be declared in generated code: an identifier that is not a keyword or a TypeScript type name. */
+export const isBindingName = (s: string) => isIdentifier(s) && !NOT_BINDING_NAMES.has(s);
+
+/** How generated code reads a property: `.name` for an identifier, a quoted index for anything else (`["chan-id"]`). */
+export const member = (name: string) => (isIdentifier(name) ? `.${name}` : `[${str(name)}]`);
+
 /** Words a parameter can't be named in strict-mode TypeScript. */
 const RESERVED_WORDS: ReadonlySet<string> = new Set([
   "arguments",

@@ -66,3 +66,45 @@ test("--help without a command prints usage and exits 0; an unknown command stil
   assert.notEqual(run("nonsense").status, 0);
   assert.equal(run().status, 1);
 });
+
+test("write scans, writes the report and generates the page objects; --from-report generates without scanning", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "write-check-"));
+  try {
+    const fixture = fileURLToPath(new URL("fixtures/reach/", import.meta.url));
+    const config = path.join(dir, "config.json");
+    const report = path.join(dir, "report.json");
+    const generated = path.join(dir, "generated");
+    const configure = (tsconfig: string) =>
+      fs.writeFileSync(
+        config,
+        JSON.stringify({
+          root: fixture,
+          tsconfig,
+          include: [path.join(fixture, "src")],
+          output: { report, generated },
+          entries: [path.join(fixture, "src/main.tsx")],
+        }),
+      );
+    const run = (...args: string[]) =>
+      spawnSync(
+        process.execPath,
+        [fileURLToPath(new URL("../bin/test-surface.mjs", import.meta.url)), ...args, "--config", config],
+        { encoding: "utf8" },
+      );
+
+    configure(path.join(fixture, "tsconfig.json"));
+    const written = run("write");
+    assert.equal(written.status, 0, written.stdout + written.stderr);
+    assert.ok(fs.existsSync(report), "write writes the report");
+    assert.ok(fs.existsSync(path.join(generated, "index.ts")), "and generates the page objects from it");
+
+    // with no program to scan, only the committed report can have produced the output
+    fs.rmSync(generated, { recursive: true });
+    configure(path.join(dir, "missing-tsconfig.json"));
+    const fromReport = run("write", "--from-report");
+    assert.equal(fromReport.status, 0, fromReport.stdout + fromReport.stderr);
+    assert.ok(fs.existsSync(path.join(generated, "index.ts")));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

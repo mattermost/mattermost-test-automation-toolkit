@@ -8,10 +8,11 @@ import { parseArgs } from "node:util";
 
 import { runChecks } from "./checks.ts";
 import { findConfig, loadConfig, relativeToRoot, type Config } from "./config.ts";
+import { readVersioned } from "./input.ts";
 import type { Diagnostic, Manifest } from "./manifest_types.ts";
 import { loadProgram } from "./program.ts";
 import { formatDiagnostic, summary, writeIfChanged } from "./report.ts";
-import { serialize, type SurfaceReport } from "./report_types.ts";
+import { REPORT_VERSION, serialize, type SurfaceReport } from "./report_types.ts";
 import { Scanner, type ScanResult } from "./scan.ts";
 import { staleReferences } from "./stale_refs.ts";
 import { buildSurfaceReport } from "./surface_report.ts";
@@ -20,7 +21,8 @@ const USAGE = `test-surface <command> [--config <path>]
 
 Commands:
   check    Scan and run the checks without writing; exit 1 on errors or when the committed report is stale.
-  write    Scan, run the checks and write the surface report.
+  write    Scan, run the checks and write the surface report, then generate the typed Playwright page objects from it.
+           --from-report skips the scan and generates from the committed report (a library build).
   parts    Library mode: write test-parts.json (the testids each component derives from testId).
 
 Options:
@@ -54,6 +56,7 @@ export async function main(argv: string[]): Promise<number> {
       config: { type: "string" },
       quiet: { type: "boolean", default: false },
       all: { type: "boolean", default: false },
+      "from-report": { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
   });
@@ -79,6 +82,9 @@ export async function main(argv: string[]): Promise<number> {
   switch (cmd) {
     case "check":
     case "write": {
+      if (cmd === "write" && values["from-report"]) {
+        return generateFromReport(config, log);
+      }
       const { result, manifest, report, diagnostics } = scanProject(config);
       const text = serialize(report);
 
@@ -104,7 +110,8 @@ export async function main(argv: string[]): Promise<number> {
       }
       const changed = writeIfChanged(config.output.report, text);
       log(`${changed ? "wrote" : "unchanged"} ${relativeToRoot(config, config.output.report)}`);
-      return staleErrors ? 1 : 0;
+      const generated = config.output.generated ? await generateFromReport(config, log) : 0;
+      return generated || staleErrors ? 1 : 0;
     }
     case "parts": {
       const { writeParts } = await import("./parts_cli.ts");
@@ -119,4 +126,27 @@ export async function main(argv: string[]): Promise<number> {
       console.log(USAGE);
       return 1;
   }
+}
+
+/** Generates the page objects from the committed report, which `write` has just refreshed or `--from-report` trusts. */
+async function generateFromReport(config: Config, log: (s: string) => void): Promise<number> {
+  const { generate } = await import("./generate/index.ts");
+  const read = readVersioned<SurfaceReport>(
+    config.output.report,
+    REPORT_VERSION,
+    "The surface report",
+    relativeToRoot(config, config.output.report),
+  );
+  if ("diagnostic" in read) {
+    console.log(formatDiagnostic(read.diagnostic));
+    return 1;
+  }
+  const out = generate(read.value, config);
+  for (const d of out.diagnostics) {
+    console.log(formatDiagnostic(d));
+  }
+  log(
+    `generated ${out.files.length} files into ${relativeToRoot(config, config.output.generated!)} (${out.changed} changed)`,
+  );
+  return out.diagnostics.some((d) => d.severity === "error") ? 1 : 0;
 }
