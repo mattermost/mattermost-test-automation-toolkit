@@ -80,14 +80,21 @@ test("every workspace is tested in exactly one CI job: e2e-test-stack in its own
   // The Node 24 job filters workspaces by exact path, so a glob entry would slip e2e-test-stack back in.
   const { workspaces } = JSON.parse(read("package.json")) as { workspaces: string[] };
   for (const w of workspaces)
-    assert.match(w, /^actions\/[a-z0-9-]+$/, `${w}: workspaces are listed as actions/<name>, with no glob, ./ or /`);
+    assert.match(
+      w,
+      /^(?:actions|packages)\/[a-z0-9-]+$/,
+      `${w}: workspaces are listed as actions/<name> or packages/<name>, with no glob, ./ or /`,
+    );
 });
 
-test("every action with a package.json is a workspace, so CI installs, tests and builds it", () => {
+test("every action and package with a package.json is a workspace, so CI installs, tests and builds it", () => {
   const { workspaces } = JSON.parse(read("package.json")) as { workspaces: string[] };
-  const actions = readdirSync(join(root, "actions"))
-    .filter((name) => existsSync(join(root, "actions", name, "package.json")))
-    .map((name) => `actions/${name}`);
-  assert.deepEqual([...workspaces].sort(), actions.sort());
-  for (const action of actions) assert.ok(!existsSync(join(root, action, "package-lock.json")), `${action}: one lockfile, at the root`);
+  const projects = ["actions", "packages"].flatMap((dir) =>
+    readdirSync(join(root, dir))
+      .filter((name) => existsSync(join(root, dir, name, "package.json")))
+      .map((name) => `${dir}/${name}`),
+  );
+  assert.deepEqual([...workspaces].sort(), projects.sort());
+  for (const project of projects)
+    assert.ok(!existsSync(join(root, project, "package-lock.json")), `${project}: one lockfile, at the root`);
 });

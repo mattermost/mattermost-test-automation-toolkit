@@ -1,0 +1,72 @@
+{
+  "name": "@mattermost/test-surface",
+  "version": "0.1.0",
+  "description": "The test id grammar, action verbs and ESLint rules for the test surface",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mattermost/mattermost-test-automation-toolkit.git",
+    "directory": "packages/test-surface"
+  },
+  "homepage": "https://github.com/mattermost/mattermost-test-automation-toolkit/tree/main/packages/test-surface#readme",
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "lint/*.js",
+    "lint/*.d.ts",
+    "!lint/*.test.js",
+    "README.md"
+  ],
+  "type": "module",
+  "exports": {
+    "./grammar": {
+      "types": "./lint/grammar.d.ts",
+      "default": "./lint/grammar.js"
+    },
+    "./lint": {
+      "types": "./lint/index.d.ts",
+      "default": "./lint/index.js"
+    },
+    "./lint/webapp": {
+      "types": "./lint/webapp.d.ts",
+      "default": "./lint/webapp.js"
+    },
+    "./verbs": {
+      "types": "./lint/verbs.d.ts",
+      "default": "./lint/verbs.js"
+    }
+  },
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "scripts": {
+    "fmt:check": "prettier . --check",
+    "fmt": "prettier . --write",
+    "lint": "eslint ./lint --quiet",
+    "lint:fix": "eslint ./lint --quiet --fix",
+    "tsc": "tsc -p tsconfig.json",
+    "test": "node --test --test-reporter=spec lint/*.test.js",
+    "build": "node -e \"console.log('nothing to build yet')\""
+  },
+  "dependencies": {
+    "typescript": "6.0.3"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.4",
+    "@playwright/test": "1.62.1",
+    "@types/node": "24.19.2",
+    "@typescript-eslint/parser": "8.68.0",
+    "eslint": "9.39.4",
+    "globals": "16.5.0",
+    "prettier": "3.10.1"
+  },
+  "peerDependencies": {
+    "eslint": ">=9"
+  },
+  "peerDependenciesMeta": {
+    "eslint": {
+      "optional": true
+    }
+  }
+}
