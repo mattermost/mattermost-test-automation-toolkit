@@ -12,5 +12,6 @@
     "resolveJsonModule": true,
     "types": ["node"]
   },
-  "include": ["lint/*.d.ts"]
+  "include": ["src", "test/*.ts", "bin", "lint/*.d.ts"],
+  "exclude": ["test/fixtures", "spike"]
 }
