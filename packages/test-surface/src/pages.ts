@@ -114,7 +114,7 @@ function routeComponent(ix: ProgramIndex, tag: JsxTag): CodeNode | null {
   if (component) {
     return ix.unwrapExpr(component);
   }
-  const render = strip(attrValue(jsxAttr(tag, "render"))) as ts.Expression | undefined;
+  const render = strip(attrValue(jsxAttr(tag, "render")));
   if (render && (typescript.isArrowFunction(render) || typescript.isFunctionExpression(render))) {
     for (const r of returnsOf(render)) {
       const el = firstJsx(r);

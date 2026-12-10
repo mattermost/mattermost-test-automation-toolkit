@@ -14,12 +14,12 @@ import { loadConfig } from "../src/config.ts";
 import { generate } from "../src/generate/index.ts";
 import { serialize } from "../src/report_types.ts";
 
-test("report: lines added above every element change neither the report nor the generated page objects", async () => {
+test("report: lines added above every element change neither the report nor the generated page objects", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "test-surface-publish-"));
   installFixtureCompiler(root);
   fs.cpSync(path.join(FIXTURES, "_lib"), path.join(root, "_lib"), { recursive: true });
   fs.cpSync(path.join(FIXTURES, "ui"), path.join(root, "ui"), { recursive: true });
-  const run = async (name: string) => {
+  const run = (name: string) => {
     const config = loadConfig(path.join(root, "ui", "test-surface.config.json"));
     config.output.generated = path.join(root, name);
     config.i18n = null;
@@ -32,7 +32,7 @@ test("report: lines added above every element change neither the report nor the 
     );
     return { report: serialize(report), files };
   };
-  const before = await run("before");
+  const before = run("before");
   for (const f of fs.readdirSync(path.join(root, "ui", "src"))) {
     const file = path.join(root, "ui", "src", f);
     fs.writeFileSync(
@@ -40,7 +40,7 @@ test("report: lines added above every element change neither the report nor the 
       "// a comment\n\n" + fs.readFileSync(file, "utf8").replace(/\n(export )/g, "\n// another\n$1"),
     );
   }
-  const after = await run("after");
+  const after = run("after");
   assert.equal(after.report, before.report);
   assert.deepEqual(after.files, before.files);
   assert.doesNotMatch(before.report, /\.tsx?:\d/);

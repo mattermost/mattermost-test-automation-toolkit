@@ -2,30 +2,46 @@
 // See LICENSE.txt for license information.
 
 import js from "@eslint/js";
-import typescriptParser from "@typescript-eslint/parser";
+import prettier from "eslint-config-prettier";
+import { defineConfig } from "eslint/config";
 import globals from "globals";
+import tseslint from "typescript-eslint";
 
-// Self-contained on purpose: the package is built and linted outside the monorepo, so it cannot use the monorepo's
-// internal `@mattermost/eslint-plugin`. Prettier owns formatting; these are the rules the code relies on.
-export default [
-  { ignores: ["dist/**", "spike/**", "test/fixtures/**"] },
+// The toolkit's standard (type-checked typescript-eslint, as in the actions), self-contained because the package is built
+// and linted outside the monorepo. Prettier owns formatting. `lint/*.js` and `bin` are plain JavaScript.
+export default defineConfig(
+  // the declarations beside `lint/*.js` are written by hand and belong to no tsconfig project
+  { ignores: ["dist/**", "spike/**", "test/fixtures/**", "**/*.d.ts"] },
   js.configs.recommended,
+  tseslint.configs.recommendedTypeChecked,
   {
-    files: ["**/*.js", "**/*.mjs", "**/*.ts"],
     languageOptions: {
-      ecmaVersion: 2024,
-      sourceType: "module",
-      globals: { ...globals.node },
-      parser: typescriptParser,
+      globals: globals.node,
+      parserOptions: {
+        projectService: { allowDefaultProject: ["*.mjs"] },
+        tsconfigRootDir: import.meta.dirname,
+      },
     },
     rules: {
       "no-console": "error",
       "no-process-env": "error",
       "no-process-exit": "error",
-      // the generator and its tests write `${…}` inside plain strings on purpose
-      "no-template-curly-in-string": "off",
-      "no-undef": "off",
-      "no-unused-vars": "off",
     },
   },
-];
+  { files: ["**/*.js", "**/*.mjs"], extends: [tseslint.configs.disableTypeChecked] },
+  {
+    files: ["test/**/*.ts"],
+    rules: {
+      // node:test runs each top-level test it is given; its promise needs no await.
+      "@typescript-eslint/no-floating-promises": [
+        "error",
+        {
+          allowForKnownSafeCalls: [
+            { from: "package", package: "node:test", name: ["test", "describe", "it", "suite"] },
+          ],
+        },
+      ],
+    },
+  },
+  prettier,
+);

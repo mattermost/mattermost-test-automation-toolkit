@@ -37,7 +37,7 @@ const PLAYWRIGHT = packageDir("@playwright/test");
 const MATTERMOST_TYPES = path.join(FIXTURES, "mattermost-types");
 
 const report = (name: string): SurfaceReport =>
-  JSON.parse(fs.readFileSync(path.join(DIR, `${name}.surface.json`), "utf8"));
+  JSON.parse(fs.readFileSync(path.join(DIR, `${name}.surface.json`), "utf8")) as SurfaceReport;
 
 /** A copy of the fixture's runtime stand-in, with the page objects generated beside it. */
 function workspace(

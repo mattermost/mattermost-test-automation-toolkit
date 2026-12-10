@@ -22,7 +22,7 @@ const pct = (a: number, b: number) => (b ? `${((100 * a) / b).toFixed(1)}%` : "-
 
 export function summary(result: ScanResult, diagnostics: Diagnostic[]): string {
   const s = result.stats;
-  const n = (k: string) => (typeof s[k] === "number" ? (s[k] as number) : 0);
+  const n = (k: string) => (typeof s[k] === "number" ? s[k] : 0);
   const byRule = new Map<string, { error: number; warning: number }>();
   for (const d of diagnostics) {
     const r = byRule.get(d.rule) ?? { error: 0, warning: 0 };

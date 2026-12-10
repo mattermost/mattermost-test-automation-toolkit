@@ -38,7 +38,7 @@ export class SourceTracer {
    * custom settings are rendered this way, `setting.component` from `{type: 'custom', component: PolicyList}`.
    */
   typedMemberSources(x: ts.PropertyAccessExpression, inUnion = false): ts.Expression[] {
-    const obj = strip(x.expression) as ts.Expression;
+    const obj = strip(x.expression);
     const declared = this.declaredType(obj);
     if (!declared) {
       return [];
@@ -96,7 +96,7 @@ export class SourceTracer {
       const d = this.valueDecl(obj);
       return d && typescript.isParameter(d) && d.type ? this.checker.getTypeFromTypeNode(d.type) : undefined;
     }
-    if (typescript.isPropertyAccessExpression(obj) && this.declaredType(strip(obj.expression) as ts.Expression)) {
+    if (typescript.isPropertyAccessExpression(obj) && this.declaredType(strip(obj.expression))) {
       const member = this.checker.getSymbolAtLocation(obj.name)?.valueDeclaration;
       return member && typescript.isPropertySignature(member) && member.type
         ? this.checker.getTypeFromTypeNode(member.type)
@@ -137,7 +137,7 @@ export class SourceTracer {
     if ("expr" in e && "via" in e) {
       return carryArms(this.sources(e.expr, depth, seen, e.via), e.arms);
     }
-    const x = strip(e) as ts.Expression;
+    const x = strip(e);
     if (!x || depth > MAX_RESOLVE_DEPTH) {
       return [];
     }
@@ -222,7 +222,7 @@ export class SourceTracer {
         // through this call only: a parameter's sources carry the arm of the call they came from (atCall), and
         // the other calls' arguments are not what this call returns
         // (carried on what it returns too, so a returned list's elements expanded later keep to this call)
-        const here = this.atCall([{} as { arms?: Arm[] }], cfn, x)[0].arms;
+        const here = this.atCall<{ arms?: Arm[] }>([{}], cfn, x)[0].arms;
         const sources = returnsOf(cfn).flatMap((r) => this.sources(r, depth + 1, s2, via));
         return here?.length ? carryArms(sources, here) : sources;
       }
@@ -250,7 +250,7 @@ export class SourceTracer {
 
   /** An identifier bound to an object literal -> that literal. */
   literalOf(v: ts.Expression | undefined): ts.Expression | undefined {
-    const x = strip(v) as ts.Expression | undefined;
+    const x = strip(v);
     if (x && typescript.isIdentifier(x)) {
       const d = this.valueDecl(x);
       if (d && typescript.isVariableDeclaration(d) && d.initializer) {
@@ -262,7 +262,7 @@ export class SourceTracer {
 
   /** The objects an expression can be: itself, a variable's initializer, or a parameter's argument at each call. */
   literalsOf(v: ts.Expression, depth = 0): ts.Expression[] {
-    const x = strip(v) as ts.Expression;
+    const x = strip(v);
     if (depth > MAX_PARAM_OBJECT_DEPTH || !typescript.isIdentifier(x)) {
       return [x];
     }
@@ -507,10 +507,10 @@ export class SourceTracer {
   /** Module-level constants reached by a property chain, incl. namespace imports (utils.X.y). */
   constantChain(e: ts.Expression): { init?: ts.Expression; items?: Source[]; rest: string[] } | null {
     const names: string[] = [];
-    let cur = strip(e) as ts.Expression;
+    let cur = strip(e);
     while (typescript.isPropertyAccessExpression(cur)) {
       names.unshift(cur.name.text);
-      cur = strip(cur.expression) as ts.Expression;
+      cur = strip(cur.expression);
     }
     if (!typescript.isIdentifier(cur) || !names.length) {
       return null;

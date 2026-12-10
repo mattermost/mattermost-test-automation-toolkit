@@ -464,7 +464,7 @@ export class ProgramIndex {
             e.calls.push([node, n]);
           }
         }
-        if (exprName(strip(n.expression) as ts.Expression) === "createElement" && n.arguments[0]) {
+        if (exprName(strip(n.expression)) === "createElement" && n.arguments[0]) {
           e.dynamic.push(n);
         }
         const conn = this.indexConnect(n);
@@ -552,8 +552,8 @@ function topLevelName(st: ts.Node): string | null {
       Boolean(e) &&
       (isFunctionLike(e) ||
         typescript.isClassExpression(e!) ||
-        (typescript.isCallExpression(e!) && (e!.arguments.some(holdsCode) || holdsCode(e!.expression))) ||
-        ((typescript.isParenthesizedExpression(e!) || typescript.isAsExpression(e!)) && holdsCode(e!.expression)));
+        (typescript.isCallExpression(e!) && (e.arguments.some(holdsCode) || holdsCode(e.expression))) ||
+        ((typescript.isParenthesizedExpression(e!) || typescript.isAsExpression(e!)) && holdsCode(e.expression)));
     return d && typescript.isIdentifier(d.name) && holdsCode(d.initializer) ? d.name.text : null;
   }
   if (typescript.isExportAssignment(st)) {
@@ -564,25 +564,25 @@ function topLevelName(st: ts.Node): string | null {
 
 /** `styled(X)(...)`, `styled(X, opts)(...)`, `styled.div(...)`: the root of the callee chain is `styled`. */
 function isStyledCall(call: ts.CallExpression): boolean {
-  let c: ts.Expression = strip(call.expression) as ts.Expression;
+  let c: ts.Expression = strip(call.expression);
   while (typescript.isCallExpression(c) || typescript.isPropertyAccessExpression(c)) {
-    c = strip(c.expression) as ts.Expression;
+    c = strip(c.expression);
   }
   return typescript.isIdentifier(c) && c.text === "styled";
 }
 
 /** The X of `styled(X)…` when X is an expression (a component), not a tag name. */
 export function styledTarget(e: ts.Expression): ts.Expression | null {
-  let c: ts.Expression = strip(e) as ts.Expression;
+  let c: ts.Expression = strip(e);
   while (typescript.isCallExpression(c) || typescript.isPropertyAccessExpression(c)) {
     if (typescript.isCallExpression(c)) {
-      const callee = strip(c.expression) as ts.Expression;
+      const callee = strip(c.expression);
       if (typescript.isIdentifier(callee) && callee.text === "styled") {
         const a = c.arguments[0];
         return a && !typescript.isStringLiteralLike(a) ? a : null;
       }
     }
-    c = strip(c.expression) as ts.Expression;
+    c = strip(c.expression);
   }
   return null;
 }

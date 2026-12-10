@@ -108,7 +108,7 @@ export class FamilyParts {
 
   /** A template rooted at the component's scope prop; no code-level composition helper is needed. */
   private partTemplate(e: ts.Expression | undefined, comp: CodeNode): { suffix: string; key?: string } | null {
-    const expression = e && (strip(e) as ts.Expression);
+    const expression = e && strip(e);
     if (!expression) {
       return null;
     }
@@ -231,7 +231,7 @@ export class FamilyParts {
     e: ts.Expression | undefined,
     comp: CodeNode,
   ): Array<{ expr: ts.Expression; when?: TestPart["when"] }> {
-    const x = e && (strip(e) as ts.Expression);
+    const x = e && strip(e);
     if (!x) {
       return [];
     }
@@ -251,7 +251,7 @@ export class FamilyParts {
 
   /** `x === undefined`, `x != null`, `x`, `!x` on a prop -> {prop, set}. */
   private propTest(e: ts.Expression, comp: CodeNode): TestPart["when"] | null {
-    const x = strip(e) as ts.Expression;
+    const x = strip(e);
     const propOf = (y: ts.Expression) => {
       const pp = this.R.props.propsPath(y);
       return pp && pp.comp === comp && pp.path.length === 1 ? pp.path[0] : null;

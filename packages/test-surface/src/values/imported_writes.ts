@@ -19,7 +19,7 @@ export class ImportedWrites {
   }
 
   private root(expression: ts.Expression, seen = new Set<ts.Node>()): Root | undefined {
-    const node = strip(expression)!;
+    const node = strip(expression);
     if (seen.has(node)) {
       return undefined;
     }
@@ -46,7 +46,7 @@ export class ImportedWrites {
     const symbol = this.ix.resolveAlias(this.ix.checker.getSymbolAtLocation(node));
     const declaration = symbol?.valueDeclaration;
     if (declaration && typescript.isVariableDeclaration(declaration) && declaration.initializer) {
-      const init = strip(declaration.initializer)!;
+      const init = strip(declaration.initializer);
       if (
         typescript.isIdentifier(init) ||
         typescript.isPropertyAccessExpression(init) ||
@@ -95,7 +95,7 @@ export class ImportedWrites {
       ) {
         add(node.operand);
       } else if (typescript.isCallExpression(node)) {
-        const callee = strip(node.expression)!;
+        const callee = strip(node.expression);
         const pure = new Set([
           "Object.keys",
           "Object.values",
@@ -276,7 +276,7 @@ export class ImportedWrites {
       ) {
         written = matches(node.operand);
       } else if (typescript.isCallExpression(node)) {
-        const callee = strip(node.expression)!;
+        const callee = strip(node.expression);
         written =
           (typescript.isPropertyAccessExpression(callee) && matches(callee.expression)) || node.arguments.some(matches);
       }
@@ -290,7 +290,7 @@ export class ImportedWrites {
   private writesThis(body: ts.Node): boolean {
     let written = false;
     const targetsThis = (expression: ts.Expression) => {
-      let node = strip(expression)!;
+      let node = strip(expression);
       while (typescript.isPropertyAccessExpression(node) || typescript.isElementAccessExpression(node)) {
         node = strip(node.expression)!;
       }

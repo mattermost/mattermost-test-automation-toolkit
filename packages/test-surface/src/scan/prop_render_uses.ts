@@ -23,7 +23,7 @@ export class PropRenderUses {
 
   /** A local JSX holder may have conditional writes, but its sole read must be this prop value. */
   private singleUse(expression: ts.Expression): boolean {
-    const node = strip(expression)!;
+    const node = strip(expression);
     if (typescript.isJsxElement(node) || typescript.isJsxSelfClosingElement(node) || typescript.isJsxFragment(node)) {
       return true;
     }
@@ -70,7 +70,7 @@ export class PropRenderUses {
     };
     visit(node.getSourceFile());
     const jsxOrNull = (expression: ts.Expression) => {
-      const value = strip(expression)!;
+      const value = strip(expression);
       return (
         value.kind === typescript.SyntaxKind.NullKeyword ||
         typescript.isJsxElement(value) ||
@@ -88,7 +88,7 @@ export class PropRenderUses {
 
   /** Alias resolution alone does not prove a wrapper cannot publish its component argument. */
   private safeWrapper(call: ts.CallExpression): boolean {
-    let callee = strip(call.expression)!;
+    let callee = strip(call.expression);
     while (typescript.isCallExpression(callee)) {
       callee = strip(callee.expression)!;
     }
@@ -322,7 +322,7 @@ export class PropRenderUses {
           (typescript.isPropertyAccessExpression(parent) ||
             (typescript.isElementAccessExpression(parent) &&
               parent.argumentExpression &&
-              typescript.isStringLiteralLike(strip(parent.argumentExpression)!))) &&
+              typescript.isStringLiteralLike(strip(parent.argumentExpression)))) &&
           parent.expression === node;
         if (!declaration && !memberBase) {
           unknown = true;

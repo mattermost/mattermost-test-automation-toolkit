@@ -47,13 +47,9 @@ export class SiteCollector {
           }
         }
         if (typescript.isJsxAttribute(n) && n.name.getText() === "data-testid") {
-          const tag = n.parent.parent as JsxTag;
+          const tag = n.parent.parent;
           sites.push(this.site(n, isIntrinsic(tag) ? "dom" : "component", tag, attrValue(n) ?? undefined));
-        } else if (
-          typescript.isJsxAttribute(n) &&
-          testIdProps.has(n.name.getText()) &&
-          !isIntrinsic(n.parent.parent as JsxTag)
-        ) {
+        } else if (typescript.isJsxAttribute(n) && testIdProps.has(n.name.getText()) && !isIntrinsic(n.parent.parent)) {
           sites.push(...this.partSites(n));
         } else if (
           typescript.isPropertyAssignment(n) &&
@@ -134,7 +130,7 @@ export class SiteCollector {
 
   /** `<Modal testId={x}>` of a library that publishes its parts: one site per part the usage renders. */
   private partSites(attr: ts.JsxAttribute): Site[] {
-    const tag = attr.parent.parent as JsxTag;
+    const tag = attr.parent.parent;
     const pub = publishedComponent(this.context.ix, tag, this.context.published);
     if (!pub?.component || attr.name.getText() !== pub.lib.parts.testIdProp) {
       return [];

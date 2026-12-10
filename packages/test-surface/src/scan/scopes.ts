@@ -423,12 +423,12 @@ export class RenderScopes {
         // `{options.map(renderOption)}`: one passed by reference
         if (followRefs && typescript.isCallExpression(n) && (inJsxChildren(n) || inRenderReturn(n, node))) {
           const callee = strip(n.expression);
-          const target = callee && this.context.ix.unwrapExpr(callee as ts.Expression);
+          const target = callee && this.context.ix.unwrapExpr(callee);
           if (target && !this.context.ix.isLibraryNode(target) && isFunctionLike(target)) {
             this.scopeGraph.link(state, this.scopeState(target, path, true, contextDepth, portaled, inlineOnly));
           }
           const refs = [callee, ...n.arguments.map((a) => strip(a))].filter(
-            (x): x is ts.Identifier => Boolean(x) && typescript.isIdentifier(x!),
+            (x): x is ts.Identifier => Boolean(x) && typescript.isIdentifier(x),
           );
           for (const id of refs) {
             const helper = this.localHelper(id);
@@ -624,7 +624,7 @@ export class RenderScopes {
     // through what a rendered list or element is built from: useMemo bodies, arrays and spreads, filter/slice/concat,
     // `a && <X/>`, `a ? b : c`, `a ?? b`; an identifier is followed to what it holds, anything else is walked for JSX
     const follow = (expr: ts.Expression, hops = 0): ts.Expression[] => {
-      const e = strip(expr) as ts.Expression;
+      const e = strip(expr);
       if (hops > MAX_HELD_JSX_HOPS) {
         const at = this.context.ix.where(e);
         if (!this.heldCuts.has(at)) {
@@ -660,7 +660,7 @@ export class RenderScopes {
         return [...follow(e.left, hops + 1), ...follow(e.right, hops + 1)];
       }
       if (typescript.isCallExpression(e)) {
-        const callee = strip(e.expression) as ts.Expression;
+        const callee = strip(e.expression);
         const factory = this.isReactHook(callee, "useMemo") && e.arguments[0] ? strip(e.arguments[0]) : undefined;
         if (factory && isFunctionLike(factory)) {
           return returnsOf(factory).flatMap((returned) => follow(returned, hops + 1));
@@ -702,17 +702,14 @@ export class RenderScopes {
     const holder = d.parent.parent;
 
     // `const {additionalControl} = usePriority(…)`: the property the called function returns
-    const call =
-      typescript.isVariableDeclaration(holder) && holder.initializer
-        ? (strip(holder.initializer) as ts.Expression)
-        : undefined;
+    const call = typescript.isVariableDeclaration(holder) && holder.initializer ? strip(holder.initializer) : undefined;
     if (name && call && typescript.isCallExpression(call)) {
       const fn = this.context.ix.unwrapExpr(call.expression);
       if (!fn || !isFunctionLike(fn) || this.context.ix.isLibraryNode(fn)) {
         return [];
       }
       return returnsOf(fn).flatMap((returned) => {
-        const object = strip(returned) as ts.Expression;
+        const object = strip(returned);
         const property = typescript.isObjectLiteralExpression(object)
           ? object.properties.find((p) => p.name && propName(p.name) === name)
           : undefined;

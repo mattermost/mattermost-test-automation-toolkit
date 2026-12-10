@@ -143,7 +143,7 @@ export function clientRoutes(ix: ProgramIndex): {
       return [`{${x.getText()}}`];
     }
     if (typescript.isCallExpression(x)) {
-      const callee = strip(x.expression) as ts.Expression;
+      const callee = strip(x.expression);
       if (
         typescript.isPropertyAccessExpression(callee) &&
         callee.expression.kind === typescript.SyntaxKind.ThisKeyword &&
@@ -187,7 +187,7 @@ export function clientRoutes(ix: ProgramIndex): {
     return ["{*}"];
   };
   const methodValues = (node: ts.Expression | undefined, depth = 0): string[] | null => {
-    const expression = strip(node) as ts.Expression | undefined;
+    const expression = strip(node);
     if (!expression || depth > MAX_URL_DEPTH) {
       return null;
     }
@@ -209,7 +209,7 @@ export function clientRoutes(ix: ProgramIndex): {
     const type = ix.checker.getTypeAtLocation(expression);
     const alternatives = type.isUnion() ? type.types : [type];
     return alternatives.every((item) => item.isStringLiteral())
-      ? alternatives.map((item) => (item as ts.StringLiteralType).value.toUpperCase())
+      ? alternatives.map((item) => item.value.toUpperCase())
       : null;
   };
   for (const [name, m] of members) {
@@ -220,7 +220,7 @@ export function clientRoutes(ix: ProgramIndex): {
     const found: ClientRoute[] = [];
     const v = (n: ts.Node) => {
       if (typescript.isCallExpression(n)) {
-        const c = strip(n.expression) as ts.Expression;
+        const c = strip(n.expression);
         if (
           typescript.isPropertyAccessExpression(c) &&
           c.expression.kind === typescript.SyntaxKind.ThisKeyword &&
@@ -235,7 +235,7 @@ export function clientRoutes(ix: ProgramIndex): {
           if (options && typescript.isIdentifier(options)) {
             const declaration = ix.checker.getSymbolAtLocation(options)?.valueDeclaration;
             if (declaration && typescript.isVariableDeclaration(declaration) && declaration.initializer) {
-              options = strip(declaration.initializer) as ts.Expression;
+              options = strip(declaration.initializer);
             }
           }
           let methods: string[] | null = ["GET"];

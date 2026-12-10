@@ -21,7 +21,7 @@ export function dialogTargets(
   seen = new Set<ts.Node>(),
   unresolved?: Set<ts.Expression>,
 ): CodeNode[] {
-  const value = strip(expression) as ts.Expression;
+  const value = strip(expression);
   if (seen.has(value)) {
     unresolved?.add(value);
     return [];
@@ -61,7 +61,7 @@ export function resolveDialogMounts(
 ): void {
   ix.unresolvedDialogs.clear();
   const expand = (expression: ts.Expression, seen = new Set<ts.Node>()): Array<{ expr?: ts.Expression }> => {
-    const value = strip(expression) as ts.Expression;
+    const value = strip(expression);
     if (seen.has(value)) {
       return [{}];
     }
@@ -122,7 +122,7 @@ export function resolveDialogMounts(
 
 /** Descriptor field copies introduce no component choice; definitions are judged where the field is built. */
 export function isDialogForward(ix: ProgramIndex, expression: ts.Expression): boolean {
-  const value = strip(expression) as ts.Expression;
+  const value = strip(expression);
   if (typescript.isPropertyAccessExpression(value)) {
     return value.name.text === "dialogType";
   }
@@ -173,5 +173,5 @@ function dialogBinding(ix: ProgramIndex, value: ts.Expression): ts.BindingElemen
 
 /** The default of a forward's destructured binding (`const {dialogType = Fallback} = d`): a definition of its own. */
 function forwardDefault(ix: ProgramIndex, value: ts.Expression): ts.Expression | null {
-  return dialogBinding(ix, strip(value) as ts.Expression)?.initializer ?? null;
+  return dialogBinding(ix, strip(value))?.initializer ?? null;
 }

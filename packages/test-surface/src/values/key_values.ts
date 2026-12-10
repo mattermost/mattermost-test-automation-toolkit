@@ -127,7 +127,7 @@ export class KeyValues {
       typescript.isVariableDeclarationList(decl.parent) &&
       decl.parent.flags & typescript.NodeFlags.Const
     ) {
-      const value = strip(decl.initializer) as ts.Expression;
+      const value = strip(decl.initializer);
       const target =
         (typescript.isIdentifier(value) || typescript.isPropertyAccessExpression(value)) &&
         this.ix.checker.getSymbolAtLocation(value);

@@ -1,7 +1,7 @@
 // Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
 // See LICENSE.txt for license information.
 
-import { constInit, isStringLiteral, unwrapCasts } from "./ast-utils.js";
+import { constInit, unwrapCasts } from "./ast-utils.js";
 import {
   isPassThroughName,
   OPTIONS_SCHEMA,

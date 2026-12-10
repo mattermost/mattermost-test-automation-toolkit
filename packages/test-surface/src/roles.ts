@@ -346,7 +346,7 @@ export class Roles {
       typescript.isVariableDeclaration(declaration) &&
       declaration.initializer
     ) {
-      const init = strip(declaration.initializer) as ts.Expression;
+      const init = strip(declaration.initializer);
       const wrapped = styledTarget(typescript.isTaggedTemplateExpression(init) ? init.tag : init);
       if (wrapped && (typescript.isIdentifier(wrapped) || typescript.isPropertyAccessExpression(wrapped))) {
         return this.libraryIdentity(wrapped, depth + 1);

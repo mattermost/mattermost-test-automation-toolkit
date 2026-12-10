@@ -49,7 +49,7 @@ export function addDynamicUsages(
   const targetsOf = (e: ts.Expression): Array<[CodeNode, Loc[]]> => {
     const out: Array<[CodeNode, Loc[]]> = [];
     for (const src of sourcesOf(e)) {
-      const s = strip(src.expr) as ts.Expression;
+      const s = strip(src.expr);
       if (typescript.isStringLiteralLike(s)) {
         continue;
       }
@@ -203,9 +203,9 @@ export function isWritten(ix: SymbolScope, symbol: ts.Symbol): boolean {
 function collectWritten(ix: SymbolScope): Set<ts.Symbol> {
   const written = new Set<ts.Symbol>();
   const rootOf = (target: ts.Expression): ts.Symbol | undefined => {
-    let node = strip(target) as ts.Expression;
+    let node = strip(target);
     while (typescript.isPropertyAccessExpression(node) || typescript.isElementAccessExpression(node)) {
-      node = strip(node.expression) as ts.Expression;
+      node = strip(node.expression);
     }
     if (!typescript.isIdentifier(node)) {
       return undefined;
@@ -213,7 +213,7 @@ function collectWritten(ix: SymbolScope): Set<ts.Symbol> {
     return ix.checker.getSymbolAtLocation(node) && ix.symbolAt(node, { anyShorthandChild: true });
   };
   const mark = (target: ts.Expression) => {
-    const value = strip(target) as ts.Expression;
+    const value = strip(target);
 
     // a destructuring assignment writes every name it lists: `({dialogType} = other)`, `[a, b] = pair`
     if (typescript.isObjectLiteralExpression(value) || typescript.isArrayLiteralExpression(value)) {

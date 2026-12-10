@@ -210,7 +210,7 @@ test("checks: a allowed allow entry turns that error into a warning with its rea
   const d = ds.find((x) => x.rule === "role-fit" && x.template === "checks.panel.state--checkbox");
   assert.equal(d?.severity, "warning");
   assert.deepEqual(d?.waived, { by: "allow", reason: "allowed" });
-  assert.match(formatDiagnostic(d!), /no readable state\/input role\. Allowed: allowed\n/);
+  assert.match(formatDiagnostic(d), /no readable state\/input role\. Allowed: allowed\n/);
   assert.ok(ds.some((x) => x.rule === "allow" && x.message.includes('"checks.gone"')));
 });
 

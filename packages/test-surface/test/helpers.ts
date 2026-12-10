@@ -94,10 +94,10 @@ export type SourceProject = {
   configPath: string;
 
   /** The loaded scan config, for tests that change it between scans. */
-  readConfig(): ReturnType<typeof loadConfig>;
+  readConfig: () => ReturnType<typeof loadConfig>;
 
   /** Scans the project with the given (or a freshly loaded) config. */
-  scan(config?: ReturnType<typeof loadConfig>): ScanOutput;
+  scan: (config?: ReturnType<typeof loadConfig>) => ScanOutput;
 };
 
 /**

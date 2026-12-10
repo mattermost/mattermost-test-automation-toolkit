@@ -11,7 +11,7 @@ import { FIXTURES, scanSource, withSource } from "./helpers.ts";
 import { scanProject } from "../src/cli.ts";
 import { loadConfig } from "../src/config.ts";
 import { generate } from "../src/generate/index.ts";
-import { serialize } from "../src/report_types.ts";
+import { serialize, type SurfaceReport } from "../src/report_types.ts";
 
 test("post items retain markdown rendered by an imported value helper without manufacturing an undefined scope", () => {
   withSource(
@@ -42,7 +42,7 @@ test("post items retain markdown rendered by an imported value helper without ma
         typeof scanned.result.stats.renderScopeStates === "number" && scanned.result.stats.renderScopeStates > 0,
       );
       assert.equal(scanned.result.stats.renderScopeEvaluated, scanned.result.stats.renderScopeStates);
-      const parsed = JSON.parse(serialize(scanned.report));
+      const parsed = JSON.parse(serialize(scanned.report)) as SurfaceReport;
       assert.equal(parsed.scopes.undefined, undefined);
       assert.deepEqual(parsed.families[parsed.scopes["center.post_list.post"].family].renders, ["markdown"]);
       assert.deepEqual(generate(scanned.report, config).diagnostics, []);
@@ -292,7 +292,7 @@ export function Panel({visible, enabled}: {visible: boolean; enabled: boolean}) 
       fs.writeFileSync(path.join(root, "en.json"), JSON.stringify({ save: "Save" }));
       const baseline = report();
       assert.equal(
-        JSON.parse(baseline).scopes.panel.bind,
+        (JSON.parse(baseline) as SurfaceReport).scopes.panel.bind,
         undefined,
         "handler requests are absent from the structural report",
       );
@@ -319,7 +319,7 @@ export function Panel({visible, enabled}: {visible: boolean; enabled: boolean}) 
       );
       assert.throws(report, /Family name "FooBar"/);
       const configFile = path.join(root, "test-surface.config.json");
-      const config = JSON.parse(fs.readFileSync(configFile, "utf8"));
+      const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as { familyNames: Record<string, string> };
       config.familyNames = { "foo.bar": "NestedBar" };
       fs.writeFileSync(configFile, JSON.stringify(config));
       assert.ok(report().includes("NestedBar"), "literal families support explicit collision overrides");
@@ -338,7 +338,7 @@ export function Panel() {return <div><First testId="first_mount"/><Second testId
       assert.throws(report, /Family name "Twin"/);
       config.familyNames.second_mount = "SecondTwin";
       fs.writeFileSync(configFile, JSON.stringify(config));
-      const renamed = JSON.parse(report());
+      const renamed = JSON.parse(report()) as SurfaceReport;
       assert.equal(renamed.scopes.first_mount.family, "Twin");
       assert.equal(renamed.scopes.second_mount.family, "SecondTwin");
       fs.writeFileSync(
@@ -350,14 +350,14 @@ function RoleButton({testId, toggled}: {testId?: string; toggled: boolean}) {
 }
 export function Panel() {return <div><RoleButton testId="role.one" toggled={false}/><RoleButton testId="role.two" toggled={true}/></div>;}`,
       );
-      const splitRoles = JSON.parse(report());
-      assert.equal(splitRoles.families.RoleOne.container.role, "button");
-      assert.equal(splitRoles.families.RoleTwo.container.role, "togglebutton");
+      const splitRoles = JSON.parse(report()) as SurfaceReport;
+      assert.equal(splitRoles.families.RoleOne.container?.role, "button");
+      assert.equal(splitRoles.families.RoleTwo.container?.role, "togglebutton");
       config.familyNames["role.two"] = "RoleToggle";
       fs.writeFileSync(configFile, JSON.stringify(config));
-      const variants = JSON.parse(report());
-      assert.equal(variants.families.RoleOne.container.role, "button");
-      assert.equal(variants.families.RoleToggle.container.role, "togglebutton");
+      const variants = JSON.parse(report()) as SurfaceReport;
+      assert.equal(variants.families.RoleOne.container?.role, "button");
+      assert.equal(variants.families.RoleToggle.container?.role, "togglebutton");
       const dynamic = fs
         .readFileSync(path.join(root, "src/moved.tsx"), "utf8")
         .replace("export function Panel()", "export function Panel({flag}: {flag: boolean})")
@@ -403,7 +403,7 @@ export class Client4 {
       assert.equal(report.operations.GetRows.body, "Rows");
       assert.deepEqual(report.operations.GetRows.imports, { Rows: "@mattermost/types/rows" });
       const configPath = path.join(root, "test-surface.config.json");
-      const raw = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
       fs.writeFileSync(configPath, JSON.stringify({ ...raw, entityTypeModules: { types: "@acme/entities/" } }));
       const custom = loadConfig(configPath);
       assert.deepEqual(scan(custom).report.operations.GetRows.imports, { Rows: "@acme/entities/rows" });

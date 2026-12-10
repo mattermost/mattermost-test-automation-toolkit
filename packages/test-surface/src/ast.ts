@@ -53,7 +53,7 @@ export function peelNot(
 ): { expr: ts.Expression; negated: boolean } {
   const unwrap = (x: ts.Expression): ts.Expression => {
     if (!options.parensOnly) {
-      return strip(x) as ts.Expression;
+      return strip(x);
     }
     let y = x;
     while (typescript.isParenthesizedExpression(y)) {
@@ -149,7 +149,7 @@ export function attrValue(
   if (typescript.isJsxExpression(a.initializer)) {
     return a.initializer.expression;
   }
-  return options.bracedOnly ? undefined : (a.initializer as ts.Expression);
+  return options.bracedOnly ? undefined : a.initializer;
 }
 
 export function tagName(tag: JsxTag): string {

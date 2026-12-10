@@ -30,7 +30,7 @@ export function recordKeys(deps: GroupedKeyDeps, info: Gap, target: ts.Expressio
   const { ix, keys } = deps;
   const origin = constOrigin(ix, target);
   const recordEntry = (field: ts.Expression) => {
-    const e = strip(field) as ts.Expression;
+    const e = strip(field);
     if (!typescript.isPropertyAccessExpression(e)) {
       return undefined;
     }
@@ -73,7 +73,7 @@ function groupedKeyEntry(
   builder?: FunctionLike,
 ): KeyFieldAllow | undefined {
   const { ix } = deps;
-  const e = strip(expr) as ts.Expression;
+  const e = strip(expr);
   if (depth > MAX_RESOLVE_DEPTH) {
     return undefined;
   }
@@ -105,7 +105,7 @@ function groupedKeyEntry(
       (typescript.isVariableDeclaration(declaration) &&
         declaration.initializer &&
         !(
-          typescript.isObjectLiteralExpression(strip(declaration.initializer) as ts.Expression) &&
+          typescript.isObjectLiteralExpression(strip(declaration.initializer)) &&
           !(strip(declaration.initializer) as ts.ObjectLiteralExpression).properties.length
         ))) &&
     !onlyReads(ix, symbol, declaration, depth)
@@ -124,7 +124,7 @@ function groupedKeyEntry(
   if (!typescript.isVariableDeclaration(declaration) || !declaration.initializer) {
     return undefined;
   }
-  const initializer = strip(declaration.initializer) as ts.Expression;
+  const initializer = strip(declaration.initializer);
   if (!typescript.isObjectLiteralExpression(initializer) || initializer.properties.length) {
     return isLet(declaration) ? undefined : groupedKeyEntry(deps, initializer, depth + 1, next, builder);
   }
@@ -150,7 +150,7 @@ function groupedKeyEntry(
     if (typescript.isIdentifier(node) && node !== declaration.name && ix.symbolAt(node) === symbol) {
       const parent = node.parent;
       if (typescript.isElementAccessExpression(parent) && parent.expression === node) {
-        const key = strip(parent.argumentExpression) as ts.Expression;
+        const key = strip(parent.argumentExpression);
         keys.push(
           typescript.isPropertyAccessExpression(key)
             ? deps.keys.keyFieldEntry(
@@ -172,7 +172,7 @@ function groupedKeyEntry(
 
 /** A local's keys are the keys of what it was built from: the expression const initializers lead to. */
 export function constOrigin(ix: Pick<ProgramIndex, "symbolAt">, target: ts.Expression): ts.Expression {
-  let origin = strip(target) as ts.Expression;
+  let origin = strip(target);
   for (let hop = 0; hop < MAX_RESOLVE_DEPTH && typescript.isIdentifier(origin); hop++) {
     const declaration = ix.symbolAt(origin)?.valueDeclaration;
     if (
@@ -183,7 +183,7 @@ export function constOrigin(ix: Pick<ProgramIndex, "symbolAt">, target: ts.Expre
     ) {
       break;
     }
-    origin = strip(declaration.initializer) as ts.Expression;
+    origin = strip(declaration.initializer);
   }
   return origin;
 }

@@ -85,7 +85,7 @@ export class Scanner {
         .filter((x): x is { expr: ts.Expression; via: Loc[] } => !("marker" in x))
         .flatMap((src) => {
           // a member of a parameter no call site sets (a method called through a lookup table): its typed literals
-          const x = strip(src.expr) as ts.Expression;
+          const x = strip(src.expr);
           const typed = typescript.isPropertyAccessExpression(x) ? this.R.sourceTrace.typedMemberSources(x) : [];
           return typed.length ? typed.map((expr) => ({ expr, via: src.via })) : [src];
         }),

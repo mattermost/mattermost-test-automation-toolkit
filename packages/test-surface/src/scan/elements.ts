@@ -171,7 +171,7 @@ export function suffixValues(part: TestPart, expr: string): Value[] {
 
 /** The variables a JSX child can render: `x`, both arms of `c ? x : y`, the value side of `c && x`, `x || y`, `x ?? y`. */
 export function pickedIdentifiers(e: ts.Expression): ts.Identifier[] {
-  const s = strip(e) as ts.Expression;
+  const s = strip(e);
   if (typescript.isIdentifier(s)) {
     return [s];
   }

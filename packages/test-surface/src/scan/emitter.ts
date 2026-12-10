@@ -91,10 +91,10 @@ export class DomEmissions {
       }
       if (
         typescript.isCallExpression(n) &&
-        exprName(strip(n.expression) as ts.Expression) === "createElement" &&
+        exprName(strip(n.expression)) === "createElement" &&
         n.arguments.length >= 2
       ) {
-        const props = strip(n.arguments[1]) as ts.Expression;
+        const props = strip(n.arguments[1]);
         const spreads =
           typescript.isObjectLiteralExpression(props) &&
           props.properties.some((p) => {
@@ -105,13 +105,13 @@ export class DomEmissions {
             return Boolean(rp && rp.comp === comp && rp.path.join(".") === propPath.join("."));
           });
         if (spreads) {
-          let t = strip(n.arguments[0]) as ts.Expression;
+          let t = strip(n.arguments[0]);
           if (
             typescript.isBinaryExpression(t) &&
             (t.operatorToken.kind === typescript.SyntaxKind.BarBarToken ||
               t.operatorToken.kind === typescript.SyntaxKind.QuestionQuestionToken)
           ) {
-            t = strip(t.right) as ts.Expression;
+            t = strip(t.right);
           }
           if (typescript.isStringLiteralLike(t) && /^[a-z][a-z0-9]*$/.test(t.text)) {
             found = t.text;

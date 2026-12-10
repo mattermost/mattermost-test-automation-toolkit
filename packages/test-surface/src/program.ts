@@ -22,7 +22,7 @@ export type LoadedProgram = {
  */
 export function compilerSetup(config: Config): { options: ts.CompilerOptions; rootNames: string[] } {
   useProjectTypeScript(config.tsconfig);
-  const read = typescript.readConfigFile(config.tsconfig, typescript.sys.readFile);
+  const read = typescript.readConfigFile(config.tsconfig, (file) => typescript.sys.readFile(file));
   if (read.error) {
     throw new Error(typescript.flattenDiagnosticMessageText(read.error.messageText, "\n"));
   }

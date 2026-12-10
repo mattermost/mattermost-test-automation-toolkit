@@ -51,8 +51,8 @@ export class ArmKeys {
         x.operatorToken.kind,
       )
     ) {
-      let reference = strip(x.left)!;
-      let literal = strip(x.right)!;
+      let reference = strip(x.left);
+      let literal = strip(x.right);
       if (typescript.isStringLiteralLike(reference)) {
         [reference, literal] = [literal, reference];
       }
@@ -71,7 +71,7 @@ export class ArmKeys {
     let root: ts.Expression = x;
     while (typescript.isPropertyAccessExpression(root)) {
       path.unshift(root.name.text);
-      root = strip(root.expression) as ts.Expression;
+      root = strip(root.expression);
     }
     if (!typescript.isIdentifier(root) && root.kind !== typescript.SyntaxKind.ThisKeyword) {
       return null;

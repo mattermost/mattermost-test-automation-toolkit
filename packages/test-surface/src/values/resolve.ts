@@ -145,10 +145,7 @@ export class Resolver implements ResolveHooks {
     // `x === undefined ? … : <x is set here>`, `x != null && <x is set here>` (numbers: `0` is set)
     const nullish = (e: ts.Expression) =>
       e.kind === typescript.SyntaxKind.NullKeyword || (typescript.isIdentifier(e) && e.text === "undefined");
-    if (
-      typescript.isBinaryExpression(c) &&
-      (nullish(strip(c.right) as ts.Expression) || nullish(strip(c.left) as ts.Expression))
-    ) {
+    if (typescript.isBinaryExpression(c) && (nullish(strip(c.right)) || nullish(strip(c.left)))) {
       const op = c.operatorToken.kind;
       const eq = op === typescript.SyntaxKind.EqualsEqualsEqualsToken || op === typescript.SyntaxKind.EqualsEqualsToken;
       const ne =
@@ -160,11 +157,11 @@ export class Resolver implements ResolveHooks {
           op === typescript.SyntaxKind.EqualsEqualsEqualsToken ||
           op === typescript.SyntaxKind.ExclamationEqualsEqualsToken
         ) {
-          const missing = strip(nullish(strip(c.right) as ts.Expression) ? c.right : c.left) as ts.Expression;
+          const missing = strip(nullish(strip(c.right)) ? c.right : c.left);
           mode = missing.kind === typescript.SyntaxKind.NullKeyword ? "nonNull" : "defined";
         }
         positive = eq ? !positive : positive;
-        c = strip(nullish(strip(c.right) as ts.Expression) ? c.left : c.right) as ts.Expression;
+        c = strip(nullish(strip(c.right)) ? c.left : c.right);
       }
     }
 
@@ -476,7 +473,7 @@ export class Resolver implements ResolveHooks {
         arm,
         false,
       );
-      const test = strip(x.condition) as ts.Expression;
+      const test = strip(x.condition);
       if (!cond && typescript.isBinaryExpression(test)) {
         // `a && b ? t : f`: t can't be taken where `a` or `b` is false; `a || b ? t : f`: f can't be taken where either is true
         const left = this.condition(test.left, depth, seen, env);
@@ -531,7 +528,7 @@ export class Resolver implements ResolveHooks {
           );
         }
         return v.k === "unres" && v.why === "from-connect"
-          ? ({ ...this.keys.gapFor(x), via: v.via } as Value)
+          ? { ...this.keys.gapFor(x), via: v.via }
           : typedHere(this.keys, v, x);
       });
     }
@@ -702,7 +699,7 @@ export class Resolver implements ResolveHooks {
         // Passing an absent argument does not interpolate it: a helper can guard it before building a testid.
         out.push(
           ...this.sourceTrace.atCall(
-            value ? this.resolveOrGap(value, depth + 1, seen, env, true) : [{ k: "absent" } as Value],
+            value ? this.resolveOrGap(value, depth + 1, seen, env, true) : [{ k: "absent" }],
             fn,
             c,
           ),
@@ -999,9 +996,9 @@ export class Resolver implements ResolveHooks {
           conditions.every(
             (condition) =>
               condition &&
-              (condition.getStart() <= expression!.getStart()
-                ? this.siteGuards.stable(condition, expression!)
-                : this.siteGuards.stable(expression!, condition)),
+              (condition.getStart() <= expression.getStart()
+                ? this.siteGuards.stable(condition, expression)
+                : this.siteGuards.stable(expression, condition)),
           );
         const identity = stable && conditions[0] ? this.arms.armKey(conditions[0]) : null;
         if (identity?.reference && identity.literal !== undefined && this.narrowKey(identity.reference) === reference) {
@@ -1018,7 +1015,7 @@ export class Resolver implements ResolveHooks {
   }
 
   private spreadField(expression: ts.Expression, name: string, depth: number, seen: Set<ts.Node>): SpreadFieldValue[] {
-    const node = strip(expression)!;
+    const node = strip(expression);
     if (depth > MAX_RESOLVE_DEPTH || seen.has(node)) {
       return [this.unres("spread-field-unresolved", node)];
     }
@@ -1127,7 +1124,7 @@ export class Resolver implements ResolveHooks {
    * known, only that usage is consulted (no need to walk every usage of a widely used component).
    */
   resolveIn(e: ts.Expression | undefined, via: Loc[] | undefined): Value[] {
-    const x = strip(e) as ts.Expression | undefined;
+    const x = strip(e);
     const pp = x ? this.props.propsPath(x) : null;
     if (x && pp && pp.comp && pp.path.length && via?.length) {
       const u = (this.ix.usages.get(pp.comp) ?? []).find((us) => this.ix.where(usageNode(us)) === via[0]);
@@ -1149,12 +1146,12 @@ export class Resolver implements ResolveHooks {
     env: Env | null,
     preserveAbsent = false,
   ): Value[] {
-    const generic = this.generics.genericField(strip(e) as ts.Expression);
+    const generic = this.generics.genericField(strip(e));
     if (generic) {
       return generic;
     }
     const vals = this.resolve(e, depth + 1, seen, env);
-    const typed = this.keys.gapFor(strip(e) as ts.Expression);
+    const typed = this.keys.gapFor(strip(e));
     const gap = typed.k === "pat" && typeof typed.parts[0] !== "string" ? typed.parts[0].gap : null;
     if (gap?.kind === "id" && gap.entity && gap.field) {
       return vals.map((value) => {
@@ -1181,7 +1178,7 @@ export class Resolver implements ResolveHooks {
     return vals
       .map((v) =>
         (v.k === "unres" && v.why === "runtime-value") || v.k === "computed"
-          ? withFrom(this.keys.gapFor(strip(e) as ts.Expression), v, this.ix.where(e))
+          ? withFrom(this.keys.gapFor(strip(e)), v, this.ix.where(e))
           : v,
       )
       .map((v) =>

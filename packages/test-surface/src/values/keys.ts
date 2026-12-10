@@ -294,7 +294,7 @@ export class KeyClassifier {
       typescript.isElementAccessExpression(e) &&
       this.checker.getTypeAtLocation(e.argumentExpression).flags & typescript.TypeFlags.NumberLike &&
       this.checker.isArrayLikeType(this.checker.getTypeAtLocation(e.expression))
-        ? (strip(e.expression) as ts.Expression)
+        ? strip(e.expression)
         : e;
     if (typescript.isPropertyAccessExpression(fieldExpression)) {
       owner = this.checker.getNonNullableType(this.checker.getTypeAtLocation(fieldExpression.expression));
@@ -306,7 +306,7 @@ export class KeyClassifier {
     }
     const origin = this.classify(info, t, owner, field);
     this.configuredField(info, origin.owner, origin.field);
-    if (typescript.isCallExpression(strip(e) as ts.Expression)) {
+    if (typescript.isCallExpression(strip(e))) {
       const call = strip(e) as ts.CallExpression;
       const entry = this.keyValues.of(call);
       if (entry) {
@@ -503,7 +503,7 @@ export class KeyClassifier {
 
   /** The owner type and field an expression reads: `x.field`, or a name destructured from a typed parameter or value. */
   fieldOf(expr: ts.Expression): { owner: ts.Type; field: string } | null {
-    const e = strip(expr) as ts.Expression;
+    const e = strip(expr);
     if (typescript.isPropertyAccessExpression(e)) {
       return {
         owner: this.checker.getNonNullableType(this.checker.getTypeAtLocation(e.expression)),

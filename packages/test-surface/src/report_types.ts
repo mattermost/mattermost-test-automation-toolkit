@@ -239,7 +239,8 @@ export type Mount = {
 /** The name the scope's own element has in a binding. Not a WORD, so no part can take it. */
 export const CONTAINER = "$container";
 
-export type Bind = Record<PartName | typeof CONTAINER, PartBind | false>;
+// `CONTAINER` is one of the keys, and a PartName is any string, so the key type is just PartName
+export type Bind = Record<PartName, PartBind | false>;
 
 /**
  * What a mount says about one part: `key`, what fills the key here, when the family leaves it to the mount

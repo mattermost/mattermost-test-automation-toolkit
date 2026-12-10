@@ -187,7 +187,7 @@ export class PortalLookup {
     const outputs = render && isFunctionLike(render) ? returnsOf(render) : [];
     let witnessed = false;
     const relocates = (expression: ts.Expression): boolean => {
-      const value = strip(expression) as ts.Expression;
+      const value = strip(expression);
       if (
         value.kind === T.SyntaxKind.NullKeyword ||
         value.kind === T.SyntaxKind.FalseKeyword ||
@@ -223,7 +223,7 @@ export class PortalLookup {
 
   /** Follow immutable function/export aliases without treating reassigned variables as the same host. */
   private origin(expression: ts.Node): ts.Node {
-    let node = strip(expression)!;
+    let node = strip(expression);
     const seen = new Set<ts.Symbol>();
     while (T.isIdentifier(node)) {
       const symbol = this.ix.checker.getSymbolAtLocation(node);

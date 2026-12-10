@@ -65,7 +65,7 @@ export class PropTracer {
 
   /** The props path an expression reads: props.a.b, this.props.a, or identifiers bound from props. */
   propsPath(e: ts.Node): PropsRef | null {
-    const x = strip(e as ts.Expression) as ts.Expression;
+    const x = strip(e as ts.Expression);
     const chain: string[] = [];
     let cur: ts.Expression = x;
     while (
@@ -77,7 +77,7 @@ export class PropTracer {
           ? cur.name.text
           : (cur.argumentExpression as ts.StringLiteralLike).text,
       );
-      cur = strip(cur.expression) as ts.Expression;
+      cur = strip(cur.expression);
     }
     if (chain.length && chain[0] === "props" && cur.kind === typescript.SyntaxKind.ThisKeyword) {
       return { path: chain.slice(1), comp: classOfThis(x) };
@@ -112,7 +112,7 @@ export class PropTracer {
       if (inner) {
         return { path: [...inner.path, ...bp.path, ...chain], comp: inner.comp };
       }
-      const re = strip(bp.root.expr) as ts.Expression;
+      const re = strip(bp.root.expr);
       if (
         typescript.isPropertyAccessExpression(re) &&
         re.name.text === "props" &&
@@ -180,7 +180,7 @@ export class PropTracer {
       if (pp) {
         return pp;
       }
-      const re = strip(holder.initializer) as ts.Expression;
+      const re = strip(holder.initializer);
       if (
         typescript.isPropertyAccessExpression(re) &&
         re.name.text === "props" &&
@@ -261,7 +261,7 @@ export class PropTracer {
       }
       const visit = (n: ts.Node) => {
         if (typescript.isVariableDeclaration(n) && typescript.isObjectBindingPattern(n.name) && n.initializer) {
-          const init = strip(n.initializer) as ts.Expression;
+          const init = strip(n.initializer);
           const pp = this.propsPath(init);
           const isThisProps =
             typescript.isPropertyAccessExpression(init) &&
@@ -412,7 +412,7 @@ export class PropTracer {
     // `{...rest}` after `area={area}` doesn't override it when rest's type has no `area`: the rest of the props after
     // destructuring is typed exactly (JSX takes the last attribute or spread that carries the prop). A props object
     // passed in whole (`{...data}` from a library) may carry more than its type says.
-    const obj0 = strip(spread) as ts.Expression;
+    const obj0 = strip(spread);
     if (this.restPropsOf(obj0) && !this.mayCarry(spread, propPath[0], comp)) {
       return null;
     }
@@ -433,7 +433,7 @@ export class PropTracer {
     if (pp && pp.comp && !seen.has(pp.comp)) {
       return { kind: "up", comp: pp.comp, path: [...pp.path, ...propPath] };
     }
-    const obj = strip(spread) as ts.Expression;
+    const obj = strip(spread);
     const carries = (o: ts.ObjectLiteralExpression) =>
       o.properties.some((q) => typescript.isSpreadAssignment(q) || propName(q.name) === propPath[0]);
     if (typescript.isObjectLiteralExpression(obj)) {
@@ -446,7 +446,7 @@ export class PropTracer {
     if (typescript.isIdentifier(obj)) {
       const dd = this.ix.symbolAt(obj)?.valueDeclaration;
       if (dd && typescript.isVariableDeclaration(dd) && dd.initializer) {
-        const init = strip(dd.initializer) as ts.Expression;
+        const init = strip(dd.initializer);
         if (typescript.isObjectLiteralExpression(init) && !carries(init)) {
           return null;
         }
@@ -454,7 +454,7 @@ export class PropTracer {
       }
 
       // a local helper's parameter (`renderRoutes(extraProps)`): the objects its calls pass (propSources follows them)
-      if (dd && typescript.isParameter(dd) && (this.ix.calls.get(dd.parent as FunctionLike) ?? []).length) {
+      if (dd && typescript.isParameter(dd) && (this.ix.calls.get(dd.parent) ?? []).length) {
         return { kind: "object", expr: obj, path: propPath };
       }
     }
@@ -580,7 +580,7 @@ export class PropTracer {
                 return [source];
               }
               const object = strip(this.R.sourceTrace.literalOf(source.expr));
-              let member = this.R.sourceTrace.memberOfLiteral(object as ts.Expression | undefined, key);
+              let member = this.R.sourceTrace.memberOfLiteral(object, key);
               if (object && typescript.isObjectLiteralExpression(object)) {
                 const properties = [...object.properties].reverse();
                 const field = properties.find(
@@ -797,7 +797,7 @@ export class PropTracer {
         // whatever object literals the field's values were built from
         const configured = !r.rest.length && this.keys.fieldOf(r.expr);
         if (configured && this.keys.keyFieldEntry(configured.owner, configured.field)) {
-          const typed = this.keys.gapFor(strip(r.expr) as ts.Expression);
+          const typed = this.keys.gapFor(strip(r.expr));
           if (typed.k === "pat" && typeof typed.parts[0] !== "string") {
             this.keys.configuredField(typed.parts[0].gap, configured.owner, configured.field);
           }
@@ -808,7 +808,7 @@ export class PropTracer {
         // MenuSection), not later by the prop it lands in, whose declared type says nothing about where it came from
         const vals = this.R.descend(r.expr, r.rest, depth, seen).map((value) =>
           !r.rest.length && value.k === "unres" && value.why === "runtime-value" && !value.truthy
-            ? withFrom(this.keys.gapFor(strip(r.expr) as ts.Expression), value, this.ix.where(r.expr))
+            ? withFrom(this.keys.gapFor(strip(r.expr)), value, this.ix.where(r.expr))
             : value,
         );
         const dflt = propPath.length === 1 ? this.defaultFor(comp, propPath[0]) : null;
@@ -841,7 +841,7 @@ export class PropTracer {
         }
         const fallback = this.defaultAt(comp, u, dflt, depth + 1, seen);
         return vals.flatMap((v): Value[] =>
-          v.k === "absent" && !v.nullValue ? fallback.map((d) => ({ ...d, via: v.via ?? d.via }) as Value) : [v],
+          v.k === "absent" && !v.nullValue ? fallback.map((d) => ({ ...d, via: v.via ?? d.via })) : [v],
         );
       }
       case "unknown":

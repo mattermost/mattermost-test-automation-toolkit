@@ -35,7 +35,7 @@ export function usageAttrs(u: Usage): UsageAttr[] {
       return { name: p.name.getText(), value };
     });
   }
-  const props = strip(u.props) as ts.Expression | undefined;
+  const props = strip(u.props);
   if (!props) {
     return [];
   }

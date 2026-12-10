@@ -29,7 +29,7 @@ export function withFrom(gap: Value, value: Value & { at?: Loc }, here: Loc): Va
     gap.k === "pat" && at && at !== here
       ? gap.parts.map((part) => (typeof part === "string" ? part : { gap: { ...part.gap, from: at } }))
       : undefined;
-  return { ...gap, ...(parts ? { parts } : {}), via: value.via, arms: value.arms } as Value;
+  return { ...gap, ...(parts ? { parts } : {}), via: value.via, arms: value.arms };
 }
 
 /** Values with no provenance, attached to each instance the condition's values belong to (when they all belong to one). */
@@ -273,7 +273,7 @@ export function concat(a: Value[], b: Value[], numericAddition = false): Value[]
         v = lit(String(number(x) + number(y)), via, "number");
       } else {
         v = parts.every((p) => typeof p === "string")
-          ? lit((parts as string[]).join(""), via)
+          ? lit(parts.join(""), via)
           : { k: "pat", parts, ...(via ? { via } : {}) };
       }
 
@@ -331,7 +331,7 @@ export function withArm(
   const a: Arm = { key: arm.key, when: when !== arm.negate, ...(arm.origin ? { origins: [arm.origin] } : {}) };
   return vals.flatMap((v) => {
     const merged = mergeArms(v.arms, [a]);
-    return merged === false ? [] : [{ ...v, arms: merged } as Value];
+    return merged === false ? [] : [{ ...v, arms: merged }];
   });
 }
 

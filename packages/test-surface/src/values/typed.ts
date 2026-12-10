@@ -92,7 +92,7 @@ export function dataGap(deps: TypedDeps, expr: ts.Expression, rest: string[], el
 
     // an element of a record's keys reached through a helper's return (`orderAreas(byArea)` returning
     // `Object.keys(findingsByArea).sort(…)`): the record's keys entry
-    const keysCall = strip(expr) as ts.Expression;
+    const keysCall = strip(expr);
     const callee = typescript.isCallExpression(keysCall) ? strip(keysCall.expression) : undefined;
     if (
       callee &&
