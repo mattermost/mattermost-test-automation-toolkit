@@ -119,13 +119,13 @@ jobs:
           git diff "$MERGE_BASE" "pr-$PR_NUM" > full_diff.diff
 
           # Derive file list from the diff (avoids a second API call)
-          grep '^diff --git' full_diff.diff | sed 's|.*b/||' > all_files.txt
+          grep '^diff --git' full_diff.diff | sed 's|.* b/||' > all_files.txt
 
           # Extract Test Files (based on your conventions)
-          grep -E "_test\.go|\.test\.(ts|tsx|js)|e2e-tests/|detox/|e2e/" all_files.txt > test_files_all.txt || true
+          grep -E "_test\.go|\.test\.(ts|tsx|js|jsx|mjs|cjs)|e2e-tests/|detox/|e2e/" all_files.txt > test_files_all.txt || true
 
           # Extract Production Files (Exclude tests, docs, config, and lockfiles)
-          grep -v -E "_test\.go|\.test\.(ts|tsx|js)|e2e-tests/|detox/|e2e/|\.github/|scripts/|build/|docs/|i18n/|patches/|fastlane/|resources/|assets/|Makefile|\.md|\.yml|\.yaml|package-lock\.json|go\.sum" all_files.txt > prod_files_all.txt || true
+          grep -v -E "_test\.go|\.test\.(ts|tsx|js|jsx|mjs|cjs)|e2e-tests/|detox/|e2e/|\.github/|scripts/|build/|docs/|i18n/|patches/|fastlane/|resources/|assets/|Makefile|\.md|\.yml|\.yaml|package-lock\.json|go\.sum" all_files.txt > prod_files_all.txt || true
 
           # Cap each list to 50 files to bound context size for the model
           MAX_FILES=50
@@ -148,7 +148,7 @@ jobs:
             awk '
               BEGIN { while ((getline line < "relevant_files.txt") > 0) files[line]=1 }
               /^diff --git/ {
-                fname = $0; sub(/.*b\//, "", fname)
+                fname = $0; sub(/.* b\//, "", fname)
                 printing = (fname in files)
               }
               printing { print }
