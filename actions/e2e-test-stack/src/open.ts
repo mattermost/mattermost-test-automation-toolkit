@@ -30,8 +30,11 @@ export const OPEN_OUTPUTS = [
   "admin_username",
   "batch_id",
   "instances",
+  "ldap_host",
+  "mail_host",
   "mail_token",
   "site_url",
+  "sso_host",
 ] as const;
 type OpenOutputs = { [K in (typeof OPEN_OUTPUTS)[number]]?: string };
 
@@ -84,6 +87,10 @@ export interface Instance {
   admin_email: string;
   admin_password: string;
   mail_token: string;
+  /** Hosts, not secrets: empty when the control plane returns none. */
+  mail_host: string;
+  sso_host: string;
+  ldap_host: string;
   credentials: Record<string, string>;
   facts: Record<string, string>;
 }
@@ -105,6 +112,9 @@ function instance(lease: Lease | null, site: unknown, opened: InstanceSecrets | 
     admin_email: text(lease.admin?.email),
     admin_password: text(opened.admin_password),
     mail_token: text(opened.mail_token),
+    mail_host: text(lease.mail_host),
+    sso_host: text(lease.sso_host),
+    ldap_host: text(lease.ldap_host),
     credentials: strings(opened.credentials),
     facts: strings(opened.facts),
   };
@@ -194,6 +204,9 @@ async function openServer(env: Env, deps: OpenDeps): Promise<void> {
     outputs.admin_email = one.admin_email;
     outputs.admin_password = one.admin_password;
     outputs.mail_token = one.mail_token;
+    outputs.mail_host = one.mail_host;
+    outputs.sso_host = one.sso_host;
+    outputs.ldap_host = one.ldap_host;
     log(`e2e-test-stack: opened server ${inputs.index} of batch ${batchId}, created in attempt ${createdIn}`);
   } catch (e) {
     failure = e;
