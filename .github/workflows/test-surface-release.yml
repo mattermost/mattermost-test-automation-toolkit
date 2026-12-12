@@ -1,0 +1,73 @@
+name: Release test-surface
+
+# Push a tag `test-surface-vX.Y.Z` that matches packages/test-surface/package.json to release the package: the checks
+# run again, the tarball is attached to a GitHub Release (so a version can always be installed by URL), and the package
+# is published to npm when the NPM_TOKEN secret exists.
+on:
+  push:
+    tags: ["test-surface-v*"]
+
+permissions:
+  contents: read
+
+env:
+  HUSKY: "0"
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the GitHub Release
+      id-token: write # npm provenance
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: release/version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(node -p 'require("./packages/test-surface/package.json").version')
+          [ "$TAG" = "test-surface-v$version" ] || { echo "::error::tag $TAG does not match package version $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_ENV"
+      - run: npm ci
+      - name: release/check
+        run: |
+          npm run fmt:check --workspace=packages/test-surface
+          npm run lint --workspace=packages/test-surface
+          npm run tsc --workspace=packages/test-surface
+          npm test --workspace=packages/test-surface
+          npm run build --workspace=packages/test-surface
+      - name: release/pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack"
+          npm pack --workspace=packages/test-surface --pack-destination "$RUNNER_TEMP/pack"
+      - name: release/github
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # A rerun after a partial release (the GitHub Release exists, npm publish failed) must reach the npm step.
+          # Only "release not found" means there is none to reuse; any other failure of the lookup fails the job.
+          if lookup=$(gh release view "$TAG" 2>&1); then
+            gh release upload "$TAG" "$RUNNER_TEMP"/pack/*.tgz --clobber
+          elif [[ "$lookup" == *"release not found"* ]]; then
+            gh release create "$TAG" "$RUNNER_TEMP"/pack/*.tgz --title "test-surface $version" --notes "@mattermost/test-surface $version" --verify-tag
+          else
+            echo "::error::could not look up the release for $TAG: $lookup"
+            exit 1
+          fi
+      - name: release/npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::notice::NPM_TOKEN is not set; the tarball is on the GitHub Release only"
+            exit 0
+          fi
+          npm publish "$RUNNER_TEMP"/pack/*.tgz --access public --provenance

@@ -1,0 +1,6 @@
+node_modules
+dist
+reports
+spike
+test/fixtures
+package-lock.json

@@ -10,7 +10,8 @@
     "actions/e2e-test-stack",
     "actions/e2e-test-status",
     "actions/e2e-test-triage",
-    "actions/e2e-test-watch"
+    "actions/e2e-test-watch",
+    "packages/test-surface"
   ],
   "devDependencies": {
     "husky": "9.1.7"
