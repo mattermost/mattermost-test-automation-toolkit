@@ -248,7 +248,7 @@ export function classify(
     if (pr == null || pr === currentPR) return false;
     if (excludedPRs?.has(pr)) return false;
     if (commitSha && o.commit_sha && o.commit_sha === commitSha) return false;
-    if (prHead && o.branch && o.branch === prHead) return false;
+    if (prHead && prHead !== trunkBranch && prHead !== prBase && o.branch && o.branch === prHead) return false;
     if (prBase && prBase !== trunkBranch && o.branch && o.branch === prBase) return false;
     return true;
   });

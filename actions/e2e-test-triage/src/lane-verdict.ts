@@ -15,6 +15,8 @@ import type { LaneJobs } from "./lane-jobs.ts";
 export interface JudgedLane {
   verdict: LaneVerdict;
   orchestration: Orchestration | null;
+  /** Why the orchestration could not be read; null when read or genuinely absent (404). */
+  orchestrationError: string | null;
   jobs: LaneJobs | null;
   baseline: Baseline | null;
   /** The lane's first job, re-run (with every job after it) to start the lane afresh; null when it was not found. */
@@ -74,5 +76,5 @@ export async function judgeLane({ env, fetchImpl, api, tsio, id, context, base, 
   const verdict = diagnoseLane({ trunkRun, orchestration, orchestrationError, jobs: jobs?.jobs ?? null, jobsError, prFiles, baseline, lanePaths, staleRerun, judgedSpecs, testsBlock });
   const startName = env.LANE_START_JOB || "prepare-run";
   const startJobId = (jobs?.allJobs ?? jobs?.jobs)?.find((j) => j.short === startName)?.id ?? null;
-  return { verdict, orchestration, jobs, baseline, startJobId };
+  return { verdict, orchestration, orchestrationError, jobs, baseline, startJobId };
 }

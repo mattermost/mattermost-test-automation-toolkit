@@ -515,6 +515,8 @@ test("diagnoseLane surfaces caused by PR linker failure despite code-frame repea
 
 test("jobCause classifies Docker/Testcontainers pull 404 and TSIO 504 as infra, and npm 127 / command not found as code", () => {
   assert.equal(jobCause(job({ tail: "Failed to start minio container: HTTP code 404\nminio exited with code 1" })).kind, "infra");
+  assert.equal(jobCause(job({ tail: "Failed to start mattermost container: HTTP code 404" })).kind, "infra");
+  assert.equal(jobCause(job({ tail: "Failed to start mattermost container: container not healthy" })).kind, "code");
   assert.equal(jobCause(job({ tail: "Error response from daemon: manifest unknown" })).kind, "infra");
   assert.equal(jobCause(job({ tail: "pull access denied for mattermost/ee" })).kind, "infra");
   assert.equal(jobCause(job({ tail: "uploadShard failed: 504 null" })).kind, "infra");
@@ -575,4 +577,52 @@ test("P1.2: diagnoseLane allows all specs ran when every failed orchestration sp
   const notDone = diagnoseLane(facts({ orchestration: unfinished, jobs: workers(30, { 2: OIDC }), judgedSpecs: ["functional/a.spec.ts"], testsBlock: false }));
   assert.notEqual(notDone.label, "all specs ran");
   assert.equal(notDone.state, "failure");
+});
+
+test("P1.1 fail-closed: lateReportsClean refuses 500 orchestration, in_progress workers, and non-REPORTS_INCOMPLETE failures", async () => {
+  const runCase = async (over: { orchStatus?: number; jobs?: unknown[]; statusDesc?: string }) => {
+    const fetchImpl = fake([
+      ["/reports?", () => Response.json({ reports: [{ id: "g1", repository: "o/r", commit: "abc", name: "playwright-full", gh_run_id: "12", gh_run_attempt: "1", status: "completed" }] })],
+      ["/reports/g1/suites", () => Response.json({ suites: [{ id: "s1", file_path: "functional/a.spec.ts" }] })],
+      ["/reports/g1/cases", () => Response.json([{ suite_id: "s1", title: "t1", status: "passed", retry_count: 0, ordinal: 0 }])],
+      ["/orchestration/status", () => new Response("err", { status: over.orchStatus ?? 404 })],
+      ["/commits/abc/statuses", () => Response.json([{ context: "e2e-test/playwright", state: "failure", description: over.statusDesc ?? REPORTS_INCOMPLETE, target_url: "https://github.com/o/r/actions/runs/12" }])],
+      ["/pulls/5/files", () => Response.json([{ filename: "server/x.go" }])],
+      ["/pulls/5", () => Response.json({ base: { ref: "master" }, labels: [] })],
+      ["/actions/runs/12/attempts/1/jobs", () => Response.json({ total_count: (over.jobs ?? []).length, jobs: over.jobs ?? [
+        { id: 1, name: "e2e-playwright / playwright-full / prepare-run", status: "completed", conclusion: "success", steps: [] },
+        { id: 2, name: "e2e-playwright / playwright-full / dispatch-run-playwright--chrome-1", status: "completed", conclusion: "success", steps: [] },
+      ] })],
+    ]);
+    await triage({ env: { ...baseEnv }, fetchImpl, log: () => {} });
+    return fetchImpl.posts;
+  };
+  assert.equal((await runCase({ orchStatus: 500 })).length, 0, "unreadable orchestration (500) must not flip green");
+  assert.equal((await runCase({
+    jobs: [
+      { id: 1, name: "e2e-playwright / playwright-full / prepare-run", status: "completed", conclusion: "success", steps: [] },
+      { id: 2, name: "e2e-playwright / playwright-full / dispatch-run-playwright--chrome-1", status: "in_progress", conclusion: null, steps: [] },
+    ],
+  })).length, 0, "in-progress worker must not flip green");
+  assert.equal((await runCase({ statusDesc: "Manual hold: do not merge" })).length, 0, "non-REPORTS_INCOMPLETE red status must not flip green");
+});
+
+test("P1.2 fail-closed: shard placeholder on a failed orchestration spec never counts as judged or flips green", async () => {
+  const fetchImpl = fake([
+    ["/reports?", () => Response.json({ reports: [{ id: "g1", repository: "o/r", commit: "abc", name: "playwright-full", gh_run_id: "12", gh_run_attempt: "1", status: "completed" }] })],
+    ["/reports/g1/suites", () => Response.json({ suites: [{ id: "s1", file_path: "functional/a.spec.ts" }] })],
+    ["/reports/g1/cases", () => Response.json([{ suite_id: "s1", title: "", status: "failed", retry_count: 0, ordinal: 0, error_message: "worker died" }])],
+    ["/orchestration/status", () => Response.json({ status: "completed", total_units: 2, tests: { passed: 2, failed: 1, total: 3 }, units: [{ spec_path: "specs/functional/a.spec.ts", state: "completed_fail", attempts: [{ status: "failed" }] }, { spec_path: "specs/functional/b.spec.ts", state: "completed_pass", attempts: [{ status: "passed" }] }] })],
+    ["/commits/abc/statuses", () => Response.json([{ context: "e2e-test/playwright", state: "failure", description: UPSTREAM_FAILED, target_url: "https://github.com/o/r/actions/runs/12" }])],
+    ["/pulls/5/files", () => Response.json([{ filename: "server/x.go" }])],
+    ["/pulls/5", () => Response.json({ base: { ref: "master" }, labels: [] })],
+    ["/actions/runs/12/attempts/1/jobs", () => Response.json(laneJobsBody([{ name: "dispatch-run-playwright--chrome-14", step: "ci/dispatch-run", id: 14 }]))],
+    ["/actions/jobs/14/logs", () => new Response("2026-11-04T12:01:00.0000000Z ##[error]drain loop failed: Error message: Failed to get ID Token.")],
+    ["/compare/", () => Response.json({ merge_base_commit: { sha: "m1" }, behind_by: 0 })],
+    ["/commits?sha=", () => Response.json([{ sha: "m1" }])],
+    ["/commits/m1/statuses", () => Response.json([{ context: "e2e-test/playwright/master", state: "success", description: "100% passed" }])],
+  ]);
+  const result = await triage({ env: { ...baseEnv }, fetchImpl, log: () => {} });
+  assert.equal(result.verdict, "FAILURE");
+  assert.ok(fetchImpl.posts.every((p) => p.body.state !== "success"), "placeholder failure must never publish success");
 });

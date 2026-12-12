@@ -44,7 +44,7 @@ const NOISE =
 
 /** Shared infrastructure / runner / external service failure patterns across CI jobs. */
 export const CI_INFRA_RE =
-  /Failed to get ID Token|Egress is over the account limit|Failed to GetCacheEntryDownloadURL|Failed to restore:|HttpError: (?:Server Error|Bad Gateway|Service Unavailable)|\b50[0234]\b.*(?:Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out)|GitHub (?:GET|POST) [^:]+: 5\d\d|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|network (?:error|aborted|timeout)|Could not resolve host|TLS handshake timeout|429 Too Many Requests|rate limit exceeded|The runner has received a shutdown signal|lost communication with the server|hosted runner encountered an error|No space left on device|Unable to download (?:artifact|action)|Failed to download action|could not fetch [0-9a-f]+ from promisor remote|fatal: (?:unable to access|early EOF|the remote end hung up)|RPC failed|Error: Unable to process command .* successfully|The operation was canceled|<!DOCTYPE html|answered with an HTML page|Failed to start .* container|HTTP code 404|manifest unknown|pull access denied|failed: 50[0234](?:\s+null)?/i;
+  /Failed to get ID Token|Egress is over the account limit|Failed to GetCacheEntryDownloadURL|Failed to restore:|HttpError: (?:Server Error|Bad Gateway|Service Unavailable)|\b50[0234]\b.*(?:Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out)|GitHub (?:GET|POST) [^:]+: 5\d\d|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|network (?:error|aborted|timeout)|Could not resolve host|TLS handshake timeout|429 Too Many Requests|rate limit exceeded|The runner has received a shutdown signal|lost communication with the server|hosted runner encountered an error|No space left on device|Unable to download (?:artifact|action)|Failed to download action|could not fetch [0-9a-f]+ from promisor remote|fatal: (?:unable to access|early EOF|the remote end hung up)|RPC failed|Error: Unable to process command .* successfully|The operation was canceled|<!DOCTYPE html|answered with an HTML page|Failed to start (?!.*\b(?:mattermost|server)\b)[^\n]* container|HTTP code 404|manifest unknown|pull access denied|failed: 50[0234](?:\s+null)?/i;
 
 /** Shared build / dependency / test-server failure patterns attributable to the code under test. */
 export const CI_CODE_PATTERNS: [RegExp, string][] = [
@@ -427,8 +427,9 @@ export async function skimCiLogsForFindings({
         if (matched.length) scoped = matched;
       }
     }
-    const dead = scoped.filter((j) => DEAD_CONCLUSIONS.has(j.status === "completed" ? String(j.conclusion) : j.status));
-    const candidates = (dead.length ? dead : scoped.filter((j) => j.status === "completed")).slice(0, maxJobs);
+    const started = scoped.filter((j) => j.conclusion !== "skipped" && (!Array.isArray(j.steps) || j.steps.some((s) => Boolean(s.started_at))));
+    const dead = started.filter((j) => DEAD_CONCLUSIONS.has(j.status === "completed" ? String(j.conclusion) : j.status));
+    const candidates = (dead.length ? dead : started.filter((j) => j.status === "completed")).slice(0, maxJobs);
     if (!candidates.length) return empty;
 
     const termsByFinding = findings.map((f) => findingSearchTerms(f));

@@ -6717,3 +6717,37 @@ test("P2.5: wire payload omits change_summary.examples when changed_file_count <
   assert.deepEqual(fPass.since_last_pass?.related.map((r) => r.file), ["app/server_form.tsx"]);
   assert.deepEqual(fPass.since_last_pass?.changes?.map((c) => c.file), ["app/other.tsx"], "related file not duplicated in changes");
 });
+
+test("P0.1 safety: fork PR with prHead === trunkBranch keeps genuine FLAKY_CROSS_PR clearing, and noisy tests do not starve stacked-PR lookups", async () => {
+  const err = "AssertionError: expected button to be visible";
+  const otherPRs: Observation[] = [201, 202, 203].map((n) => ({
+    file: failing.file, title: failing.title, retry_count: 0, status: "failed",
+    gh_pr_number: n, branch: n === 201 ? "master" : `feat/${n}`, commit_sha: `sha${n}`, error_excerpt: err,
+  }));
+  let apiCalls = 0;
+  const excludedFork = await findStackedPRs({
+    history: new Map([["k", [...trunkPasses(6), ...otherPRs]]]),
+    api: async () => { apiCalls++; return { base: { ref: "master" }, head: { ref: "feat/x" } }; },
+    repository: "o/r", prNumber: 5, prHead: "master", prBase: "master", trunkBranch: "master", commitSha: "cur123",
+  });
+  assert.equal(excludedFork.size, 0, "fork PR from master never excludes other PRs targeting master");
+  assert.equal(apiCalls, 0);
+  const fFork = classify({ ...failing, error: err }, [...trunkPasses(6), ...otherPRs], [], DEFAULTS, 5, null, {
+    trunkBranch: "master", commitSha: "cur123", prBase: "master", prHead: "master", excludedPRs: excludedFork,
+  });
+  assert.equal(fFork.class, "FLAKY_CROSS_PR");
+  assert.equal(fFork.blocking, false);
+
+  // One noisy test with 7 failing PRs must not prevent stacked-PR detection on another test in the same run.
+  const noisy = Array.from({ length: 7 }, (_, i) => ({
+    file: "specs/noisy.spec.ts", title: "noisy", retry_count: 0, status: "failed",
+    gh_pr_number: 300 + i, branch: `feat/n${i}`, commit_sha: `nsha${i}`, error_excerpt: err,
+  }));
+  const stacked = [{ file: failing.file, title: failing.title, retry_count: 0, status: "failed", gh_pr_number: 401, branch: "feat/child", commit_sha: "c401", error_excerpt: err }];
+  const excludedMixed = await findStackedPRs({
+    history: new Map([["noisy", noisy], ["target", stacked]]),
+    api: async (_m, path) => (path.endsWith("/pulls/401") ? { base: { ref: "feat/my-head" }, head: { ref: "feat/child" } } : { base: { ref: "master" }, head: { ref: "other" } }),
+    repository: "o/r", prNumber: 5, prHead: "feat/my-head", prBase: "master", trunkBranch: "master", commitSha: "cur123",
+  });
+  assert.deepEqual([...excludedMixed], [401]);
+});

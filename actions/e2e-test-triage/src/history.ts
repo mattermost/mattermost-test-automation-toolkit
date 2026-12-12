@@ -701,20 +701,30 @@ export async function findStackedPRs({
 }): Promise<Set<number>> {
   const excluded = new Set<number>();
   const nonTrunkBase = prBase && prBase !== trunkBranch ? prBase : null;
-  if (!prHead && !nonTrunkBase) return excluded;
+  // Never treat a shared trunk/base branch name as a unique PR head (e.g. a fork PR from fork:master -> origin:master).
+  const ownHead = prHead && prHead !== trunkBranch && prHead !== prBase ? prHead : null;
+  if (!ownHead && !nonTrunkBase) return excluded;
   const candidates = new Set<number>();
   for (const rows of history.values()) {
+    const testCandidates = new Set<number>();
     for (const o of rows) {
       if (!FAILED_STATUSES.has(o.status)) continue;
       const pr = o.gh_pr_number == null || o.gh_pr_number === "" ? null : Number(o.gh_pr_number);
       if (pr == null || !Number.isFinite(pr) || pr === prNumber) continue;
       if (commitSha && o.commit_sha && o.commit_sha === commitSha) continue;
-      if (prHead && o.branch && o.branch === prHead) continue;
+      if (ownHead && o.branch && o.branch === ownHead) continue;
       if (nonTrunkBase && o.branch && o.branch === nonTrunkBase) continue;
-      candidates.add(pr);
+      testCandidates.add(pr);
     }
+    // Skip tests with many distinct failing PRs so one noisy test cannot starve stacked-PR checks for another test.
+    if (testCandidates.size > MAX_STACKED_PR_LOOKUPS) continue;
+    for (const pr of testCandidates) {
+      candidates.add(pr);
+      if (candidates.size >= MAX_STACKED_PR_LOOKUPS) break;
+    }
+    if (candidates.size >= MAX_STACKED_PR_LOOKUPS) break;
   }
-  if (!candidates.size || candidates.size > MAX_STACKED_PR_LOOKUPS) return excluded;
+  if (!candidates.size) return excluded;
   const cache = new Map<number, { base?: { ref?: string | null } | null; head?: { ref?: string | null } | null } | null>();
   for (const otherPr of candidates) {
     let info = cache.get(otherPr);
@@ -729,7 +739,7 @@ export async function findStackedPRs({
     }
     const otherBase = info?.base?.ref ?? null;
     const otherHead = info?.head?.ref ?? null;
-    if ((prHead && otherBase === prHead) || (nonTrunkBase && (otherBase === nonTrunkBase || otherHead === nonTrunkBase))) {
+    if ((ownHead && otherBase === ownHead) || (nonTrunkBase && (otherBase === nonTrunkBase || otherHead === nonTrunkBase))) {
       excluded.add(otherPr);
     }
   }

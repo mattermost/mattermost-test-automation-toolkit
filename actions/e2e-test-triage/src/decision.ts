@@ -177,6 +177,7 @@ export async function judge(
     const blamable = Boolean(f.pr_streak) && evidenceIds(pack).some((id) => id.startsWith("hunk_"));
     // A reproducible_regression candidate can be cleared by judgeClearsEnv (flaky_environment >= 0.7, no hunk) in settlePR.
     const reproducibleCandidate =
+      !isTrunkRun &&
       f.blocking &&
       f.class !== "INFRA_ERROR" &&
       !f.failed_everywhere?.length &&
