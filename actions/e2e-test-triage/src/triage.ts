@@ -13,7 +13,7 @@ import { skimRunArtifacts } from "./artifacts.ts";
 import { skimCiLogsForFindings } from "./ci-logs.ts";
 import { configFrom, DEFAULTS, historyLane, PR_SPEND_KEY } from "./config.ts";
 import { evidenceFor, loadEvidence, mergeEvidence } from "./evidence.ts";
-import { dropStormRuns, fetchChangedFiles, fetchHistory, fetchSpecRuns, markBrokeBy, markFixedOnTrunk, markOutOfDate, trunkRunsOn } from "./history.ts";
+import { dropStormRuns, fetchChangedFiles, fetchHistory, fetchSpecRuns, findStackedPRs, markBrokeBy, markFixedOnTrunk, markOutOfDate, trunkRunsOn } from "./history.ts";
 import { enrichFindings, siblingPlatforms } from "./enrich.ts";
 import { askModelBatch } from "./judge.ts";
 import { evaluateRun } from "./evaluate.ts";
@@ -40,6 +40,7 @@ export interface TriageIdentity extends CompositeIdentity {
 interface PullInfo {
   title?: string;
   base?: { ref?: string | null } | null;
+  head?: { ref?: string | null } | null;
   labels?: ({ name?: string } | null)[] | null;
 }
 
@@ -331,7 +332,9 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
     // A PR's trunk is its base branch, when TSIO has enough of that branch's runs to judge by (a stacked PR's base often has
     // too few); otherwise it is the repository's default branch, and the summary says so.
     const prBase = isTrunkRun ? null : pull.base?.ref ?? null;
+    const prHead = isTrunkRun ? null : pull.head?.ref ?? id.branch ?? null;
     let trunkBranch: string | null | undefined = isTrunkRun ? id.branch : prBase;
+    let excludedPRs: Set<number> | null = null;
     // A run with no PR on a branch other than the default (a release candidate's CMT) runs that branch's own copies of
     // the tests, which the default branch may have changed since: the default branch is its base.
     if (isTrunkRun && id.branch && run.failing.length) {
@@ -371,6 +374,9 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
         }
       }
       await dropStormRuns({ history, fetchImpl, base, minFailures: cfg.infraMinFailures, trunkBranch, own: run.group_id, pr: prNumber, log });
+      if (!isTrunkRun && prNumber != null && !history.unavailable) {
+        excludedPRs = await findStackedPRs({ history, api, repository: id.repository, prNumber, prHead, prBase, trunkBranch, commitSha: id.commit_sha, log });
+      }
     } else if (run.failing.some(isSpecStopped)) {
       // A skipped spec is never cleared while the change edits it (see classifyNotRun).
       diff = await fetchChangedFiles(api, id, prNumber, log);
@@ -490,6 +496,9 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
       fixedOnTrunk: (findings) => markFixedOnTrunk({ findings, api, id, baseBranch: trunkBranch, log }),
       brokeBy: (findings) => markBrokeBy({ findings, api, id, log }),
       specHistory,
+      prBase,
+      prHead,
+      excludedPRs,
     });
     seen.result = result;
     // A lane red outside its tests, or one with so many failures that triage flagged the run instead of judging them:

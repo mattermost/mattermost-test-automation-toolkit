@@ -929,7 +929,7 @@ function prStreak(f, streak, base, touched) {
   });
 }
 function classify(test, observations, changedFiles, cfg = DEFAULTS, prNumber = null, lane = null, opts = {}) {
-  const { isTrunkRun = false, groupId = null, trunkBranch = null, commitSha = null, patches = null } = opts;
+  const { isTrunkRun = false, groupId = null, trunkBranch = null, commitSha = null, patches = null, prBase = null, prHead = null, excludedPRs = null } = opts;
   const own = new Set(changedFiles);
   const seen = groupId == null ? observations : observations.filter((o) => o.group_id !== groupId);
   const ran = seen.filter((o) => o.status !== "skipped");
@@ -937,7 +937,15 @@ function classify(test, observations, changedFiles, cfg = DEFAULTS, prNumber = n
   const prOf = (o) => o.gh_pr_number == null || o.gh_pr_number === "" ? null : Number(o.gh_pr_number);
   const currentPR = prNumber == null ? null : Number(prNumber);
   const trunk = inLane.filter((o) => prOf(o) == null && (trunkBranch == null || o.branch === trunkBranch));
-  const others = inLane.filter((o) => prOf(o) != null && prOf(o) !== currentPR);
+  const others = inLane.filter((o) => {
+    const pr = prOf(o);
+    if (pr == null || pr === currentPR) return false;
+    if (excludedPRs?.has(pr)) return false;
+    if (commitSha && o.commit_sha && o.commit_sha === commitSha) return false;
+    if (prHead && o.branch && o.branch === prHead) return false;
+    if (prBase && prBase !== trunkBranch && o.branch && o.branch === prBase) return false;
+    return true;
+  });
   const mine = currentPR == null ? [] : inLane.filter((o) => prOf(o) === currentPR);
   const minePassed = mine.filter((o) => o.status === "passed" || o.status === "flaky");
   const laneRuns = lane == null ? trunk.length : trunk.filter((o) => o.name != null && laneOf(o.name) === lane).length;
@@ -986,7 +994,8 @@ function classify(test, observations, changedFiles, cfg = DEFAULTS, prNumber = n
       passes: minePassed.length,
       fails: mine.filter((o) => FAILED_STATUSES.has(o.status)).length,
       last_pass: minePassed[0] ? { commit_sha: minePassed[0].commit_sha ?? null, created_at: minePassed[0].created_at ?? null } : null,
-      latest: mine[0]?.status ?? ""
+      latest: mine[0]?.status ?? "",
+      ...mine.some((o) => FAILED_STATUSES.has(o.status) && sameFirstLine(maskIds(o.error_excerpt), maskIds(test.error))) ? { same_error: true } : {}
     }
   };
   const out = (cls, reason, blocking) => ({ ...test, class: cls, reason, blocking, ...stats });
@@ -998,14 +1007,14 @@ function classify(test, observations, changedFiles, cfg = DEFAULTS, prNumber = n
   };
   if (own.has(test.repo_path ?? test.file))
     return out("OWNED_BY_PR", isTrunkRun ? `This commit changes ${test.file}; a failure in a spec the commit edits is not noise.` : `This PR changes ${test.file}; a failure in a spec the PR edits is the PR's to explain.`, true);
-  if (!isTrunkRun && currentPR != null && !test.identity_unresolved && !failedPRs.length && !isInfraError(test.error)) {
+  if (!isTrunkRun && currentPR != null && !test.identity_unresolved && failedPRs.length < cfg.crossPRMinPRs && !isInfraError(test.error)) {
     const earlier = /* @__PURE__ */ new Set();
     for (const o of mine) {
-      if (!FAILED_STATUSES.has(o.status) || !sameFirstLine(o.error_excerpt, test.error)) break;
+      if (!FAILED_STATUSES.has(o.status) || !sameFirstLine(maskIds(o.error_excerpt), maskIds(test.error))) break;
       if (o.commit_sha && o.commit_sha !== commitSha) earlier.add(o.commit_sha);
     }
     const streak2 = earlier.size + 1;
-    const trunkFailedSame = trunk.some((o) => (FAILED_STATUSES.has(o.status) || o.status === "flaky") && sameFirstLine(o.error_excerpt, test.error));
+    const trunkFailedSame = trunk.some((o) => (FAILED_STATUSES.has(o.status) || o.status === "flaky") && sameFirstLine(maskIds(o.error_excerpt), maskIds(test.error)));
     if (streak2 >= 2 && trunk.length >= cfg.minTrunkRuns && laneRuns >= cfg.minTrunkRuns && latestTrunk?.status === "passed" && !trunkFailedSame) {
       return prStreak(out("REGRESSION", "", true), streak2, trunkBranch || "the default branch", changeTouchesFailure(test, patches));
     }
@@ -1991,12 +2000,13 @@ function readZipEntry(zip, entry, max, formatError = defaultErrorText) {
 var DEAD_CONCLUSIONS = /* @__PURE__ */ new Set(["failure", "cancelled", "timed_out"]);
 var WORKER_JOB = /dispatch-run|\bshard\b|\bworker\b|\bmachine-\d+|-\d+$/i;
 var OWN_RESULT_JOB = /(?:^|\/ )(?:lane-result|report|summary|triage|status)\b/i;
+var jobStarted = (j) => j.conclusion !== "skipped" && Boolean(j.steps?.some((s) => Boolean(s.started_at)));
 var STAMP = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,3})\d*)?Z (.*)$/;
 var toMs = (iso) => iso ? Date.parse(iso) : null;
 var lastLines = (text, n) => text.split("\n").slice(-n).join("\n");
 var ERROR_LINE = /##\[error\]|\b(?:Error|AssertionError|TypeError|ReferenceError|TimeoutError|HttpError)\b:|\berror\b[: ]|\bfailed\b|not healthy|timed out|Timed out|exceeded|ECONNRESET|ETIMEDOUT|Egress|panic:|fatal:/;
 var NOISE = /^(?:shell:|env:|with:|\s*\* \[new (?:branch|tag)\]|(?:HEAD is now at|Previous HEAD position was) [0-9a-fA-F]+\b|\d+\s*\||\*\s+(?:\[[^\]]+\]\s+|Fix\b).*\(#\d+\)\s+via\s+)|Process completed with exit code|##\[warning\]|reported \((?:failed|passed)\) →|\[queue: |^[✖✔│┌└├]|\b\d+ of \d+ failed \(\d+%\)|^\s*\d+ failing\s*$/;
-var CI_INFRA_RE = /Failed to get ID Token|Egress is over the account limit|Failed to GetCacheEntryDownloadURL|Failed to restore:|HttpError: (?:Server Error|Bad Gateway|Service Unavailable)|\b50[0234]\b.*(?:Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out)|GitHub (?:GET|POST) [^:]+: 5\d\d|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|network (?:error|aborted|timeout)|Could not resolve host|TLS handshake timeout|429 Too Many Requests|rate limit exceeded|The runner has received a shutdown signal|lost communication with the server|hosted runner encountered an error|No space left on device|Unable to download (?:artifact|action)|Failed to download action|could not fetch [0-9a-f]+ from promisor remote|fatal: (?:unable to access|early EOF|the remote end hung up)|RPC failed|Error: Unable to process command .* successfully|The operation was canceled|<!DOCTYPE html|answered with an HTML page/i;
+var CI_INFRA_RE = /Failed to get ID Token|Egress is over the account limit|Failed to GetCacheEntryDownloadURL|Failed to restore:|HttpError: (?:Server Error|Bad Gateway|Service Unavailable)|\b50[0234]\b.*(?:Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out)|GitHub (?:GET|POST) [^:]+: 5\d\d|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|network (?:error|aborted|timeout)|Could not resolve host|TLS handshake timeout|429 Too Many Requests|rate limit exceeded|The runner has received a shutdown signal|lost communication with the server|hosted runner encountered an error|No space left on device|Unable to download (?:artifact|action)|Failed to download action|could not fetch [0-9a-f]+ from promisor remote|fatal: (?:unable to access|early EOF|the remote end hung up)|RPC failed|Error: Unable to process command .* successfully|The operation was canceled|<!DOCTYPE html|answered with an HTML page|Failed to start .* container|HTTP code 404|manifest unknown|pull access denied|failed: 50[0234](?:\s+null)?/i;
 var CI_CODE_PATTERNS = [
   [
     /(?:clang(?:\+\+)?|swiftc|rustc): error:|linker command failed|ld: (?:Too many personality routines|symbol\(s\) not found|library not found|framework not found|Undefined symbols|[^\n]*\berror:)|Undefined symbols for architecture|error TS\d{4}:|Module not found|Cannot find module|cannot find symbol|SyntaxError:|xcodebuild: error|Execution failed for task|Compilation failed/i,
@@ -3344,6 +3354,55 @@ async function markBrokeBy({ findings, api, id, log = () => {
     if (w?.total) f.broke_by = w;
   }
 }
+var MAX_STACKED_PR_LOOKUPS = 5;
+async function findStackedPRs({
+  history,
+  api,
+  repository,
+  prNumber,
+  prHead = null,
+  prBase = null,
+  trunkBranch = null,
+  commitSha = null,
+  log = () => {
+  }
+}) {
+  const excluded = /* @__PURE__ */ new Set();
+  const nonTrunkBase = prBase && prBase !== trunkBranch ? prBase : null;
+  if (!prHead && !nonTrunkBase) return excluded;
+  const candidates = /* @__PURE__ */ new Set();
+  for (const rows of history.values()) {
+    for (const o of rows) {
+      if (!FAILED_STATUSES.has(o.status)) continue;
+      const pr = o.gh_pr_number == null || o.gh_pr_number === "" ? null : Number(o.gh_pr_number);
+      if (pr == null || !Number.isFinite(pr) || pr === prNumber) continue;
+      if (commitSha && o.commit_sha && o.commit_sha === commitSha) continue;
+      if (prHead && o.branch && o.branch === prHead) continue;
+      if (nonTrunkBase && o.branch && o.branch === nonTrunkBase) continue;
+      candidates.add(pr);
+    }
+  }
+  if (!candidates.size || candidates.size > MAX_STACKED_PR_LOOKUPS) return excluded;
+  const cache = /* @__PURE__ */ new Map();
+  for (const otherPr of candidates) {
+    let info = cache.get(otherPr);
+    if (info === void 0) {
+      try {
+        info = await api("GET", `/repos/${repository}/pulls/${otherPr}`) ?? null;
+      } catch (e) {
+        log(`stacked PR lookup for #${otherPr} unavailable: ${String(e).slice(0, 120)}`);
+        info = null;
+      }
+      cache.set(otherPr, info);
+    }
+    const otherBase = info?.base?.ref ?? null;
+    const otherHead = info?.head?.ref ?? null;
+    if (prHead && otherBase === prHead || nonTrunkBase && (otherBase === nonTrunkBase || otherHead === nonTrunkBase)) {
+      excluded.add(otherPr);
+    }
+  }
+  return excluded;
+}
 
 // src/pack.ts
 function compactError(error, max = 800) {
@@ -3411,6 +3470,17 @@ function buildPack(finding, compareFiles, pr, others, ctx = NO_CHANGE_CONTEXT) {
   const ranked = [...compareFiles.entries()].filter(([, f]) => f.patch && (related(f) || finding.pr_streak && f.filename !== ownPath && isProductChange(f.filename)));
   ranked.sort(([, a], [, b]) => Number(related(b)) - Number(related(a)));
   for (const [index, f] of ranked.slice(0, 8)) hunks.push({ id: `hunk_${index}`, file: f.filename, related: true, patch: patchExcerpt(f.patch ?? "", f.filename === finding.changed_by_pr?.file ? finding.changed_by_pr.line : null) });
+  if (!hunks.length && BORDERLINE.has(finding.class)) {
+    const minTrunk = ctx.minTrunkRuns ?? DEFAULTS.minTrunkRuns;
+    const t = finding.trunk;
+    const repeatSameError = Boolean(finding.this_pr?.fails >= 1 && finding.this_pr?.same_error);
+    const everyTry = Boolean(finding.tries && finding.tries.ran >= 2 && finding.tries.failed === finding.tries.ran);
+    const trunkClean = Boolean(t && t.runs >= minTrunk && (t.lane_runs ?? t.runs) >= minTrunk && t.fails === 0 && t.flaky === 0 && t.latest === "passed");
+    if (repeatSameError || everyTry && trunkClean && !finding.cross_pr?.prs.length) {
+      const product = [...compareFiles.entries()].filter(([, f]) => f.patch && f.filename !== ownPath && isProductChange(f.filename));
+      for (const [index, f] of product.slice(0, 4)) hunks.push({ id: `hunk_${index}`, file: f.filename, related: true, patch: patchExcerpt(f.patch ?? "", null, 2500) });
+    }
+  }
   const signature = errorSignature(finding.error);
   const neighbours = others.filter((o) => o.title !== finding.title && (o.file === finding.file || signature && o.signature === signature));
   const pack = {
@@ -3441,15 +3511,15 @@ function buildPack(finding, compareFiles, pr, others, ctx = NO_CHANGE_CONTEXT) {
   return pack;
 }
 var PATCH_MAX = 4e3;
-function patchExcerpt(patch, focus = null) {
-  if (patch.length <= PATCH_MAX) return patch;
+function patchExcerpt(patch, focus = null, max = PATCH_MAX) {
+  if (patch.length <= max) return patch;
   const at = focus ? patch.indexOf(focus) : -1;
-  if (at < 0 || at + focus.length <= PATCH_MAX) return patch.slice(0, PATCH_MAX);
+  if (at < 0 || at + focus.length <= max) return patch.slice(0, max);
   const marker = "[... earlier lines of this patch left out ...]\n";
-  let start = patch.lastIndexOf("\n", Math.max(0, at - Math.floor(PATCH_MAX / 2))) + 1;
+  let start = patch.lastIndexOf("\n", Math.max(0, at - Math.floor(max / 2))) + 1;
   const header = patch.lastIndexOf("\n@@", at);
-  if (header >= 0 && at - header < PATCH_MAX - marker.length - 200) start = header + 1;
-  return marker + patch.slice(start, start + PATCH_MAX - marker.length);
+  if (header >= 0 && at - header < max - marker.length - 200) start = header + 1;
+  return marker + patch.slice(start, start + max - marker.length);
 }
 var serverOf = (name) => /(\d+\.\d+\.\d+(?:-rc\.?\d+)?)/.exec(String(name ?? ""))?.[1] ?? null;
 function releasePack(finding, release, others, ctx = NO_CHANGE_CONTEXT) {
@@ -4061,8 +4131,9 @@ function nearMiss(cls, answer, pack, cfg, isTrunkRun) {
     if (answer.confidence < cfg.escalateMin || answer.confidence >= cfg.minConfidence) return false;
     return answer.cause === "app_bug" || decideRelease({ ...answer, confidence: cfg.minConfidence }, pack, cfg).decision === "adjudicator_unblock";
   }
+  const hasPackHunk = [...known].some((id) => id.startsWith("hunk_"));
   const hunk = cited.some((c) => c.startsWith("hunk_"));
-  if (JUDGED.has(cls) && answer.cause === "caused_by_pr" && !hunk) return true;
+  if (JUDGED.has(cls) && answer.cause === "caused_by_pr" && !hunk && hasPackHunk) return true;
   if (answer.confidence < cfg.escalateMin) {
     const richRuntime = Boolean(pack.ci_logs || pack.service_logs || (pack.producer_evidence?.screenshots.length ?? 0) > 0);
     return richRuntime && !exoneratedSet(isTrunkRun).has(cls) && canChange(cls, pack, isTrunkRun, cfg.infraClears);
@@ -4228,7 +4299,10 @@ async function evaluateRun({
   outOfDate = null,
   fixedOnTrunk = null,
   brokeBy = null,
-  specHistory = null
+  specHistory = null,
+  prBase = null,
+  prHead = null,
+  excludedPRs = null
 }) {
   const isTrunkRun = prNumber == null;
   const tests = run2.failing.filter((t) => !isShardPlaceholder(t));
@@ -4250,7 +4324,7 @@ async function evaluateRun({
     const files = (diff.files ?? []).map((f) => ({ filename: f.filename, patch: f.patch }));
     const changed = files.map((f) => f.filename);
     const withPaths = tests.map((t) => ({ ...t, repo_path: repoPath(testRoot, t.file) }));
-    const changeContext = { testRoot, failingSpecs: withPaths.map((t) => t.repo_path).filter((p) => Boolean(p)) };
+    const changeContext = { testRoot, failingSpecs: withPaths.map((t) => t.repo_path).filter((p) => Boolean(p)), minTrunkRuns: cfg.minTrunkRuns };
     const unresolved = (t, key) => Boolean(t.identity_unresolved) || (history.ambiguous?.has(key) ?? false);
     result.findings = withPaths.map((t) => {
       const key = identityKey(t);
@@ -4260,7 +4334,10 @@ async function evaluateRun({
         trunkBranch,
         commitSha: id.commit_sha,
         // A cut-off list could hide the change: only a complete one may name the PR's line.
-        patches: diff.ok ? files : null
+        patches: diff.ok ? files : null,
+        prBase,
+        prHead,
+        excludedPRs
       });
     });
     const nonProductOnly = Boolean(prNumber) && diff.ok && files.length > 0 && files.every((f) => {
@@ -4477,13 +4554,15 @@ async function readDeadJobs({ fetchImpl, token, repository, runId, attempt, log 
     const step = failedStepOf(j);
     let tail2 = "";
     let errors = [];
-    try {
-      const text = await fetchJobLog({ fetchImpl, token, repository, jobId: j.id, timeoutMs: 6e4 });
-      const lines = stepLines(text, toMs(step?.started_at), toMs(step?.completed_at));
-      tail2 = lastLines(lines.join("\n"), TAIL_LINES);
-      errors = errorLines(lines);
-    } catch (e) {
-      log(`log of ${j.name} unavailable: ${String(e).slice(0, 160)}`);
+    if (jobStarted(j)) {
+      try {
+        const text = await fetchJobLog({ fetchImpl, token, repository, jobId: j.id, timeoutMs: 6e4 });
+        const lines = stepLines(text, toMs(step?.started_at), toMs(step?.completed_at));
+        tail2 = lastLines(lines.join("\n"), TAIL_LINES);
+        errors = errorLines(lines);
+      } catch (e) {
+        log(`log of ${j.name} unavailable: ${String(e).slice(0, 160)}`);
+      }
     }
     out.push({ id: j.id, name: j.name, conclusion: String(j.conclusion), step: step?.name ?? null, tail: tail2, errors });
   }
@@ -4743,8 +4822,8 @@ async function readBaseline({ api, fetchImpl, tsio, id, context, base, trunkRun,
 // src/lane-diagnosis.ts
 var CODE_RE = [
   ...CI_CODE_PATTERNS,
-  [/exited with code [1-9]/i, "the test server did not start"],
-  [/Unknown [A-Z_]+ entry|Error: No tests found|Error: Project\(s\) .* not found/i, "the test setup failed"]
+  [/(?:mattermost|server)\b.*exited with code [1-9]/i, "the test server did not start"],
+  [/Unknown [A-Z_]+ entry|Error: No tests found|Error: Project\(s\) .* not found|npm (?:ERR!|error) (?:code )?(?:127|ELIFECYCLE)|(?:sh: \d+: .*: not found|command not found)/i, "the test setup failed"]
 ];
 var AFTER_TESTS_STEP = /upload-debug-artifacts|upload-artifact|debug artifacts|teardown/i;
 var RUN_STEP = /dispatch-run|run tests|run specs|\btest\b/i;
@@ -4861,11 +4940,12 @@ function diagnoseLane(facts) {
   const unjudged = (o?.failed ?? []).filter((u) => !sameSpec(u.spec, facts.judgedSpecs ?? []));
   if (o && unjudged.length) {
     const specs = unjudged.map((u) => shortSpec(u.spec));
-    const mine = unjudged.filter((u) => changedByPR(u.spec, facts.prFiles));
+    const workerInfra = deadWorkers.some((c) => c.cause.kind === "infra");
+    const mine = workerInfra ? [] : unjudged.filter((u) => changedByPR(u.spec, facts.prFiles));
     return {
       label: mine.length ? "caused by PR" : "machine failure",
       state: "failure",
-      fault: mine.length ? "PR" : "unknown",
+      fault: mine.length ? "PR" : workerInfra ? "infrastructure" : "unknown",
       action: mine.length ? "fix the specs this PR changed" : rerunKind === "lane" ? "re-run all jobs" : "re-run the failed jobs",
       what: `${plural(unjudged.length, "spec")} failed in a lost report: ${clip2(specs.join(", "), 80)}`,
       rerun: mine.length ? "none" : rerunKind,
@@ -4885,7 +4965,7 @@ function diagnoseLane(facts) {
     const names = skipped.map((j) => j.short.replace(/\$\{\{[^}]*\}\}/g, "*"));
     return { label: "machine failure", state: "failure", fault: "infrastructure", action: "re-run all jobs", what: `the lane's jobs never ran: ${clip2(names.join(", "), 90)} skipped, and no job failed`, rerun: "lane", evidence: [`lane jobs: ${jobs.map((j) => `${j.short} ${j.conclusion}`).join(", ").slice(0, 300)}`, "TSIO orchestration never began"] };
   }
-  const notCode = causes.filter((c) => c.cause.kind !== "code");
+  const notCode = causes.filter((c) => c.cause.kind === "infra" || c.cause.kind === "timeout" || c.cause.kind === "after-tests");
   const someWorkers = deadWorkers.length > 0 && deadWorkers.length < workers.length;
   const infraLike = causes.length > 0 && (notCode.length === causes.length || someWorkers && causes.every((c) => c.job.worker));
   const stale = facts.staleRerun && Boolean(o);
@@ -4898,7 +4978,7 @@ function diagnoseLane(facts) {
   }
   const lead = causes[0];
   const outOfTime = !lead && !facts.jobsError && !mineUnfinished.length && unfinished.some((u) => u.state === "completed_fail");
-  const prTouchesLane = !facts.trunkRun && !outOfTime && (facts.prFiles ?? []).some((f) => facts.lanePaths.some((p) => p && f.startsWith(p.endsWith("/") ? p : `${p}/`)));
+  const prTouchesLane = Boolean(lead) && !facts.trunkRun && !outOfTime && (facts.prFiles ?? []).some((f) => facts.lanePaths.some((p) => p && f.startsWith(p.endsWith("/") ? p : `${p}/`)));
   return {
     label: prTouchesLane ? "caused by PR" : "machine failure",
     state: "failure",
@@ -4942,7 +5022,8 @@ async function readLaneJobs({ fetchImpl, token, repository, runId, attempt, runn
     const step = failedStepOf(j);
     const job = { id: j.id, name: j.name, short, conclusion, step: step?.name ?? null, tail: "", errors: [], worker };
     const dead = DEAD_CONCLUSIONS.has(conclusion) && !OWN_RESULT_JOB.test(short);
-    if (dead && (!worker || workerLogs++ < MAX_WORKER_LOGS)) {
+    if (dead && jobStarted(j) && (!worker || workerLogs < MAX_WORKER_LOGS)) {
+      if (worker) workerLogs++;
       try {
         const lines = stepLines(await fetchJobLog({ fetchImpl, token, repository, jobId: j.id, timeoutMs: 6e4 }), toMs(step?.started_at), toMs(step?.completed_at));
         job.tail = lastLines(lines.join("\n"), TAIL_LINES2);
@@ -5193,7 +5274,9 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = /*
     let history = /* @__PURE__ */ new Map();
     let diff = { files: [], ok: false };
     const prBase = isTrunkRun ? null : pull.base?.ref ?? null;
+    const prHead = isTrunkRun ? null : pull.head?.ref ?? id.branch ?? null;
     let trunkBranch = isTrunkRun ? id.branch : prBase;
+    let excludedPRs = null;
     if (isTrunkRun && id.branch && run2.failing.length) {
       const defaultBranch = await defaultBranchOf(api, id.repository, log);
       if (defaultBranch) {
@@ -5229,6 +5312,9 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = /*
         }
       }
       await dropStormRuns({ history, fetchImpl, base, minFailures: cfg.infraMinFailures, trunkBranch, own: run2.group_id, pr: prNumber, log });
+      if (!isTrunkRun && prNumber != null && !history.unavailable) {
+        excludedPRs = await findStackedPRs({ history, api, repository: id.repository, prNumber, prHead, prBase, trunkBranch, commitSha: id.commit_sha, log });
+      }
     } else if (run2.failing.some(isSpecStopped)) {
       diff = await fetchChangedFiles(api, id, prNumber, log);
     }
@@ -5344,7 +5430,10 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = /*
       outOfDate: (findings) => markOutOfDate({ findings, api, id, baseBranch: branchBase ?? trunkBranch, until: now.toISOString(), log, supportPaths: cfg.supportPaths, fetchFileDiffs: Boolean(branchBase) }),
       fixedOnTrunk: (findings) => markFixedOnTrunk({ findings, api, id, baseBranch: trunkBranch, log }),
       brokeBy: (findings) => markBrokeBy({ findings, api, id, log }),
-      specHistory
+      specHistory,
+      prBase,
+      prHead,
+      excludedPRs
     });
     seen.result = result;
     const flagged = activeFlag(result.infra, result.findings);

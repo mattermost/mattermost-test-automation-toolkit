@@ -11,7 +11,7 @@ import { EXONERATED_ON_TRUNK, changeTouchesFailure, classify, classifyNotRun, er
 import { DEFAULTS, PR_SPEND_KEY, configFrom, historyLane, laneOf, laneOfReport, repoPath } from "./config.ts";
 import { SYSTEM_RELEASE, answerKey, askModelBatch, cachedAnswer, packKey, parseAnswer, samplingFor, servedMatches } from "./judge.ts";
 import type { OutOfDateResult } from "./history.ts";
-import { OUT_OF_DATE_DIR_CAP, dropStormRuns, fetchChangedFiles, fetchHistory, fetchSpecRuns, markBrokeBy, markFixedOnTrunk, markOutOfDate, trunkRunsOn } from "./history.ts";
+import { OUT_OF_DATE_DIR_CAP, dropStormRuns, fetchChangedFiles, fetchHistory, fetchSpecRuns, findStackedPRs, markBrokeBy, markFixedOnTrunk, markOutOfDate, trunkRunsOn } from "./history.ts";
 import { commonSenseClear, onlyOnPlatform, platformOf } from "./common-sense.ts";
 import { codeExcerpt, enrichFindings, failingLine, prChangedSince, sameTestOnOtherReports, siblingPlatforms } from "./enrich.ts";
 import { evidenceFor, loadEvidence, mergeEvidence } from "./evidence.ts";
@@ -1540,9 +1540,9 @@ test("an answer that blames the PR without citing a change goes to the escalatio
   // Maestro flow the diff does not touch, cited no hunk, and so skipped escalation.
   const ungrounded: Answer = { cause: "caused_by_pr", confidence: 0.72, cited_evidence: ["error", "test"], explanation: "x" };
   const run = async (second: Answer) => {
-    const f = classify(failing, [...trunkPasses(8), ...crossPR(31)], [], undefined, 1);
+    const f = classify({ ...failing, error: "Error: expected server_form to be visible" }, [...trunkPasses(8), ...crossPR(31).map((o) => ({ ...o, error_excerpt: "Error: expected server_form to be visible" }))], [], undefined, 1);
     const asked: string[] = [];
-    await judge([f], [buildPack(f, [], prCtx, [])], async (packs, model) => {
+    await judge([f], [buildPack(f, [{ filename: "app/server_form.tsx", patch: "@@ -1 +1 @@" }], prCtx, [])], async (packs, model) => {
       asked.push(model);
       return ok(model === DEFAULTS.model ? ungrounded : second)(packs, model);
     }, WITH_FABLE, () => {});
@@ -3757,8 +3757,8 @@ test("PR streak: a failure another PR also had the same way is never called caus
   const streak = [prRun("c2", "failed"), prRun("c1", "failed", branchError, "2026-09-11T00:00:00Z"), ...trunkPasses(8)];
   const otherPR = (n: number): Observation => obs({ gh_pr_number: n, status: "failed", commit_sha: `o${n}`, created_at: "2026-09-09T00:00:00Z", error_excerpt: branchError });
   const once = classify(branchTest, [...streak, otherPR(7)], [], DEFAULTS, 5);
-  assert.deepEqual([once.pr_streak, once.class, once.blocking], [undefined, "REGRESSION", true], "one other PR: held for the judge, which may clear it on cross_pr");
-  assert.notEqual(statusLabelOf(once), "caused by PR");
+  assert.deepEqual([once.pr_streak, once.class, once.blocking], [3, "REGRESSION", true], "one unrelated cross-PR flake (< crossPRMinPRs) does not silence a multi-commit PR streak");
+  assert.equal(statusLabelOf(once), "caused by PR");
   const many = classify(branchTest, [...streak, ...Array.from({ length: DEFAULTS.crossPRMinPRs }, (_, i) => otherPR(7 + i))], [], DEFAULTS, 5);
   assert.deepEqual([many.pr_streak, many.class, many.blocking], [undefined, "FLAKY_CROSS_PR", false], "enough other PRs: the cross-PR flake rule clears it, as before the streak rule");
   const otherError = obs({ gh_pr_number: 7, status: "failed", commit_sha: "o7", error_excerpt: 'Error: expect(locator).toHaveText(expected) failed: expected "Team header" but received "Set a header"' });
@@ -4334,7 +4334,7 @@ test("with re-runs allowed, a lane red only for jobs that sent no results asks f
         ["/reports?", () => Response.json({ reports: [{ id: "g1", repository: "o/r", commit: "abc", name: "mobile-pr-detox-ios", gh_run_id: "12", gh_run_attempt: attempt, status: "completed" }], total: 1 })],
         ["/reports/g1/suites", () => Response.json({ suites: [{ id: "s1", file_path: MOBILE_STUB.file }] })],
         ["/reports/g1/cases", () => Response.json([{ suite_id: "s1", title: MOBILE_STUB.title, status: "failed", retry_count: 0, ordinal: 0, error_message: MOBILE_STUB.error, error_stack: null }])],
-        ["/actions/runs/12/attempts/", () => Response.json({ total_count: 1, jobs: [{ id: 7, name: "Detox iOS E2E / iOS / machine-1", status: "completed", conclusion: "failure", steps: [{ name: "ci/prepare-node-deps", conclusion: "failure" }] }] })],
+        ["/actions/runs/12/attempts/", () => Response.json({ total_count: 1, jobs: [{ id: 7, name: "Detox iOS E2E / iOS / machine-1", status: "completed", conclusion: "failure", steps: [{ name: "ci/prepare-node-deps", conclusion: "failure", started_at: "2026-11-04T12:00:00Z", completed_at: "2026-11-04T12:01:00Z" }] }] })],
         ["/actions/jobs/7/logs", () => new Response("npm error code ECONNRESET")],
         statusSink(statuses),
       ]);
@@ -4515,7 +4515,7 @@ test("the triage check says re-running too while an automatic re-run is on its w
     ["/reports/g1/suites", () => Response.json({ suites: [{ id: "s1", file_path: MOBILE_STUB.file }] })],
     ["/reports/g1/cases", () => Response.json([{ suite_id: "s1", title: MOBILE_STUB.title, status: "failed", retry_count: 0, ordinal: 0, error_message: MOBILE_STUB.error, error_stack: null }])],
     ["/pulls/5", () => Response.json({ title: "t", base: { ref: "main" }, labels: [] })],
-    ["/actions/runs/12/attempts/", () => Response.json({ total_count: 1, jobs: [{ id: 7, name: "Detox iOS E2E / iOS / machine-1", status: "completed", conclusion: "failure", steps: [{ name: "ci/prepare-node-deps", conclusion: "failure" }] }] })],
+    ["/actions/runs/12/attempts/", () => Response.json({ total_count: 1, jobs: [{ id: 7, name: "Detox iOS E2E / iOS / machine-1", status: "completed", conclusion: "failure", steps: [{ name: "ci/prepare-node-deps", conclusion: "failure", started_at: "2026-11-04T12:00:00Z", completed_at: "2026-11-04T12:01:00Z" }] }] })],
     ["/actions/jobs/7/logs", () => new Response("npm error code ECONNRESET")],
     statusSink(statuses),
   ]);
@@ -6397,7 +6397,7 @@ test("judgeLane and laneRerun target id.gh_run_id/id.gh_run_attempt rather than 
         jobs: [
           { id: 1, name: "e2e-playwright / playwright-full / prepare-run", status: "completed", conclusion: "success", steps: [] },
           { id: 2, name: "e2e-playwright / playwright-full / dispatch-run-playwright--chrome-1", status: "completed", conclusion: "success", steps: [] },
-          { id: 14, name: "e2e-playwright / playwright-full / dispatch-run-playwright--chrome-14", status: "completed", conclusion: "failure", steps: [{ name: "ci/start-server", conclusion: "failure" }] },
+          { id: 14, name: "e2e-playwright / playwright-full / dispatch-run-playwright--chrome-14", status: "completed", conclusion: "failure", steps: [{ name: "ci/start-server", conclusion: "failure", started_at: "2026-11-04T12:00:00Z", completed_at: "2026-11-04T12:01:00Z" }] },
         ],
       })],
       ["/actions/jobs/14/logs", () => new Response("Mattermost container not healthy, retry attempts exhausted. Giving up.")],
@@ -6461,7 +6461,7 @@ test("judgeLane reads orchestration for the selected attempt-2 TSIO report even 
       total_count: 2,
       jobs: [
         { id: 1, name: "playwright-full / prepare-run", status: "completed", conclusion: "success", steps: [] },
-        { id: 2, name: "playwright-full / worker-2", status: "completed", conclusion: "failure", steps: [{ name: "Run tests", conclusion: "failure" }] },
+        { id: 2, name: "playwright-full / worker-2", status: "completed", conclusion: "failure", steps: [{ name: "Run tests", conclusion: "failure", started_at: "2026-11-04T12:00:00Z", completed_at: "2026-11-04T12:01:00Z" }] },
       ],
     })],
     ["/actions/jobs/2/logs", () => new Response("Error: worker crashed before upload")],
@@ -6501,4 +6501,76 @@ test("judgeLane reads orchestration for the selected attempt-2 TSIO report even 
   });
   assert.deepEqual(orchAttempts, ["2"]);
   assert.ok(posted.filter((s) => s.context === "e2e-test/playwright").every((s) => s.state !== "success"), `unexpected success status: ${JSON.stringify(posted)}`);
+});
+
+test("P0.1: stacked/sibling PRs are excluded from cross_pr by branch, commit_sha, and GitHub PR metadata", async () => {
+  const err = "AssertionError: expected button to be visible";
+  const obs: Observation[] = [
+    ...trunkPasses(6),
+    { file: failing.file, title: failing.title, retry_count: 0, status: "failed", gh_pr_number: 101, branch: "feat/parent", commit_sha: "aaa111", error_excerpt: err },
+    { file: failing.file, title: failing.title, retry_count: 0, status: "failed", gh_pr_number: 102, branch: "feat/child", commit_sha: "bbb222", error_excerpt: err },
+    { file: failing.file, title: failing.title, retry_count: 0, status: "failed", gh_pr_number: 103, branch: "feat/same-sha", commit_sha: "cur123", error_excerpt: err },
+    { file: failing.file, title: failing.title, retry_count: 0, status: "failed", gh_pr_number: 104, branch: "feat/sibling", commit_sha: "ddd444", error_excerpt: err },
+    { file: failing.file, title: failing.title, retry_count: 0, status: "failed", gh_pr_number: 105, branch: "feat/unrelated", commit_sha: "eee555", error_excerpt: err },
+  ];
+  const history = new Map<string, Observation[]>([["k", obs]]);
+  const fetched: string[] = [];
+  const api = async (_m: string, path: string) => {
+    fetched.push(path);
+    if (path.endsWith("/pulls/102")) return { base: { ref: "feat/my-head" }, head: { ref: "feat/child" } };
+    if (path.endsWith("/pulls/104")) return { base: { ref: "feat/parent" }, head: { ref: "feat/sibling" } };
+    if (path.endsWith("/pulls/105")) return { base: { ref: "master" }, head: { ref: "feat/unrelated" } };
+    throw new Error("unexpected " + path);
+  };
+  const excluded = await findStackedPRs({
+    history, api, repository: "o/r", prNumber: 5, prHead: "feat/my-head", prBase: "feat/parent", trunkBranch: "master", commitSha: "cur123",
+  });
+  assert.deepEqual([...excluded].sort((a, b) => a - b), [102, 104]);
+  assert.deepEqual(fetched.sort(), ["/repos/o/r/pulls/102", "/repos/o/r/pulls/104", "/repos/o/r/pulls/105"]);
+  const f = classify({ ...failing, error: err }, obs, [], DEFAULTS, 5, null, {
+    trunkBranch: "master", commitSha: "cur123", prBase: "feat/parent", prHead: "feat/my-head", excludedPRs: excluded,
+  });
+  assert.deepEqual(f.cross_pr.prs, [105], "parent branch, same commit, child PR, and sibling PR are all excluded");
+});
+
+test("P0.2: pr_streak tolerates fewer than crossPRMinPRs cross-PR flakes and normalizes dynamic IDs with maskIds", () => {
+  const id1 = "a1b2c3d4e5f6g7h8i9j0k1l2m3";
+  const id2 = "z9y8x7w6v5u4t3s2r1q0p9o8n7";
+  const err = (id: string) => `Error: expect(locator(\'#post_${id}\')).toBeVisible() failed: element not found`;
+  const obs: Observation[] = [
+    ...trunkPasses(8),
+    { file: failing.file, title: failing.title, retry_count: 0, status: "failed", gh_pr_number: 99, branch: "other", commit_sha: "oth1", error_excerpt: err(id1) },
+    { file: failing.file, title: failing.title, retry_count: 0, status: "failed", gh_pr_number: 5, branch: "pr-5", commit_sha: "prev1", error_excerpt: err(id2) },
+  ];
+  const f = classify({ ...failing, error: err(id1) }, obs, [], DEFAULTS, 5, null, {
+    trunkBranch: "master", commitSha: "curr2",
+  });
+  assert.equal(f.class, "REGRESSION");
+  assert.equal(f.pr_streak, 2);
+  assert.equal(f.this_pr.same_error, true);
+});
+
+test("P0.3: buildPack injects up to 4 bounded product hunks on repeat/reproducible failures and nearMiss skips hunk-less blame escalation", async () => {
+  const bigPatch = "@@ -1,1 +1,1 @@\n" + "+x".repeat(3000);
+  const files = Array.from({ length: 6 }, (_, i) => ({ filename: `webapp/src/comp_${i}.tsx`, patch: bigPatch }));
+  const repro = classify({ ...failing, error: "AssertionError: totally unrelated text", tries: { ran: 2, failed: 2 } }, trunkPasses(8), [], DEFAULTS, 5, null, { trunkBranch: "master" });
+  const reproPack = buildPack(repro, files, prCtx, []);
+  assert.equal(reproPack.diff_hunks_of_files_named_in_error.length, 4);
+  for (const h of reproPack.diff_hunks_of_files_named_in_error) assert.ok(h.patch.length <= 2500);
+
+  const repeat = classify(
+    { ...failing, error: "AssertionError: totally unrelated text" },
+    [...trunkPasses(3), { file: failing.file, title: failing.title, retry_count: 0, status: "failed", gh_pr_number: 5, commit_sha: "old1", error_excerpt: "AssertionError: totally unrelated text" }],
+    [], DEFAULTS, 5, null, { trunkBranch: "master", commitSha: "new2" },
+  );
+  const repeatPack = buildPack(repeat, files, prCtx, []);
+  assert.equal(repeatPack.diff_hunks_of_files_named_in_error.length, 4);
+
+  const noHunkF = classify(failing, [...trunkPasses(8), ...crossPR(31)], [], DEFAULTS, 1);
+  const asked: string[] = [];
+  await judge([noHunkF], [buildPack(noHunkF, [], prCtx, [])], async (packs, model) => {
+    asked.push(model);
+    return ok({ cause: "caused_by_pr", confidence: 0.72, cited_evidence: ["error", "test"], explanation: "x" })(packs, model);
+  }, WITH_FABLE, () => {});
+  assert.deepEqual(asked, [DEFAULTS.model], "futile hunk-less blame escalation is skipped");
 });

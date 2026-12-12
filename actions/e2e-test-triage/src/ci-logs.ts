@@ -25,6 +25,10 @@ export const DEAD_CONCLUSIONS = new Set(["failure", "cancelled", "timed_out"]);
 export const WORKER_JOB = /dispatch-run|\bshard\b|\bworker\b|\bmachine-\d+|-\d+$/i;
 export const OWN_RESULT_JOB = /(?:^|\/ )(?:lane-result|report|summary|triage|status)\b/i;
 
+/** Whether a GitHub Actions job actually started running (not skipped and has at least one started step). */
+export const jobStarted = (j: Pick<GhJob, "conclusion" | "steps">): boolean =>
+  j.conclusion !== "skipped" && Boolean(j.steps?.some((s) => Boolean(s.started_at)));
+
 // Log lines start with an ISO timestamp with up to 7 fractional digits; Date.parse reads 3.
 export const STAMP = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,3})\d*)?Z (.*)$/;
 export const toMs = (iso: string | null | undefined): number | null => (iso ? Date.parse(iso) : null);
@@ -40,7 +44,7 @@ const NOISE =
 
 /** Shared infrastructure / runner / external service failure patterns across CI jobs. */
 export const CI_INFRA_RE =
-  /Failed to get ID Token|Egress is over the account limit|Failed to GetCacheEntryDownloadURL|Failed to restore:|HttpError: (?:Server Error|Bad Gateway|Service Unavailable)|\b50[0234]\b.*(?:Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out)|GitHub (?:GET|POST) [^:]+: 5\d\d|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|network (?:error|aborted|timeout)|Could not resolve host|TLS handshake timeout|429 Too Many Requests|rate limit exceeded|The runner has received a shutdown signal|lost communication with the server|hosted runner encountered an error|No space left on device|Unable to download (?:artifact|action)|Failed to download action|could not fetch [0-9a-f]+ from promisor remote|fatal: (?:unable to access|early EOF|the remote end hung up)|RPC failed|Error: Unable to process command .* successfully|The operation was canceled|<!DOCTYPE html|answered with an HTML page/i;
+  /Failed to get ID Token|Egress is over the account limit|Failed to GetCacheEntryDownloadURL|Failed to restore:|HttpError: (?:Server Error|Bad Gateway|Service Unavailable)|\b50[0234]\b.*(?:Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out)|GitHub (?:GET|POST) [^:]+: 5\d\d|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|network (?:error|aborted|timeout)|Could not resolve host|TLS handshake timeout|429 Too Many Requests|rate limit exceeded|The runner has received a shutdown signal|lost communication with the server|hosted runner encountered an error|No space left on device|Unable to download (?:artifact|action)|Failed to download action|could not fetch [0-9a-f]+ from promisor remote|fatal: (?:unable to access|early EOF|the remote end hung up)|RPC failed|Error: Unable to process command .* successfully|The operation was canceled|<!DOCTYPE html|answered with an HTML page|Failed to start .* container|HTTP code 404|manifest unknown|pull access denied|failed: 50[0234](?:\s+null)?/i;
 
 /** Shared build / dependency / test-server failure patterns attributable to the code under test. */
 export const CI_CODE_PATTERNS: [RegExp, string][] = [

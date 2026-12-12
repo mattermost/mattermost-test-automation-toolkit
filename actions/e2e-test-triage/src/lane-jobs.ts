@@ -8,6 +8,7 @@ import {
   fetchJobLog,
   fetchRunJobs,
   filterLaneJobs,
+  jobStarted,
   lastLines,
   OWN_RESULT_JOB,
   stepLines,
@@ -76,7 +77,8 @@ export async function readLaneJobs({ fetchImpl, token, repository, runId, attemp
     const step = failedStepOf(j);
     const job: LaneJob = { id: j.id, name: j.name, short, conclusion, step: step?.name ?? null, tail: "", errors: [], worker };
     const dead = DEAD_CONCLUSIONS.has(conclusion) && !OWN_RESULT_JOB.test(short);
-    if (dead && (!worker || workerLogs++ < MAX_WORKER_LOGS)) {
+    if (dead && jobStarted(j) && (!worker || workerLogs < MAX_WORKER_LOGS)) {
+      if (worker) workerLogs++;
       try {
         const lines = stepLines(await fetchJobLog({ fetchImpl, token, repository, jobId: j.id, timeoutMs: 60_000 }), toMs(step?.started_at), toMs(step?.completed_at));
         job.tail = lastLines(lines.join("\n"), TAIL_LINES);

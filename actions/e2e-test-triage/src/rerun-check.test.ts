@@ -244,3 +244,29 @@ test("classifyDeadJob holds build failures present in errors when trailing warni
   assert.deepEqual([call.verdict, call.short], ["hold", "the build failed"]);
   assert.match(call.reason, /linker command failed/);
 });
+
+test("readDeadJobs skips /logs for never-started jobs", async () => {
+  const logCalls: number[] = [];
+  const fetchImpl = (async (url: string) => {
+    if (url.includes("/jobs?")) {
+      return Response.json({
+        total_count: 2,
+        jobs: [
+          { id: 1, name: "machine-1", status: "completed", conclusion: "cancelled", steps: [] },
+          { id: 2, name: "machine-2", status: "completed", conclusion: "failure", steps: [{ name: "Run tests", conclusion: "failure", started_at: "2026-11-04T12:00:00Z", completed_at: "2026-11-04T12:01:00Z" }] },
+        ],
+      });
+    }
+    const m = /\/jobs\/(\d+)\/logs/.exec(url);
+    if (m) {
+      logCalls.push(Number(m[1]));
+      return new Response("2026-11-04T12:00:30Z ECONNRESET");
+    }
+    throw new Error(`unexpected ${url}`);
+  }) as FetchImpl;
+  const dead = await readDeadJobs({ fetchImpl, token: "t", repository: "o/r", runId: "1", attempt: "1", log: () => {} });
+  assert.equal(dead.length, 2);
+  assert.deepEqual(logCalls, [2]);
+  assert.equal(dead[0].tail, "");
+  assert.match(dead[1].tail, /ECONNRESET/);
+});

@@ -255,3 +255,47 @@ test("a cancelled run is re-run only when a job ran past its time limit and noth
   assert.equal((await run()).rerun, true);
   assert.equal(gh.calls.filter((c) => c.method === "POST").length, 2, "only the timed-out and the failed run were re-run");
 });
+
+test("runIdentity skips /logs for skipped or never-started resolve-pr jobs", async () => {
+  const gh = github([{ name: "e2e-triage-rerun-attempt-1-of-3-e2e-test-detox-ios" }]);
+  const inner = gh.fetchImpl;
+  const logCalls: number[] = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/actions/runs/40301634711/attempts/1")) return Response.json({ conclusion: "failure" });
+    if (url.endsWith("/actions/runs/40301634711"))
+      return Response.json({ id: 40301634711, workflow_id: 7, head_branch: "main", head_sha: "a1", run_number: 10, event: "workflow_dispatch" });
+    if (url.includes("/actions/workflows/7/runs?branch=main"))
+      return Response.json({
+        workflow_runs: [
+          { id: 40301634999, head_branch: "main", head_sha: "b2", run_number: 11, event: "workflow_dispatch" },
+          { id: 40301634711, head_branch: "main", head_sha: "a1", run_number: 10, event: "workflow_dispatch" },
+        ],
+      });
+    if (url.includes("/actions/runs/40301634711/jobs")) {
+      return Response.json({
+        jobs: [
+          { id: 501, name: "resolve-pr", conclusion: "skipped", steps: [] },
+          { id: 502, name: "resolve-pr", conclusion: "success", steps: [{ started_at: "2026-11-04T12:00:00Z" }] },
+        ],
+      });
+    }
+    if (url.includes("/actions/runs/40301634999/jobs")) {
+      return Response.json({
+        jobs: [
+          { id: 601, name: "resolve-pr", conclusion: "cancelled", steps: [{ started_at: null }] },
+          { id: 602, name: "resolve-pr", conclusion: "success", steps: [{ started_at: "2026-11-04T12:01:00Z" }] },
+        ],
+      });
+    }
+    const m = /\/actions\/jobs\/(\d+)\/logs$/.exec(url);
+    if (m) {
+      const id = Number(m[1]);
+      logCalls.push(id);
+      return new Response(id === 502 ? "Resolved PR #100" : "Resolved PR #101");
+    }
+    return inner(url, init);
+  }) as FetchImpl;
+  const result = await requestRerun({ env: env("1"), fetchImpl, log: () => {} });
+  assert.equal(result.rerun, true);
+  assert.deepEqual(logCalls, [502, 602], "skipped and never-started jobs were not fetched for /logs");
+});

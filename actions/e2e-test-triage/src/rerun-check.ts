@@ -1,7 +1,7 @@
 // Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
 // See LICENSE.txt for license information.
 import type { FetchImpl } from "../../shared/src/github.ts";
-import { CI_CODE_PATTERNS, CI_INFRA_RE, DEAD_CONCLUSIONS, errorLines, failedStepOf, fetchJobLog, fetchRunJobs, lastLines, stepLines, toMs } from "./ci-logs.ts";
+import { CI_CODE_PATTERNS, CI_INFRA_RE, DEAD_CONCLUSIONS, errorLines, failedStepOf, fetchJobLog, fetchRunJobs, jobStarted, lastLines, stepLines, toMs } from "./ci-logs.ts";
 import { maxTokensFor, requestModel } from "./judge.ts";
 import { costOf } from "./pricing.ts";
 import type { Ledger, Prices } from "./types.ts";
@@ -81,13 +81,15 @@ export async function readDeadJobs({ fetchImpl, token, repository, runId, attemp
     const step = failedStepOf(j);
     let tail = "";
     let errors: string[] = [];
-    try {
-      const text = await fetchJobLog({ fetchImpl, token, repository, jobId: j.id, timeoutMs: 60_000 });
-      const lines = stepLines(text, toMs(step?.started_at), toMs(step?.completed_at));
-      tail = lastLines(lines.join("\n"), TAIL_LINES);
-      errors = errorLines(lines);
-    } catch (e) {
-      log(`log of ${j.name} unavailable: ${String(e).slice(0, 160)}`);
+    if (jobStarted(j)) {
+      try {
+        const text = await fetchJobLog({ fetchImpl, token, repository, jobId: j.id, timeoutMs: 60_000 });
+        const lines = stepLines(text, toMs(step?.started_at), toMs(step?.completed_at));
+        tail = lastLines(lines.join("\n"), TAIL_LINES);
+        errors = errorLines(lines);
+      } catch (e) {
+        log(`log of ${j.name} unavailable: ${String(e).slice(0, 160)}`);
+      }
     }
     out.push({ id: j.id, name: j.name, conclusion: String(j.conclusion), step: step?.name ?? null, tail, errors });
   }

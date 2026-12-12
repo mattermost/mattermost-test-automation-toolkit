@@ -273,28 +273,38 @@ test("a spec the PR changed that outlasts its worker is the PR's; specs failed i
   assert.deepEqual([v.label, v.fault, v.action], ["caused by PR", "PR", "make team_advanced_rules.spec.ts faster or split it"]);
   // Not the PR's spec: a slow machine, re-run.
   assert.equal(diagnoseLane(facts({ orchestration: o, jobs: workers(30, { 8: timeout }), prFiles: ["server/x.go"] })).label, "machine failure");
-  // Two specs failed in a report that never arrived: named, the PR's when it changed them.
+  // Two specs failed in a report that never arrived: named, the PR's when it changed them and no dead worker hit infra.
   const lost = orch([...passing(400), unit("specs/functional/a.spec.ts", "completed_fail"), unit("specs/functional/b.spec.ts", "completed_fail")]);
-  const named = diagnoseLane(facts({ orchestration: lost, jobs: workers(30, { 2: OIDC }), prFiles: ["e2e-tests/playwright/specs/functional/a.spec.ts"] }));
+  const named = diagnoseLane(facts({ orchestration: lost, jobs: workers(30), prFiles: ["e2e-tests/playwright/specs/functional/a.spec.ts"] }));
   assert.deepEqual([named.label, named.state], ["caused by PR", "failure"]);
   assert.match(named.what, /2 specs failed in a lost report: a\.spec\.ts, b\.spec\.ts/);
+  // When a dead worker hit an infrastructure error (e.g. OIDC or TSIO 504 on upload), do not blame the PR with zero stack trace.
+  const infraLost = diagnoseLane(facts({ orchestration: lost, jobs: workers(30, { 2: OIDC }), prFiles: ["e2e-tests/playwright/specs/functional/a.spec.ts"] }));
+  assert.deepEqual([infraLost.label, infraLost.fault, infraLost.rerun], ["machine failure", "infrastructure", "lane"]);
   // Not the PR's specs: the report was lost in delivery, so the lane is re-run for it (never "needs a look").
-  const unowned = diagnoseLane(facts({ orchestration: lost, jobs: workers(30, { 2: OIDC }), prFiles: ["server/x.go"] }));
+  const unowned = diagnoseLane(facts({ orchestration: lost, jobs: workers(30), prFiles: ["server/x.go"] }));
   assert.deepEqual([unowned.label, unowned.fault, unowned.rerun], ["machine failure", "unknown", "lane"], "the failure's error is in the lost report: not blamed on the machines");
   // Failures the arrived reports hold were judged test by test: they are not judged again here.
   assert.equal(diagnoseLane(facts({ orchestration: lost, jobs: workers(30, { 2: OIDC }), judgedSpecs: ["functional/a.spec.ts", "functional/b.spec.ts"] })).label, "machine failure");
 });
 
-test("a lane red for no reason shown is re-run as a machine failure, or the PR's when it changes the lane's code", () => {
-  // A spec never finished, no job failed, nothing timed out.
+test("a lane red for no reason shown is re-run as a machine failure when no job died, or the PR's when a dead job is unclear and PR touches the lane", () => {
+  // A spec never finished, no job failed, nothing timed out: zero dead jobs -> always machine failure + rerun.
   const o = orch([...passing(400), unit("specs/functional/x.spec.ts", "pending", [])], "timed_out");
   const machine = diagnoseLane(facts({ orchestration: o, jobs: workers(30), prFiles: ["server/x.go"] }));
   assert.deepEqual([machine.label, machine.fault, machine.rerun], ["machine failure", "infrastructure", "lane"]);
   assert.match(machine.what, /1 spec never finished and no job says why/);
-  const mine = diagnoseLane(facts({ orchestration: o, jobs: workers(30), prFiles: ["e2e-tests/playwright/lib/src/server.ts"] }));
-  assert.deepEqual([mine.label, mine.fault, mine.rerun], ["caused by PR", "PR", "none"]);
+  const zeroDeadPrTouches = diagnoseLane(facts({ orchestration: o, jobs: workers(30), prFiles: ["e2e-tests/playwright/lib/src/server.ts"] }));
+  assert.deepEqual([zeroDeadPrTouches.label, zeroDeadPrTouches.fault, zeroDeadPrTouches.rerun], ["machine failure", "infrastructure", "lane"]);
+  // An unclear dead non-worker job falls through Branch 6 to Branch 7 and is blamed on the PR when PR touches the lane.
+  const unclearDead = diagnoseLane(facts({
+    orchestration: o,
+    jobs: [...workers(30), job({ short: "prepare-run", step: "prepare", conclusion: "failure", worker: false, tail: "something odd happened" })],
+    prFiles: ["e2e-tests/playwright/lib/src/server.ts"],
+  }));
+  assert.deepEqual([unclearDead.label, unclearDead.fault, unclearDead.rerun], ["caused by PR", "PR", "none"]);
   // No label is ever "needs investigation" or "out of date".
-  for (const v of [machine, mine]) assert.doesNotMatch(laneDescription(v, false, "master"), /needs investigation|out of date/);
+  for (const v of [machine, zeroDeadPrTouches, unclearDead]) assert.doesNotMatch(laneDescription(v, false, "master"), /needs investigation|out of date/);
 });
 
 test("specs left when the workers hit their deadline are a machine failure, even for a PR that changes the lane's code", () => {
@@ -305,9 +315,9 @@ test("specs left when the workers hit their deadline are a machine failure, even
   const v = diagnoseLane(facts({ orchestration: out([killed("specs/functional/k.spec.ts"), unit("specs/functional/p.spec.ts", "pending", [])]), prFiles: ["e2e-tests/playwright/lib/src/ui/x.ts", "e2e-tests/playwright/specs/functional/s3.spec.ts"] }));
   assert.deepEqual([v.label, v.fault, v.rerun], ["machine failure", "infrastructure", "lane"]);
   assert.match(v.what, /2 specs never finished before the workers' deadline/);
-  // One of the PR's own specs among those left: still the PR's to look at.
+  // Zero dead jobs: never blamed on the PR via prTouchesLane even when one of the unfinished specs was changed.
   const mine = diagnoseLane(facts({ orchestration: out([killed("specs/functional/k.spec.ts")]), prFiles: ["e2e-tests/playwright/specs/functional/k.spec.ts"] }));
-  assert.deepEqual([mine.label, mine.fault, mine.rerun], ["caused by PR", "PR", "none"]);
+  assert.deepEqual([mine.label, mine.fault, mine.rerun], ["machine failure", "infrastructure", "lane"]);
 });
 
 test("a lane the base branch explains turns the run green only with complete results; all specs ran always may", () => {
@@ -501,4 +511,48 @@ test("diagnoseLane surfaces caused by PR linker failure despite code-frame repea
   assert.deepEqual([v.label, v.fault, v.rerun], ["caused by PR", "PR", "none"]);
   assert.match(v.what, /linker command failed|Too many personality routines/);
   assert.doesNotMatch(v.what, /The error message body/);
+});
+
+test("jobCause classifies Docker/Testcontainers pull 404 and TSIO 504 as infra, and npm 127 / command not found as code", () => {
+  assert.equal(jobCause(job({ tail: "Failed to start minio container: HTTP code 404\nminio exited with code 1" })).kind, "infra");
+  assert.equal(jobCause(job({ tail: "Error response from daemon: manifest unknown" })).kind, "infra");
+  assert.equal(jobCause(job({ tail: "pull access denied for mattermost/ee" })).kind, "infra");
+  assert.equal(jobCause(job({ tail: "uploadShard failed: 504 null" })).kind, "infra");
+  // Generic sidecar exit without mattermost/server does not match CODE_RE
+  assert.equal(jobCause(job({ tail: "sidecar-minio exited with code 1" })).kind, "unclear");
+  assert.equal(jobCause(job({ tail: "mattermost-server exited with code 1" })).kind, "code");
+  assert.deepEqual(jobCause(job({ tail: "npm ERR! code 127" })), { kind: "code", short: "the test setup failed", line: "npm ERR! code 127" });
+  assert.deepEqual(jobCause(job({ tail: "sh: 1: playwright: not found" })), { kind: "code", short: "the test setup failed", line: "sh: 1: playwright: not found" });
+});
+
+test("readLaneJobs skips /logs for skipped and never-started jobs without burning workerLogs slots", async () => {
+  const jobs = [
+    ...Array.from({ length: 12 }, (_, i) => ({
+      id: 100 + i,
+      name: `dispatch-run-playwright--chrome-${i + 1}`,
+      status: "completed",
+      conclusion: i < 2 ? "skipped" : "cancelled",
+      steps: i < 2 ? [] : [{ name: "Run tests", conclusion: "cancelled", started_at: null }],
+    })),
+    {
+      id: 200,
+      name: "dispatch-run-playwright--chrome-13",
+      status: "completed",
+      conclusion: "failure",
+      steps: [{ name: "Run tests", conclusion: "failure", started_at: "2026-11-04T12:00:00Z", completed_at: "2026-11-04T12:01:00Z" }],
+    },
+  ];
+  const logCalls: number[] = [];
+  const fetchImpl = (async (url: string) => {
+    if (url.includes("/jobs?")) return Response.json({ total_count: jobs.length, jobs });
+    const m = /\/jobs\/(\d+)\/logs/.exec(url);
+    if (m) {
+      logCalls.push(Number(m[1]));
+      return new Response("2026-11-04T12:00:30Z ##[error]real worker error");
+    }
+    throw new Error(`unexpected ${url}`);
+  }) as FetchImpl;
+  const res = await readLaneJobs({ fetchImpl, token: "t", repository: "o/r", runId: "1", attempt: "1", log: () => {} });
+  assert.deepEqual(logCalls, [200], "only the worker that actually started had its log downloaded");
+  assert.match(res.jobs.find((j) => j.id === 200)?.tail ?? "", /real worker error/);
 });

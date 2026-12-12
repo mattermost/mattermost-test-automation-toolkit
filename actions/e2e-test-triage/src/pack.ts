@@ -1,7 +1,8 @@
 // Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
 // See LICENSE.txt for license information.
 
-import { errorSignature, isProductChange } from "./classify.ts";
+import { BORDERLINE, errorSignature, isProductChange } from "./classify.ts";
+import { DEFAULTS } from "./config.ts";
 import type { ChangeSummary, EvidenceImage, Finding, Pack, PrRef, ThisPRHistory } from "./types.ts";
 
 /** The message and the first few app stack frames, without framework noise. */
@@ -59,6 +60,8 @@ export interface ChangeContext {
   testRoot: string | null;
   /** Repository paths of every failing spec in the run: a spec is e2e harness whatever the test root says. */
   failingSpecs: string[];
+  /** Minimum trunk runs required to treat trunk as clean for reproducible-failure hunk injection. */
+  minTrunkRuns?: number;
 }
 
 const NO_CHANGE_CONTEXT: ChangeContext = { testRoot: null, failingSpecs: [] };
@@ -113,6 +116,20 @@ export function buildPack(finding: Finding, compareFiles: { filename: string; pa
   const ranked = [...compareFiles.entries()].filter(([, f]) => f.patch && (related(f) || (finding.pr_streak && f.filename !== ownPath && isProductChange(f.filename))));
   ranked.sort(([, a], [, b]) => Number(related(b)) - Number(related(a)));
   for (const [index, f] of ranked.slice(0, 8)) hunks.push({ id: `hunk_${index}`, file: f.filename, related: true, patch: patchExcerpt(f.patch ?? "", f.filename === finding.changed_by_pr?.file ? finding.changed_by_pr.line : null) });
+  // When a borderline failure has no matched hunks yet repeats on this PR with the same error, or failed every try
+  // against a clean trunk with no other PR failing it, give the judge up to 4 bounded product hunks so it can cite
+  // a real change instead of guessing without hunks.
+  if (!hunks.length && BORDERLINE.has(finding.class)) {
+    const minTrunk = ctx.minTrunkRuns ?? DEFAULTS.minTrunkRuns;
+    const t = finding.trunk;
+    const repeatSameError = Boolean(finding.this_pr?.fails >= 1 && finding.this_pr?.same_error);
+    const everyTry = Boolean(finding.tries && finding.tries.ran >= 2 && finding.tries.failed === finding.tries.ran);
+    const trunkClean = Boolean(t && t.runs >= minTrunk && (t.lane_runs ?? t.runs) >= minTrunk && t.fails === 0 && t.flaky === 0 && t.latest === "passed");
+    if (repeatSameError || (everyTry && trunkClean && !finding.cross_pr?.prs.length)) {
+      const product = [...compareFiles.entries()].filter(([, f]) => f.patch && f.filename !== ownPath && isProductChange(f.filename));
+      for (const [index, f] of product.slice(0, 4)) hunks.push({ id: `hunk_${index}`, file: f.filename, related: true, patch: patchExcerpt(f.patch ?? "", null, 2500) });
+    }
+  }
   const signature = errorSignature(finding.error);
   const neighbours = others.filter((o) => o.title !== finding.title && (o.file === finding.file || (signature && o.signature === signature)));
   const pack: Pack = {
@@ -147,17 +164,17 @@ export const PATCH_MAX = 4000;
  * A patch cut to PATCH_MAX characters: its start, or, where the line that holds what the test looked for (`focus`) is
  * past that, a window of whole lines around it, so the judge reads the change that matters. A cut is marked.
  */
-export function patchExcerpt(patch: string, focus: string | null = null): string {
-  if (patch.length <= PATCH_MAX) return patch;
+export function patchExcerpt(patch: string, focus: string | null = null, max = PATCH_MAX): string {
+  if (patch.length <= max) return patch;
   const at = focus ? patch.indexOf(focus) : -1;
-  if (at < 0 || at + focus!.length <= PATCH_MAX) return patch.slice(0, PATCH_MAX);
+  if (at < 0 || at + focus!.length <= max) return patch.slice(0, max);
   const marker = "[... earlier lines of this patch left out ...]\n";
-  let start = patch.lastIndexOf("\n", Math.max(0, at - Math.floor(PATCH_MAX / 2))) + 1;
+  let start = patch.lastIndexOf("\n", Math.max(0, at - Math.floor(max / 2))) + 1;
   // Start at the hunk header that holds the line when the excerpt still reaches the line from there: the header gives
   // the line numbers, and the rest of the window shows what follows the change.
   const header = patch.lastIndexOf("\n@@", at);
-  if (header >= 0 && at - header < PATCH_MAX - marker.length - 200) start = header + 1;
-  return marker + patch.slice(start, start + PATCH_MAX - marker.length);
+  if (header >= 0 && at - header < max - marker.length - 200) start = header + 1;
+  return marker + patch.slice(start, start + max - marker.length);
 }
 
 /** What a release branch's run is, for its packs (see releasePack). */

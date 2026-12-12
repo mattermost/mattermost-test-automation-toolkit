@@ -115,8 +115,9 @@ function nearMiss(cls: string, answer: Answer | null | undefined, pack: Pack, cf
     if (answer.confidence < cfg.escalateMin || answer.confidence >= cfg.minConfidence) return false;
     return answer.cause === "app_bug" || decideRelease({ ...answer, confidence: cfg.minConfidence }, pack, cfg).decision === "adjudicator_unblock";
   }
+  const hasPackHunk = [...known].some((id) => id.startsWith("hunk_"));
   const hunk = cited.some((c) => c.startsWith("hunk_"));
-  if (JUDGED.has(cls) && answer.cause === "caused_by_pr" && !hunk) return true;
+  if (JUDGED.has(cls) && answer.cause === "caused_by_pr" && !hunk && hasPackHunk) return true;
   if (answer.confidence < cfg.escalateMin) {
     const richRuntime = Boolean(pack.ci_logs || pack.service_logs || (pack.producer_evidence?.screenshots.length ?? 0) > 0);
     return richRuntime && !exoneratedSet(isTrunkRun).has(cls) && canChange(cls, pack, isTrunkRun, cfg.infraClears);

@@ -670,3 +670,68 @@ export async function markBrokeBy({ findings, api, id, log = () => {} }: { findi
     if (w?.total) f.broke_by = w;
   }
 }
+
+const MAX_STACKED_PR_LOOKUPS = 5;
+
+/**
+ * Finds other PR numbers in history that are stacked on this PR (child PRs with base.ref === prHead)
+ * or share its non-trunk base branch (sibling PRs or the parent PR itself), so they cannot clear this PR
+ * as independent cross-PR failures. Bounded to at most 5 GitHub PR lookups, cached per PR number.
+ */
+export async function findStackedPRs({
+  history,
+  api,
+  repository,
+  prNumber,
+  prHead = null,
+  prBase = null,
+  trunkBranch = null,
+  commitSha = null,
+  log = () => {},
+}: {
+  history: Map<string, Observation[]>;
+  api: GhApi;
+  repository: string;
+  prNumber: number;
+  prHead?: string | null;
+  prBase?: string | null;
+  trunkBranch?: string | null;
+  commitSha?: string | null;
+  log?: (message: string) => void;
+}): Promise<Set<number>> {
+  const excluded = new Set<number>();
+  const nonTrunkBase = prBase && prBase !== trunkBranch ? prBase : null;
+  if (!prHead && !nonTrunkBase) return excluded;
+  const candidates = new Set<number>();
+  for (const rows of history.values()) {
+    for (const o of rows) {
+      if (!FAILED_STATUSES.has(o.status)) continue;
+      const pr = o.gh_pr_number == null || o.gh_pr_number === "" ? null : Number(o.gh_pr_number);
+      if (pr == null || !Number.isFinite(pr) || pr === prNumber) continue;
+      if (commitSha && o.commit_sha && o.commit_sha === commitSha) continue;
+      if (prHead && o.branch && o.branch === prHead) continue;
+      if (nonTrunkBase && o.branch && o.branch === nonTrunkBase) continue;
+      candidates.add(pr);
+    }
+  }
+  if (!candidates.size || candidates.size > MAX_STACKED_PR_LOOKUPS) return excluded;
+  const cache = new Map<number, { base?: { ref?: string | null } | null; head?: { ref?: string | null } | null } | null>();
+  for (const otherPr of candidates) {
+    let info = cache.get(otherPr);
+    if (info === undefined) {
+      try {
+        info = ((await api("GET", `/repos/${repository}/pulls/${otherPr}`)) as { base?: { ref?: string | null } | null; head?: { ref?: string | null } | null } | null) ?? null;
+      } catch (e) {
+        log(`stacked PR lookup for #${otherPr} unavailable: ${String(e).slice(0, 120)}`);
+        info = null;
+      }
+      cache.set(otherPr, info);
+    }
+    const otherBase = info?.base?.ref ?? null;
+    const otherHead = info?.head?.ref ?? null;
+    if ((prHead && otherBase === prHead) || (nonTrunkBase && (otherBase === nonTrunkBase || otherHead === nonTrunkBase))) {
+      excluded.add(otherPr);
+    }
+  }
+  return excluded;
+}

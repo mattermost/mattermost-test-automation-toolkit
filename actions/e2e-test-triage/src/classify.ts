@@ -107,6 +107,12 @@ export interface ClassifyOptions {
    * that holds what the test looked for (see changeTouchesFailure, prStreak).
    */
   patches?: ChangedFile[] | null;
+  /** The PR's base branch (e.g. a stacked parent PR's branch). */
+  prBase?: string | null;
+  /** The PR's head branch. */
+  prHead?: string | null;
+  /** Other PR numbers known to be stacked/sibling PRs (excluded from cross_pr). */
+  excludedPRs?: ReadonlySet<number> | null;
 }
 
 // A selector's class, id or test id that names one element: it has "_" or "-" or an inner capital (no-results__title,
@@ -225,7 +231,7 @@ export function classify(
   lane: string | null = null,
   opts: ClassifyOptions = {},
 ): Finding {
-  const { isTrunkRun = false, groupId = null, trunkBranch = null, commitSha = null, patches = null } = opts;
+  const { isTrunkRun = false, groupId = null, trunkBranch = null, commitSha = null, patches = null, prBase = null, prHead = null, excludedPRs = null } = opts;
   const own = new Set(changedFiles);
   // A run is never part of its own history.
   const seen = groupId == null ? observations : observations.filter((o) => o.group_id !== groupId);
@@ -237,7 +243,15 @@ export function classify(
   const currentPR = prNumber == null ? null : Number(prNumber);
   // No PR number is not enough to be trunk: a pushed branch has none either.
   const trunk = inLane.filter((o) => prOf(o) == null && (trunkBranch == null || o.branch === trunkBranch));
-  const others = inLane.filter((o) => prOf(o) != null && prOf(o) !== currentPR);
+  const others = inLane.filter((o) => {
+    const pr = prOf(o);
+    if (pr == null || pr === currentPR) return false;
+    if (excludedPRs?.has(pr)) return false;
+    if (commitSha && o.commit_sha && o.commit_sha === commitSha) return false;
+    if (prHead && o.branch && o.branch === prHead) return false;
+    if (prBase && prBase !== trunkBranch && o.branch && o.branch === prBase) return false;
+    return true;
+  });
   // This PR's own earlier runs: a test that passed on an earlier commit of the PR,
   // with nothing related changed since, did not break because of the PR.
   const mine = currentPR == null ? [] : inLane.filter((o) => prOf(o) === currentPR);
@@ -300,6 +314,7 @@ export function classify(
       fails: mine.filter((o) => FAILED_STATUSES.has(o.status)).length,
       last_pass: minePassed[0] ? { commit_sha: minePassed[0].commit_sha ?? null, created_at: minePassed[0].created_at ?? null } : null,
       latest: mine[0]?.status ?? "",
+      ...(mine.some((o) => FAILED_STATUSES.has(o.status) && sameFirstLine(maskIds(o.error_excerpt), maskIds(test.error))) ? { same_error: true } : {}),
     },
   };
   const out = (cls: string, reason: string, blocking: boolean): Finding => ({ ...test, class: cls, reason, blocking, ...stats });
@@ -327,15 +342,15 @@ export function classify(
   // Not an environment error: one that recurs on the PR's commits (a test-server outage across two pushes) is still
   // the environment's, decided by the INFRA_ERROR rule below. A PR that breaks its own server fails the lane's setup on
   // every worker, which the lane verdict names as the PR's.
-  if (!isTrunkRun && currentPR != null && !test.identity_unresolved && !failedPRs.length && !isInfraError(test.error)) {
+  if (!isTrunkRun && currentPR != null && !test.identity_unresolved && failedPRs.length < cfg.crossPRMinPRs && !isInfraError(test.error)) {
     const earlier = new Set<string>();
     for (const o of mine) {
-      if (!FAILED_STATUSES.has(o.status) || !sameFirstLine(o.error_excerpt, test.error)) break;
+      if (!FAILED_STATUSES.has(o.status) || !sameFirstLine(maskIds(o.error_excerpt), maskIds(test.error))) break;
       if (o.commit_sha && o.commit_sha !== commitSha) earlier.add(o.commit_sha);
     }
     const streak = earlier.size + 1;
     // A trunk run that failed this way counts, whether or not a retry then passed it (a flaky pass is the same failure).
-    const trunkFailedSame = trunk.some((o) => (FAILED_STATUSES.has(o.status) || o.status === "flaky") && sameFirstLine(o.error_excerpt, test.error));
+    const trunkFailedSame = trunk.some((o) => (FAILED_STATUSES.has(o.status) || o.status === "flaky") && sameFirstLine(maskIds(o.error_excerpt), maskIds(test.error)));
     // "Never on trunk" needs enough trunk runs known to be this lane's: a row naming no lane is not one (as in settlePR).
     if (streak >= 2 && trunk.length >= cfg.minTrunkRuns && laneRuns >= cfg.minTrunkRuns && latestTrunk?.status === "passed" && !trunkFailedSame) {
       return prStreak(out("REGRESSION", "", true), streak, trunkBranch || "the default branch", changeTouchesFailure(test, patches));
