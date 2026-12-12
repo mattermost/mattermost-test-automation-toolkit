@@ -343,6 +343,14 @@ function membersOf(
 
   const seen = new Map<string, string>();
   for (const m of members) {
+    // a member named `then` would make every instance of the generated class awaitable as a promise
+    if (m.kind !== "container" && m.member === "then") {
+      error(
+        name,
+        `${name}'s ${labelOf(m)} would be generated as "then", which would make the class awaitable.`,
+        "Rename the testid word.",
+      );
+    }
     const label = labelOf(m);
     const names = "list" in m ? [m.member, m.list] : [m.member];
     for (const n of names) {
