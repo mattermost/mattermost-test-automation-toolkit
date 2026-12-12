@@ -27,6 +27,8 @@ mattermost-test-automation-toolkit/
 4. Composite action [`actions/e2e-test-watch`](actions/e2e-test-watch): after a trunk E2E run, outputs a fix request for each repeating failure; the caller sends them to its agent (for example a Cursor automation) and records them with `e2e-test-watch/record`. Documentation: [E2E test watch](actions/e2e-test-watch/README.md).
 5. Composite actions [`actions/e2e-test-stack`](actions/e2e-test-stack): remote Mattermost test servers for a repository's CI from the e2e-test-stack control plane; currently `create`, which creates a batch of servers and uploads its sealed create response, `open`, which opens one server's credentials in a job that tests against it, `destroy`, which destroys every attempt's batch of a run, and `logs`, which uploads the logs of the servers still up. Documentation: [E2E test stack](actions/e2e-test-stack/README.md).
 
+6. Package [`packages/test-surface`](packages/test-surface): the test-surface scanner, generator, test id grammar and lint rules, released as `@mattermost/test-surface`. Documentation: [test-surface](packages/test-surface/README.md). Releases are made by pushing a `test-surface-vX.Y.Z` tag.
+
 ## Development
 
 `npm install` installs every action's dependencies and a pre-commit hook that runs, for each action that defines
