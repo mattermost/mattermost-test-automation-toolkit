@@ -556,3 +556,23 @@ test("readLaneJobs skips /logs for skipped and never-started jobs without burnin
   assert.deepEqual(logCalls, [200], "only the worker that actually started had its log downloaded");
   assert.match(res.jobs.find((j) => j.id === 200)?.tail ?? "", /real worker error/);
 });
+
+test("P1.2: diagnoseLane allows all specs ran when every failed orchestration spec is judged and cleared with 0 blocking, and still fails closed otherwise", () => {
+  const o = orch([...passing(399), unit("specs/functional/a.spec.ts", "completed_fail")]);
+  // All failed specs judged and cleared (testsBlock === false) -> all specs ran
+  const green = diagnoseLane(facts({ orchestration: o, jobs: workers(30, { 2: OIDC }), judgedSpecs: ["functional/a.spec.ts"], testsBlock: false }));
+  assert.deepEqual([green.label, green.state, green.rerun], ["all specs ran", "success", "none"]);
+  // If testsBlock is true -> fails closed (not all specs ran)
+  const blocked = diagnoseLane(facts({ orchestration: o, jobs: workers(30, { 2: OIDC }), judgedSpecs: ["functional/a.spec.ts"], testsBlock: true }));
+  assert.notEqual(blocked.label, "all specs ran");
+  assert.equal(blocked.state, "failure");
+  // If any failed spec is NOT in judgedSpecs -> fails closed
+  const unjudged = diagnoseLane(facts({ orchestration: o, jobs: workers(30, { 2: OIDC }), judgedSpecs: [], testsBlock: false }));
+  assert.notEqual(unjudged.label, "all specs ran");
+  assert.equal(unjudged.state, "failure");
+  // If any spec is unfinished -> fails closed
+  const unfinished = orch([...passing(398), unit("specs/functional/a.spec.ts", "completed_fail"), unit("specs/functional/b.spec.ts", "pending", [])]);
+  const notDone = diagnoseLane(facts({ orchestration: unfinished, jobs: workers(30, { 2: OIDC }), judgedSpecs: ["functional/a.spec.ts"], testsBlock: false }));
+  assert.notEqual(notDone.label, "all specs ran");
+  assert.equal(notDone.state, "failure");
+});

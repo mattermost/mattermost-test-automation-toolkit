@@ -125,3 +125,25 @@ test("a success returns the body, and 204 returns null", async () => {
   assert.deepEqual(await gh(scripted(201).fetchImpl, "t")("POST", STATUS, {}), { step: 201 });
   assert.equal(await gh(scripted(204).fetchImpl, "t")("POST", "/repos/o/r/actions/runs/1/rerun-failed-jobs"), null);
 });
+
+test("a 403 secondary rate limit is retried with bounded Retry-After, while a permission 403 fails immediately", async () => {
+  const secondary = new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit" }), { status: 403, headers: { "retry-after": "2" } });
+  const waits: number[] = [];
+  const { calls, fetchImpl } = scripted(secondary, 200);
+  assert.deepEqual(await gh(fetchImpl, "t", async (ms) => void waits.push(ms))("GET", "/repos/o/r/pulls/5"), { step: 200 });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(waits, [2000], "respects reasonable Retry-After (<= 10s)");
+
+  // Unreasonably large Retry-After falls back to bounded exponential backoff
+  const huge = new Response("secondary rate limit", { status: 403, headers: { "retry-after": "120" } });
+  const waits2: number[] = [];
+  const s2 = scripted(huge, 200);
+  assert.deepEqual(await gh(s2.fetchImpl, "t", async (ms) => void waits2.push(ms))("GET", "/repos/o/r/pulls/5"), { step: 200 });
+  assert.deepEqual(waits2, [RETRY_DELAYS_MS[0]]);
+
+  // Normal permission 403 is never retried
+  const forbidden = new Response(JSON.stringify({ message: "Resource not accessible by integration" }), { status: 403 });
+  const s3 = scripted(forbidden, 200);
+  await assert.rejects(gh(s3.fetchImpl, "t", async () => {})("GET", "/repos/o/r/pulls/5"), /: 403/);
+  assert.equal(s3.calls.length, 1);
+});

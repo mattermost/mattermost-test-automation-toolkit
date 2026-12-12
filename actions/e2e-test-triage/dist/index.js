@@ -8,7 +8,18 @@ var import_node_path = require("path");
 var sleep = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
 var STATUS_POST = /^\/repos\/[^/]+\/[^/]+\/statuses\/[^/?]+$/;
 var RETRY_DELAYS_MS = Object.freeze([1e3, 3e3]);
+var MAX_RETRY_AFTER_MS = 1e4;
+var SECONDARY_RATE_LIMIT_RE = /secondary rate limit|rate limit exceeded|abuse detection/i;
 var retryable = (status) => status >= 500 || status === 429;
+var isSecondaryRateLimit = (res, text) => res.status === 403 && (res.headers.has("retry-after") || res.headers.get("x-ratelimit-remaining") === "0" || SECONDARY_RATE_LIMIT_RE.test(text));
+var retryDelayMs = (res, fallbackMs) => {
+  const header = res.headers.get("retry-after")?.trim();
+  if (header && /^\d+$/.test(header)) {
+    const ms = Number(header) * 1e3;
+    if (ms > 0 && ms <= MAX_RETRY_AFTER_MS) return ms;
+  }
+  return fallbackMs;
+};
 var networkError = (e) => e instanceof TypeError && (e.message === "fetch failed" || e.message === "terminated") || e instanceof DOMException && (e.name === "TimeoutError" || e.name === "AbortError");
 function gh(fetchImpl, token, wait = sleep) {
   return async (method, path, body) => {
@@ -33,8 +44,8 @@ function gh(fetchImpl, token, wait = sleep) {
       }
       if (res.ok) return res.status === 204 ? null : isStatusPost ? res.json().catch(() => null) : await res.json();
       const text = (await res.text().catch(() => "")).slice(0, 200);
-      if (retryable(res.status) && attempt < delays.length) {
-        await wait(delays[attempt]);
+      if ((retryable(res.status) || isSecondaryRateLimit(res, text)) && attempt < delays.length) {
+        await wait(retryDelayMs(res, delays[attempt]));
         continue;
       }
       throw new Error(`GitHub ${method} ${path}: ${res.status} ${text}`);
@@ -4903,10 +4914,14 @@ function diagnoseLane(facts) {
   const rerunKind = o ? "lane" : "failed-jobs";
   const hidden = deadWorkers.filter((c) => !(c.job.step && RUN_STEP.test(c.job.step)) && TESTS_FAILED.test([c.job.tail, ...c.job.errors].join("\n")));
   const unseen = hidden.filter((c) => !SETUP_STEP2.test(c.job.step ?? ""));
-  if (allPassed(o) && !unseen.length) {
+  const unjudgedFailed = (o?.failed ?? []).filter((u) => !sameSpec(u.spec, facts.judgedSpecs ?? []));
+  const allRanAccounted = Boolean(
+    o && o.units.length > 0 && o.units.length === o.totalUnits && !o.unfinished.length && o.tests.passed + o.tests.flaky > 0 && (allPassed(o) || o.failed.length > 0 && !unjudgedFailed.length && facts.testsBlock === false)
+  );
+  if (allRanAccounted && !unseen.length) {
     const slow = o.units.filter((u) => u.attempts.some((a) => a.expired) && longestRun(u) > 0).sort((a, b) => longestRun(b) - longestRun(a));
     const lost = deadWorkers.length;
-    const ev = [`TSIO orchestration ${o.status}: ${o.units.length} of ${o.totalUnits} specs ran, ${o.tests.total} tests, 0 failed`, ...evidence];
+    const ev = [`TSIO orchestration ${o.status}: ${o.units.length} of ${o.totalUnits} specs ran, ${o.tests.total} tests, ${o.tests.failed} failed${o.failed.length ? " (all judged and cleared)" : ""}`, ...evidence];
     for (const u of slow.slice(0, 2)) ev.push(`${u.spec} ran ${Math.round(longestRun(u) / 6e4)} min, past its lease: split it or it can outlast a worker`);
     const inSetup = deadWorkers.filter((c) => SETUP_STEP2.test(c.job.step ?? ""));
     const what = inSetup.length ? `${plural(inSetup.length, "worker")} failed ${inSetup[0].job.step} (${quote(inSetup[0].cause.line)}) and ran no spec; the other workers ran every spec` : lost ? `${plural(lost, "worker")} lost after the other workers ran every spec` : "a job outside the tests failed after every spec ran";
@@ -5042,7 +5057,7 @@ async function readLaneJobs({ fetchImpl, token, repository, runId, attempt, runn
 function lanePathsOf(testRoot, supportPaths) {
   return [testRoot, ...supportPaths].filter((p) => Boolean(p && p !== "."));
 }
-async function judgeLane({ env, fetchImpl, api, tsio, id, context, base, trunkRun, prFiles, lanePaths, judgedSpecs, noResults = false, reportAttempt = null, log }) {
+async function judgeLane({ env, fetchImpl, api, tsio, id, context, base, trunkRun, prFiles, lanePaths, judgedSpecs, testsBlock, noResults = false, reportAttempt = null, log }) {
   let orchestration = null;
   let orchestrationError = null;
   const orchId = reportAttempt != null ? { ...id, gh_run_attempt: String(reportAttempt) } : id;
@@ -5076,7 +5091,7 @@ async function judgeLane({ env, fetchImpl, api, tsio, id, context, base, trunkRu
   }
   let baseline = null;
   if ((orchestration || noResults) && !allPassed(orchestration) && base) baseline = await readBaseline({ api, fetchImpl, tsio, id, context, base, trunkRun, log, historyLane: env.HISTORY_LANE || null });
-  const verdict = diagnoseLane({ trunkRun, orchestration, orchestrationError, jobs: jobs?.jobs ?? null, jobsError, prFiles, baseline, lanePaths, staleRerun, judgedSpecs });
+  const verdict = diagnoseLane({ trunkRun, orchestration, orchestrationError, jobs: jobs?.jobs ?? null, jobsError, prFiles, baseline, lanePaths, staleRerun, judgedSpecs, testsBlock });
   const startName = env.LANE_START_JOB || "prepare-run";
   const startJobId = (jobs?.allJobs ?? jobs?.jobs)?.find((j) => j.short === startName)?.id ?? null;
   return { verdict, orchestration, jobs, baseline, startJobId };
@@ -5438,9 +5453,11 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = /*
     seen.result = result;
     const flagged = activeFlag(result.infra, result.findings);
     let lane = null;
+    let lateReportsClean = false;
     if ((outsideTests || flagged) && context) {
       if (!diff.ok && prNumber) diff = await fetchChangedFiles(api, id, prNumber, log);
       const laneBase = isTrunkRun ? id.branch ?? null : prBase;
+      const testsBlock = result.findings.some((f) => f.blocking);
       const judged = await judgeLane({
         env,
         fetchImpl,
@@ -5453,15 +5470,21 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = /*
         prFiles: diff.ok ? diff.files.map((f) => f.filename) : null,
         lanePaths: lanePathsOf(testRoot, cfg.supportPaths),
         judgedSpecs: run2.failing.map((t) => t.file),
+        testsBlock,
         noResults: Boolean(laneOnly),
         reportAttempt: run2.attempt ?? null,
         log
       });
       const mass = ["broken on main", "fixed on main", "caused by PR"].includes(judged.verdict.label);
-      const testsBlock = result.findings.some((f) => f.blocking);
       const grounded = Boolean(judged.orchestration) || Boolean(laneOnly);
       if (grounded && (outsideTests ? !testsBlock || flagged && mass : mass)) lane = judged;
-      if (lane) {
+      const noDeadJobs = Boolean(
+        judged.jobs && judged.jobs.jobs.length > 0 && !judged.jobs.jobs.some((j) => DEAD_CONCLUSIONS.has(j.conclusion) && !OWN_RESULT_JOB.test(j.short))
+      );
+      if (!lane && !judged.orchestration && !run2.failing.length && !run2.missing && redWhy === "outside" && noDeadJobs) {
+        lateReportsClean = true;
+      }
+      if (lane || lateReportsClean) {
         decides = true;
         if (enforce && !announce) {
           announce = true;
@@ -5470,7 +5493,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = /*
           }
         }
       }
-      log(`e2e-test-triage: lane ${lane ? "verdict" : "read (tests decide)"}: ${judged.verdict.label} (${judged.verdict.fault}): ${judged.verdict.what}`);
+      log(`e2e-test-triage: lane ${lane ? "verdict" : lateReportsClean ? "late reports clean" : "read (tests decide)"}: ${judged.verdict.label} (${judged.verdict.fault}): ${judged.verdict.what}`);
     }
     const attempt = sameRun ? Math.max(Number(id.gh_run_attempt) || 1, Number(env.GITHUB_RUN_ATTEMPT) || 1) : Number(id.gh_run_attempt) || 1;
     const onlyNoResults = (result.unnamed || result.missing || result.findings.some((f) => f.class === "NOT_RUN")) && !result.findings.some((f) => f.blocking && f.class !== "NOT_RUN");
@@ -5508,7 +5531,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = /*
     }
     if (lane && laneTurnsGreen(lane.verdict, outsideTests) && !result.findings.some((f) => f.blocking)) result.verdict = "SUCCESS";
     else if (lane) result.verdict = "FAILURE";
-    if (decides && result.verdict === "SUCCESS" && lane?.verdict.label !== "all specs ran" && context && (outsideTests || run2.failing.length > 0 && await redOutsideTests(api, id, context, log)))
+    if (decides && result.verdict === "SUCCESS" && lane?.verdict.label !== "all specs ran" && !lateReportsClean && context && (outsideTests || run2.failing.length > 0 && await redOutsideTests(api, id, context, log)))
       result.verdict = "FAILURE";
     if (enforce && lane && lane.verdict.state === "success" && result.verdict !== "SUCCESS") lane = { ...lane, verdict: { ...lane.verdict, state: "failure" } };
     const laneSection = lane ? renderLane({ verdict: lane.verdict, rerunning: Boolean(rerun), lane: env.LANE || id.name, runURL, base: lane.baseline?.base ?? prBase ?? trunkBranch ?? null }) : "";

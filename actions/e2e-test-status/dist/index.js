@@ -7,7 +7,18 @@ var import_node_fs = require("fs");
 var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 var STATUS_POST = /^\/repos\/[^/]+\/[^/]+\/statuses\/[^/?]+$/;
 var RETRY_DELAYS_MS = Object.freeze([1e3, 3e3]);
+var MAX_RETRY_AFTER_MS = 1e4;
+var SECONDARY_RATE_LIMIT_RE = /secondary rate limit|rate limit exceeded|abuse detection/i;
 var retryable = (status) => status >= 500 || status === 429;
+var isSecondaryRateLimit = (res, text) => res.status === 403 && (res.headers.has("retry-after") || res.headers.get("x-ratelimit-remaining") === "0" || SECONDARY_RATE_LIMIT_RE.test(text));
+var retryDelayMs = (res, fallbackMs) => {
+  const header = res.headers.get("retry-after")?.trim();
+  if (header && /^\d+$/.test(header)) {
+    const ms = Number(header) * 1e3;
+    if (ms > 0 && ms <= MAX_RETRY_AFTER_MS) return ms;
+  }
+  return fallbackMs;
+};
 var networkError = (e) => e instanceof TypeError && (e.message === "fetch failed" || e.message === "terminated") || e instanceof DOMException && (e.name === "TimeoutError" || e.name === "AbortError");
 function gh(fetchImpl, token, wait = sleep) {
   return async (method, path, body) => {
@@ -32,8 +43,8 @@ function gh(fetchImpl, token, wait = sleep) {
       }
       if (res.ok) return res.status === 204 ? null : isStatusPost ? res.json().catch(() => null) : await res.json();
       const text = (await res.text().catch(() => "")).slice(0, 200);
-      if (retryable(res.status) && attempt < delays.length) {
-        await wait(delays[attempt]);
+      if ((retryable(res.status) || isSecondaryRateLimit(res, text)) && attempt < delays.length) {
+        await wait(retryDelayMs(res, delays[attempt]));
         continue;
       }
       throw new Error(`GitHub ${method} ${path}: ${res.status} ${text}`);

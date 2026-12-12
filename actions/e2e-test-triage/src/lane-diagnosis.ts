@@ -58,6 +58,8 @@ export interface LaneFacts {
   staleRerun: boolean;
   /** Spec files whose failures the arrived reports hold, which triage already judged test by test. */
   judgedSpecs?: string[];
+  /** Whether any test failure from the arrived reports still blocks the run. */
+  testsBlock?: boolean;
 }
 
 // What only the code under test (or the base branch it carries) can break before a spec runs.
@@ -187,15 +189,25 @@ export function diagnoseLane(facts: LaneFacts): LaneVerdict {
   if (dead.length > 6) evidence.push(`… and ${plural(dead.length - 6, "more dead job")}`);
   const rerunKind: RerunKind = o ? "lane" : "failed-jobs";
 
-  // 1. Every spec ran and passed: only a worker, its report or a job after the tests was lost. Not where a worker's log
-  // shows tests that failed in a step outside dispatch (an upgrade harness): the orchestration never sees those. A
-  // worker's setup step is not such a step (see SETUP_STEP): a worker that failed it ran no spec.
+  // 1. Every spec ran and passed (or every failed spec in orchestration was already judged and cleared with 0 blocking):
+  // only a worker, its report or a job after the tests was lost. Not where a worker's log shows tests that failed in a
+  // step outside dispatch (an upgrade harness): the orchestration never sees those. A worker's setup step is not such a
+  // step (see SETUP_STEP): a worker that failed it ran no spec.
   const hidden = deadWorkers.filter((c) => !(c.job.step && RUN_STEP.test(c.job.step)) && TESTS_FAILED.test([c.job.tail, ...c.job.errors].join("\n")));
   const unseen = hidden.filter((c) => !SETUP_STEP.test(c.job.step ?? ""));
-  if (allPassed(o) && !unseen.length) {
+  const unjudgedFailed = (o?.failed ?? []).filter((u) => !sameSpec(u.spec, facts.judgedSpecs ?? []));
+  const allRanAccounted = Boolean(
+    o &&
+    o.units.length > 0 &&
+    o.units.length === o.totalUnits &&
+    !o.unfinished.length &&
+    o.tests.passed + o.tests.flaky > 0 &&
+    (allPassed(o) || (o.failed.length > 0 && !unjudgedFailed.length && facts.testsBlock === false)),
+  );
+  if (allRanAccounted && !unseen.length) {
     const slow = o!.units.filter((u) => u.attempts.some((a) => a.expired) && longestRun(u) > 0).sort((a, b) => longestRun(b) - longestRun(a));
     const lost = deadWorkers.length;
-    const ev = [`TSIO orchestration ${o!.status}: ${o!.units.length} of ${o!.totalUnits} specs ran, ${o!.tests.total} tests, 0 failed`, ...evidence];
+    const ev = [`TSIO orchestration ${o!.status}: ${o!.units.length} of ${o!.totalUnits} specs ran, ${o!.tests.total} tests, ${o!.tests.failed} failed${o!.failed.length ? " (all judged and cleared)" : ""}`, ...evidence];
     for (const u of slow.slice(0, 2)) ev.push(`${u.spec} ran ${Math.round(longestRun(u) / 60000)} min, past its lease: split it or it can outlast a worker`);
     // Workers whose setup failed are named with what failed there (an outside service, as a rule), not just "lost".
     const inSetup = deadWorkers.filter((c) => SETUP_STEP.test(c.job.step ?? ""));

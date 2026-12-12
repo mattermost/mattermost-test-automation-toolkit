@@ -6574,3 +6574,51 @@ test("P0.3: buildPack injects up to 4 bounded product hunks on repeat/reproducib
   }, WITH_FABLE, () => {});
   assert.deepEqual(asked, [DEFAULTS.model], "futile hunk-less blame escalation is skipped");
 });
+
+test("P1.1: lane status stuck on REPORTS_INCOMPLETE publishes success once all reports arrive with 0 failures and 0 dead jobs, while still rejecting superseded runs", async () => {
+  await inTmp(async (dir) => {
+    const statuses: StatusBody[] = [];
+    const output = join(dir, "out.txt");
+    const result = await triage({
+      env: { ...env, MODE: "enforce", ANTHROPIC_API_KEY: "", GITHUB_OUTPUT: output },
+      fetchImpl: fakeFetch([
+        ...runRoutes([spec("t1", "passed"), spec("t2", "passed")]),
+        ["/pulls/5", () => Response.json({ title: "t", base: { ref: "master" }, labels: [] })],
+        ["/orchestration/status", () => new Response("not found", { status: 404 })],
+        ["/actions/runs/12/attempts/1/jobs", () => Response.json({ total_count: 2, jobs: [
+          { id: 1, name: "playwright-full / prepare-run", status: "completed", conclusion: "success", steps: [] },
+          { id: 2, name: "playwright-full / worker-1", status: "completed", conclusion: "success", steps: [] },
+        ] })],
+        ["/commits/abc/statuses", () => Response.json([{ context: "e2e-test/playwright", state: "failure", description: "E2E reports unavailable or incomplete; triage is checking why", target_url: "https://github.com/o/r/actions/runs/12" }])],
+        statusSink(statuses),
+      ]),
+      log: () => {},
+    });
+    assert.equal(result.verdict, "SUCCESS");
+    const lanePost = statuses.find((s) => s.context === "e2e-test/playwright");
+    assert.equal(lanePost?.state, "success");
+    assert.match(readFileSync(output, "utf8"), /^published=true$/m);
+  });
+
+  // Superseded run must still be rejected by mayPublish()
+  await inTmp(async (dir) => {
+    const statuses: StatusBody[] = [];
+    const output = join(dir, "out.txt");
+    await triage({
+      env: { ...env, MODE: "enforce", ANTHROPIC_API_KEY: "", GITHUB_OUTPUT: output },
+      fetchImpl: fakeFetch([
+        ...runRoutes([spec("t1", "passed")]),
+        ["/pulls/5", () => Response.json({ title: "t", base: { ref: "master" }, labels: [] })],
+        ["/orchestration/status", () => new Response("not found", { status: 404 })],
+        ["/actions/runs/12/attempts/1/jobs", () => Response.json({ total_count: 1, jobs: [
+          { id: 1, name: "playwright-full / worker-1", status: "completed", conclusion: "success", steps: [] },
+        ] })],
+        ["/commits/abc/statuses", () => Response.json([{ context: "e2e-test/playwright", state: "failure", description: "E2E reports unavailable or incomplete; triage is checking why", target_url: "https://github.com/o/r/actions/runs/99" }])],
+        statusSink(statuses),
+      ]),
+      log: () => {},
+    });
+    assert.equal(statuses.filter((s) => s.context === "e2e-test/playwright").length, 0);
+    assert.match(readFileSync(output, "utf8"), /^published=false$/m);
+  });
+});

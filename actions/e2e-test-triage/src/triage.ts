@@ -10,7 +10,7 @@ import { compositeIdentityFrom, fetchRun, missingArrived, NoResultsError, Supers
 import type { CompositeIdentity, RunResult, Wait } from "../../shared/src/tsio.ts";
 import { isShardPlaceholder, isSpecNotRun, isSpecStopped } from "./classify.ts";
 import { skimRunArtifacts } from "./artifacts.ts";
-import { skimCiLogsForFindings } from "./ci-logs.ts";
+import { DEAD_CONCLUSIONS, OWN_RESULT_JOB, skimCiLogsForFindings } from "./ci-logs.ts";
 import { configFrom, DEFAULTS, historyLane, PR_SPEND_KEY } from "./config.ts";
 import { evidenceFor, loadEvidence, mergeEvidence } from "./evidence.ts";
 import { dropStormRuns, fetchChangedFiles, fetchHistory, fetchSpecRuns, findStackedPRs, markBrokeBy, markFixedOnTrunk, markOutOfDate, trunkRunsOn } from "./history.ts";
@@ -506,21 +506,33 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
     // and replaces a flag (a mass failure is the base branch's or the PR's, not "many failures").
     const flagged = activeFlag(result.infra, result.findings);
     let lane: JudgedLane | null = null;
+    let lateReportsClean = false;
     if ((outsideTests || flagged) && context) {
       if (!diff.ok && prNumber) diff = await fetchChangedFiles(api, id, prNumber, log);
       const laneBase = isTrunkRun ? id.branch ?? null : prBase;
+      const testsBlock = result.findings.some((f) => f.blocking);
       const judged = await judgeLane({
         env, fetchImpl, api, tsio: base, id, context, base: laneBase, trunkRun: isTrunkRun,
         prFiles: diff.ok ? diff.files.map((f) => f.filename) : null, lanePaths: lanePathsOf(testRoot, cfg.supportPaths),
-        judgedSpecs: run.failing.map((t) => t.file), noResults: Boolean(laneOnly), reportAttempt: run.attempt ?? null, log,
+        judgedSpecs: run.failing.map((t) => t.file), testsBlock, noResults: Boolean(laneOnly), reportAttempt: run.attempt ?? null, log,
       });
       const mass = ["broken on main", "fixed on main", "caused by PR"].includes(judged.verdict.label);
-      const testsBlock = result.findings.some((f) => f.blocking);
       // A lane without an orchestration (one that does not lease its specs) keeps the judgement it had: its jobs alone
       // cannot show that every spec ran. A lane with no results at all is judged on whatever could be read.
       const grounded = Boolean(judged.orchestration) || Boolean(laneOnly);
       if (grounded && (outsideTests ? !testsBlock || (flagged && mass) : mass)) lane = judged;
-      if (lane) {
+      // Early-polling race (#40831): the lane status was written as failure (e.g. REPORTS_INCOMPLETE) before all reports
+      // arrived, but now every report is in with 0 failures and 0 dead jobs. Allow triage to publish success (still
+      // gated by publisher.write / mayPublish ownership checks).
+      const noDeadJobs = Boolean(
+        judged.jobs &&
+        judged.jobs.jobs.length > 0 &&
+        !judged.jobs.jobs.some((j) => DEAD_CONCLUSIONS.has(j.conclusion) && !OWN_RESULT_JOB.test(j.short)),
+      );
+      if (!lane && !judged.orchestration && !run.failing.length && !run.missing && redWhy === "outside" && noDeadJobs) {
+        lateReportsClean = true;
+      }
+      if (lane || lateReportsClean) {
         decides = true;
         if (enforce && !announce) {
           announce = true;
@@ -529,7 +541,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
           }
         }
       }
-      log(`e2e-test-triage: lane ${lane ? "verdict" : "read (tests decide)"}: ${judged.verdict.label} (${judged.verdict.fault}): ${judged.verdict.what}`);
+      log(`e2e-test-triage: lane ${lane ? "verdict" : lateReportsClean ? "late reports clean" : "read (tests decide)"}: ${judged.verdict.label} (${judged.verdict.fault}): ${judged.verdict.what}`);
     }
     // A lane red only for placeholders and missing reports, no test's result. Within the repo's allowance the failed jobs
     // are re-run, and the new attempt is triaged again (see e2e-test-rerun); the last attempt asks a person. A lane a test
@@ -587,7 +599,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
     // died, a report is missing) turns green only on the orchestration ("all specs ran"). Tests that all cleared beside a
     // dead job leave it red, so success is never written for a lane that gate would keep red. A run that writes nothing
     // (decides is false) is left to the gate.
-    if (decides && result.verdict === "SUCCESS" && lane?.verdict.label !== "all specs ran" && context && (outsideTests || (run.failing.length > 0 && (await redOutsideTests(api, id, context, log)))))
+    if (decides && result.verdict === "SUCCESS" && lane?.verdict.label !== "all specs ran" && !lateReportsClean && context && (outsideTests || (run.failing.length > 0 && (await redOutsideTests(api, id, context, log)))))
       result.verdict = "FAILURE";
     // The lane's own text agrees with what is written: a verdict held red above renders red too (report-only keeps it).
     if (enforce && lane && lane.verdict.state === "success" && result.verdict !== "SUCCESS") lane = { ...lane, verdict: { ...lane.verdict, state: "failure" } };

@@ -31,9 +31,11 @@ export function lanePathsOf(testRoot: string | null, supportPaths: string[]): st
  * attempt, and, unless every spec passed, the base branch's run of the lane. A read that fails is named in the verdict's
  * evidence; it never stops the verdict.
  */
-export async function judgeLane({ env, fetchImpl, api, tsio, id, context, base, trunkRun, prFiles, lanePaths, judgedSpecs, noResults = false, reportAttempt = null, log }: {
+export async function judgeLane({ env, fetchImpl, api, tsio, id, context, base, trunkRun, prFiles, lanePaths, judgedSpecs, testsBlock, noResults = false, reportAttempt = null, log }: {
   env: Env; fetchImpl: FetchImpl; api: GhApi; tsio: string; id: CompositeIdentity; context: string; base: string | null; trunkRun: boolean;
   prFiles: string[] | null; lanePaths: string[]; judgedSpecs: string[];
+  /** Whether any test failure from the arrived reports still blocks the run. */
+  testsBlock?: boolean;
   /** TSIO has no results for the run: the verdict is used whatever could be read. */
   noResults?: boolean;
   /** The TSIO report's attempt when selected, so orchestration matches the chosen report attempt. */
@@ -69,7 +71,7 @@ export async function judgeLane({ env, fetchImpl, api, tsio, id, context, base, 
   let baseline: Baseline | null = null;
   // The base branch is read only where the verdict can be used (an orchestration, or no results at all) and needs it.
   if ((orchestration || noResults) && !allPassed(orchestration) && base) baseline = await readBaseline({ api, fetchImpl, tsio, id, context, base, trunkRun, log, historyLane: env.HISTORY_LANE || null });
-  const verdict = diagnoseLane({ trunkRun, orchestration, orchestrationError, jobs: jobs?.jobs ?? null, jobsError, prFiles, baseline, lanePaths, staleRerun, judgedSpecs });
+  const verdict = diagnoseLane({ trunkRun, orchestration, orchestrationError, jobs: jobs?.jobs ?? null, jobsError, prFiles, baseline, lanePaths, staleRerun, judgedSpecs, testsBlock });
   const startName = env.LANE_START_JOB || "prepare-run";
   const startJobId = (jobs?.allJobs ?? jobs?.jobs)?.find((j) => j.short === startName)?.id ?? null;
   return { verdict, orchestration, jobs, baseline, startJobId };

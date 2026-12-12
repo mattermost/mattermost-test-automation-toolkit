@@ -30,9 +30,26 @@ export const sleep: Sleep = (ms) => new Promise((resolve) => setTimeout(resolve,
 // PR lanes before they began (prepare-run's claim).
 const STATUS_POST = /^\/repos\/[^/]+\/[^/]+\/statuses\/[^/?]+$/;
 export const RETRY_DELAYS_MS: readonly number[] = Object.freeze([1000, 3000]);
+const MAX_RETRY_AFTER_MS = 10_000;
+const SECONDARY_RATE_LIMIT_RE = /secondary rate limit|rate limit exceeded|abuse detection/i;
 
-/** Whether an HTTP status is transient (5xx or 429); 429's Retry-After is not read beyond the short burst waits. */
+/** Whether an HTTP status is transient (5xx or 429). */
 const retryable = (status: number): boolean => status >= 500 || status === 429;
+
+/** Whether a 403 response is a transient GitHub secondary/primary rate limit rather than a permissions error. */
+const isSecondaryRateLimit = (res: Response, text: string): boolean =>
+  res.status === 403 &&
+  (res.headers.has("retry-after") || res.headers.get("x-ratelimit-remaining") === "0" || SECONDARY_RATE_LIMIT_RE.test(text));
+
+/** Uses a reasonable numeric Retry-After header (<= 10s), falling back to bounded exponential backoff. */
+const retryDelayMs = (res: Response, fallbackMs: number): number => {
+  const header = res.headers.get("retry-after")?.trim();
+  if (header && /^\d+$/.test(header)) {
+    const ms = Number(header) * 1000;
+    if (ms > 0 && ms <= MAX_RETRY_AFTER_MS) return ms;
+  }
+  return fallbackMs;
+};
 
 /**
  * Whether a fetch error is a dropped connection (undici TypeError "fetch failed" or "terminated") or an expired/aborted
@@ -71,8 +88,8 @@ export function gh(fetchImpl: FetchImpl, token: string, wait: Sleep = sleep): Gh
       if (res.ok) return res.status === 204 ? null : isStatusPost ? res.json().catch(() => null) : await res.json();
       // The body only names the error: one that cannot be read must not stop a retry.
       const text = (await res.text().catch(() => "")).slice(0, 200);
-      if (retryable(res.status) && attempt < delays.length) {
-        await wait(delays[attempt]);
+      if ((retryable(res.status) || isSecondaryRateLimit(res, text)) && attempt < delays.length) {
+        await wait(retryDelayMs(res, delays[attempt]));
         continue;
       }
       throw new Error(`GitHub ${method} ${path}: ${res.status} ${text}`);
