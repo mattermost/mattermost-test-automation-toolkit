@@ -1157,6 +1157,7 @@ test("the same-failure rule runs on PR runs only", async () => {
         ["/reports/history", () => Response.json({ observations: [...trunkPasses(8).map((o) => ({ ...o, title: "t1" })), ...crossPRs, ...trunkPasses(2).map((o) => ({ ...o, title: "t2" }))] })],
         ["/pulls/5/files", () => Response.json([{ filename: ".github/workflows/e2e.yml", patch: "@@" }])],
         ["/pulls/5", () => Response.json({ title: "ci only", base: { ref: "master" } })],
+        ["/pulls/", () => Response.json({ base: { ref: "master" }, head: { ref: "other" } })],
       ]),
     };
   };
@@ -1266,6 +1267,7 @@ test("end to end: a timeout the judge clears from the screenshot the run recorde
     ] })],
     ["/pulls/5/files", () => Response.json([{ filename: ".github/workflows/e2e.yml", patch: "@@" }])],
     ["/pulls/5", () => Response.json({ title: "ci only", base: { ref: "main" } })],
+    ["/pulls/", () => Response.json({ base: { ref: "main" }, head: { ref: "other" } })],
     ["api.anthropic.com", (init) => {
       sent.push(parsed<MessageBody>(bodyText(init)));
       return modelReply(init, { ...answer, cited_evidence: cited });
@@ -1893,6 +1895,7 @@ test("end to end: a regression the judge clears with cross-PR evidence turns the
     ["/reports/history", () => Response.json({ observations: history })],
     ["/pulls/5/files", () => Response.json([{ filename: "app/login.ts", patch: "@@ -1 +1 @@" }])],
     ["/pulls/5", () => Response.json({ title: "Fix login", base: { ref: "master" } })],
+    ["/pulls/", () => Response.json({ base: { ref: "master" }, head: { ref: "other" } })],
     ["api.anthropic.com", (init) => {
       const text = contentText(parsed<MessageBody>(bodyText(init)).messages[0].content);
       assert.match(text, /"valid_evidence_ids":\[[^\]]*"cross_pr"/);
@@ -6749,5 +6752,114 @@ test("P0.1 safety: fork PR with prHead === trunkBranch keeps genuine FLAKY_CROSS
     api: async (_m, path) => (path.endsWith("/pulls/401") ? { base: { ref: "feat/my-head" }, head: { ref: "feat/child" } } : { base: { ref: "master" }, head: { ref: "other" } }),
     repository: "o/r", prNumber: 5, prHead: "feat/my-head", prBase: "master", trunkBranch: "master", commitSha: "cur123",
   });
-  assert.deepEqual([...excludedMixed], [401]);
+  assert.ok(excludedMixed.has(401), "stacked child PR on target test is still detected and excluded");
+  // Remaining 4 lookup slots verified PRs 300..303 as unrelated (not excluded), while unchecked 304..306 are excluded fail-closed.
+  assert.deepEqual([...excludedMixed].sort((a, b) => a - b), [304, 305, 306, 401]);
+  const fNoisy = classify({ file: "specs/noisy.spec.ts", title: "noisy", error: err }, [...trunkPasses(6), ...noisy], [], DEFAULTS, 5, null, {
+    trunkBranch: "master", commitSha: "cur123", prBase: "master", prHead: "feat/my-head", excludedPRs: excludedMixed,
+  });
+  assert.equal(fNoisy.class, "FLAKY_CROSS_PR", "verified unrelated PRs (4 >= 3) still permit clearing");
+});
+
+test("findStackedPRs fails closed on over-budget candidates and failed PR lookups while preserving verified clearing", async () => {
+  const err = "AssertionError: expected button to be visible";
+  // 6 failing child PRs on one test (> MAX_STACKED_PR_LOOKUPS): none may establish FLAKY_CROSS_PR.
+  const sixChildren: Observation[] = Array.from({ length: 6 }, (_, i) => ({
+    file: failing.file, title: failing.title, retry_count: 0, status: "failed",
+    gh_pr_number: 500 + i, branch: `feat/child-${i}`, commit_sha: `c50${i}`, error_excerpt: err,
+  }));
+  const excludedSix = await findStackedPRs({
+    history: new Map([["k", sixChildren]]),
+    api: async () => ({ base: { ref: "feat/my-head" }, head: { ref: "feat/child" } }),
+    repository: "o/r", prNumber: 5, prHead: "feat/my-head", prBase: "master", trunkBranch: "master", commitSha: "cur123",
+  });
+  assert.deepEqual([...excludedSix].sort((a, b) => a - b), [500, 501, 502, 503, 504, 505]);
+  const fSix = classify({ ...failing, error: err }, [...trunkPasses(6), ...sixChildren], [], DEFAULTS, 5, null, {
+    trunkBranch: "master", commitSha: "cur123", prBase: "master", prHead: "feat/my-head", excludedPRs: excludedSix,
+  });
+  assert.equal(fSix.class, "REGRESSION");
+  assert.equal(fSix.blocking, true);
+
+  // 3 failing PRs whose metadata requests fail: all 3 are excluded so they cannot clear as FLAKY_CROSS_PR.
+  const threeFailed: Observation[] = [601, 602, 603].map((n) => ({
+    file: failing.file, title: failing.title, retry_count: 0, status: "failed",
+    gh_pr_number: n, branch: `feat/f${n}`, commit_sha: `cf${n}`, error_excerpt: err,
+  }));
+  const excludedErr = await findStackedPRs({
+    history: new Map([["k", threeFailed]]),
+    api: async () => { throw new Error("GitHub 500"); },
+    repository: "o/r", prNumber: 5, prHead: "feat/my-head", prBase: "master", trunkBranch: "master", commitSha: "cur123",
+  });
+  assert.deepEqual([...excludedErr].sort((a, b) => a - b), [601, 602, 603]);
+  const fErr = classify({ ...failing, error: err }, [...trunkPasses(6), ...threeFailed], [], DEFAULTS, 5, null, {
+    trunkBranch: "master", commitSha: "cur123", prBase: "master", prHead: "feat/my-head", excludedPRs: excludedErr,
+  });
+  assert.equal(fErr.class, "REGRESSION");
+  assert.equal(fErr.blocking, true);
+
+  // 3 verified unrelated PRs + 1 failed lookup: failed PR excluded, 3 verified PRs still clear.
+  const mixedLookup: Observation[] = [701, 702, 703, 704].map((n) => ({
+    file: failing.file, title: failing.title, retry_count: 0, status: "failed",
+    gh_pr_number: n, branch: `feat/m${n}`, commit_sha: `cm${n}`, error_excerpt: err,
+  }));
+  const excludedOneErr = await findStackedPRs({
+    history: new Map([["k", mixedLookup]]),
+    api: async (_m, path) => {
+      if (path.endsWith("/pulls/704")) throw new Error("timeout");
+      return { base: { ref: "master" }, head: { ref: "feat/unrelated" } };
+    },
+    repository: "o/r", prNumber: 5, prHead: "feat/my-head", prBase: "master", trunkBranch: "master", commitSha: "cur123",
+  });
+  assert.deepEqual([...excludedOneErr], [704]);
+  const fMixed = classify({ ...failing, error: err }, [...trunkPasses(6), ...mixedLookup], [], DEFAULTS, 5, null, {
+    trunkBranch: "master", commitSha: "cur123", prBase: "master", prHead: "feat/my-head", excludedPRs: excludedOneErr,
+  });
+  assert.equal(fMixed.class, "FLAKY_CROSS_PR");
+  assert.equal(fMixed.blocking, false);
+});
+
+test("enrichFindings retains base-branch related patches in changes when pr_changed excludes them from related_changes", async () => {
+  const f = classify(
+    { file: "specs/login.spec.ts", title: "logs in", error: "Error in login_form.tsx" },
+    [...trunkPasses(6), { file: "specs/login.spec.ts", title: "logs in", retry_count: 0, status: "passed", gh_pr_number: 5, commit_sha: "pass1", created_at: "2026-10-01T00:00:00Z" }],
+    [], DEFAULTS, 5, null, { trunkBranch: "master", commitSha: "head2" },
+  );
+  await enrichFindings({
+    findings: [f],
+    api: async (_m, path) => {
+      if (path.includes("pass1...head2")) {
+        return {
+          files: [
+            { filename: "app/login_form.tsx", patch: "@@ -1 +1 @@\n+from base branch" },
+            { filename: "app/own.tsx", patch: "@@ -1 +1 @@\n+from pr" },
+          ],
+        };
+      }
+      if (path.includes("master...pass1")) return { files: [] };
+      throw new Error("unexpected " + path);
+    },
+    id: { repository: "o/r", commit_sha: "head2", gh_run_id: "1", gh_run_attempt: "1", name: "lane" },
+    testRoot: null,
+    prFiles: [{ filename: "app/own.tsx", patch: "@@ -1 +1 @@\n+from pr" }],
+    baseBranch: "master",
+  });
+  const pack = buildPack(f, [], prCtx, []);
+  const since = pack.this_pr_history?.changed_since_last_pass;
+  assert.deepEqual(since?.related_from_base, ["app/login_form.tsx"]);
+  assert.deepEqual(since?.related_changes, []);
+  assert.ok(since?.changes?.some((c) => c.file === "app/login_form.tsx" && c.patch.includes("from base branch")), "base-branch related patch is retained in changes");
+});
+
+test("buildBatchRequestText preserves longer matched hunk when a later finding receives the same file via fallback", () => {
+  const longPatch = "@@ -1,1 +1,1 @@\n" + "+a".repeat(1400) + "\n+TAIL_MARKER_AFTER_2500";
+  assert.ok(longPatch.length > 2600 && longPatch.length < 4000);
+  const files = [{ filename: "webapp/src/login_form.tsx", patch: longPatch }];
+  const f1 = classify({ file: "specs/a.spec.ts", title: "matches file", error: "Error in login_form.tsx" }, trunkPasses(8), [], DEFAULTS, 5, null, { trunkBranch: "master" });
+  const f2 = classify({ file: "specs/b.spec.ts", title: "fallback file", error: "AssertionError: unrelated", tries: { ran: 2, failed: 2 } }, trunkPasses(8), [], DEFAULTS, 5, null, { trunkBranch: "master" });
+  const p1 = buildPack(f1, files, prCtx, []);
+  const p2 = buildPack(f2, files, prCtx, []);
+  assert.equal(p1.diff_hunks_of_files_named_in_error[0].id, "hunk_0");
+  assert.equal(p2.diff_hunks_of_files_named_in_error[0].id, "hunk_0_ctx");
+  const wire = buildBatchRequestText([p1, p2]);
+  assert.match(wire, /TAIL_MARKER_AFTER_2500/, "fallback 2500-char excerpt must not overwrite matched hunk_0");
 });

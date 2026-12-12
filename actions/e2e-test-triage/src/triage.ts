@@ -516,7 +516,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
       const judged = await judgeLane({
         env, fetchImpl, api, tsio: base, id, context, base: laneBase, trunkRun: isTrunkRun,
         prFiles: diff.ok ? diff.files.map((f) => f.filename) : null, lanePaths: lanePathsOf(testRoot, cfg.supportPaths),
-        judgedSpecs: run.failing.filter((t) => !isShardPlaceholder(t)).map((t) => t.file), testsBlock, noResults: Boolean(laneOnly), reportAttempt: run.attempt ?? null, log,
+        judgedSpecs: run.failing.filter((t) => !isShardPlaceholder(t)).map((t) => t.file), testsBlock, reportsMissing: Boolean(run.missing), noResults: Boolean(laneOnly), reportAttempt: run.attempt ?? null, log,
       });
       const mass = ["broken on main", "fixed on main", "caused by PR"].includes(judged.verdict.label);
       // A lane without an orchestration (one that does not lease its specs) keeps the judgement it had: its jobs alone
@@ -583,7 +583,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
       }
     }
     if (cfg.budgetLabel) result.ai.budgetLabel = cfg.budgetLabel;
-    const laneRed = redWhy === "outside" || redWhy === "incomplete" || redWhy === "upstream";
+    const laneRed = !lateReportsClean && (redWhy === "outside" || redWhy === "incomplete" || redWhy === "upstream");
     if (flakyOnly)
       notes.push(`No test failed: the ${run.counts.flaky === 1 ? "1 test that failed a try" : `${run.counts.flaky} tests that failed a try`} passed on a retry. The lane counted ${run.counts.flaky === 1 ? "it" : "them"} as failed.`);
     // The lane's own re-run: only for a machine failure, and only within the repo's allowance. A lane whose orchestration

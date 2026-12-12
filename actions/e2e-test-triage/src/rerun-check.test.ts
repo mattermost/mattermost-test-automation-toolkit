@@ -30,6 +30,9 @@ test("a dead shard whose build, test server or dependencies broke is held, with 
   const server = classifyDeadJob(job({ step: "start-server", tail: "Waiting for http://localhost:8065\nserver is not healthy after 120s" }));
   assert.deepEqual([server.verdict, server.short], ["hold", "the test server did not start"]);
   assert.match(server.reason, /server is not healthy after 120s/);
+  const server404 = classifyDeadJob(job({ step: "start-server", tail: "Error: server is not healthy: HTTP code 404" }));
+  assert.deepEqual([server404.verdict, server404.short], ["hold", "the test server did not start"]);
+  assert.equal(classifyDeadJob(job({ step: "start-server", tail: "Failed to download artifact: HTTP code 404" })).verdict, "rerun");
   // A step's name alone, with no log line that shows what broke, holds nothing: it is re-run once to tell.
   assert.equal(classifyDeadJob(job({ step: "start-server", tail: "exited with code 1" })).verdict, "unclear");
   assert.equal(classifyDeadJob(job({ step: "Build app", tail: "" })).verdict, "unclear");

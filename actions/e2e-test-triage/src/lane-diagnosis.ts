@@ -60,6 +60,8 @@ export interface LaneFacts {
   judgedSpecs?: string[];
   /** Whether any test failure from the arrived reports still blocks the run. */
   testsBlock?: boolean;
+  /** Whether any expected shard report for the run is still missing from TSIO. */
+  reportsMissing?: boolean;
 }
 
 // What only the code under test (or the base branch it carries) can break before a spec runs.
@@ -202,7 +204,7 @@ export function diagnoseLane(facts: LaneFacts): LaneVerdict {
     o.units.length === o.totalUnits &&
     !o.unfinished.length &&
     o.tests.passed + o.tests.flaky > 0 &&
-    (allPassed(o) || (o.failed.length > 0 && !unjudgedFailed.length && facts.testsBlock === false)),
+    (allPassed(o) || (o.failed.length > 0 && !unjudgedFailed.length && facts.testsBlock === false && !facts.reportsMissing)),
   );
   if (allRanAccounted && !unseen.length) {
     const slow = o!.units.filter((u) => u.attempts.some((a) => a.expired) && longestRun(u) > 0).sort((a, b) => longestRun(b) - longestRun(a));

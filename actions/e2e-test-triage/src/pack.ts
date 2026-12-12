@@ -127,7 +127,7 @@ export function buildPack(finding: Finding, compareFiles: { filename: string; pa
     const trunkClean = Boolean(t && t.runs >= minTrunk && (t.lane_runs ?? t.runs) >= minTrunk && t.fails === 0 && t.flaky === 0 && t.latest === "passed");
     if (repeatSameError || (everyTry && trunkClean && !finding.cross_pr?.prs.length)) {
       const product = [...compareFiles.entries()].filter(([, f]) => f.patch && f.filename !== ownPath && isProductChange(f.filename));
-      for (const [index, f] of product.slice(0, 4)) hunks.push({ id: `hunk_${index}`, file: f.filename, related: true, patch: patchExcerpt(f.patch ?? "", null, 2500) });
+      for (const [index, f] of product.slice(0, 4)) hunks.push({ id: `hunk_${index}_ctx`, file: f.filename, related: true, patch: patchExcerpt(f.patch ?? "", null, 2500) });
     }
   }
   const signature = errorSignature(finding.error);

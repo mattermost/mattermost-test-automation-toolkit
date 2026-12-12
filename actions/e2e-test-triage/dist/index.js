@@ -2017,7 +2017,7 @@ var toMs = (iso) => iso ? Date.parse(iso) : null;
 var lastLines = (text, n) => text.split("\n").slice(-n).join("\n");
 var ERROR_LINE = /##\[error\]|\b(?:Error|AssertionError|TypeError|ReferenceError|TimeoutError|HttpError)\b:|\berror\b[: ]|\bfailed\b|not healthy|timed out|Timed out|exceeded|ECONNRESET|ETIMEDOUT|Egress|panic:|fatal:/;
 var NOISE = /^(?:shell:|env:|with:|\s*\* \[new (?:branch|tag)\]|(?:HEAD is now at|Previous HEAD position was) [0-9a-fA-F]+\b|\d+\s*\||\*\s+(?:\[[^\]]+\]\s+|Fix\b).*\(#\d+\)\s+via\s+)|Process completed with exit code|##\[warning\]|reported \((?:failed|passed)\) →|\[queue: |^[✖✔│┌└├]|\b\d+ of \d+ failed \(\d+%\)|^\s*\d+ failing\s*$/;
-var CI_INFRA_RE = /Failed to get ID Token|Egress is over the account limit|Failed to GetCacheEntryDownloadURL|Failed to restore:|HttpError: (?:Server Error|Bad Gateway|Service Unavailable)|\b50[0234]\b.*(?:Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out)|GitHub (?:GET|POST) [^:]+: 5\d\d|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|network (?:error|aborted|timeout)|Could not resolve host|TLS handshake timeout|429 Too Many Requests|rate limit exceeded|The runner has received a shutdown signal|lost communication with the server|hosted runner encountered an error|No space left on device|Unable to download (?:artifact|action)|Failed to download action|could not fetch [0-9a-f]+ from promisor remote|fatal: (?:unable to access|early EOF|the remote end hung up)|RPC failed|Error: Unable to process command .* successfully|The operation was canceled|<!DOCTYPE html|answered with an HTML page|Failed to start (?!.*\b(?:mattermost|server)\b)[^\n]* container|HTTP code 404|manifest unknown|pull access denied|failed: 50[0234](?:\s+null)?/i;
+var CI_INFRA_RE = /Failed to get ID Token|Egress is over the account limit|Failed to GetCacheEntryDownloadURL|Failed to restore:|HttpError: (?:Server Error|Bad Gateway|Service Unavailable)|\b50[0234]\b.*(?:Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out)|GitHub (?:GET|POST) [^:]+: 5\d\d|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|network (?:error|aborted|timeout)|Could not resolve host|TLS handshake timeout|429 Too Many Requests|rate limit exceeded|The runner has received a shutdown signal|lost communication with the server|hosted runner encountered an error|No space left on device|Unable to download (?:artifact|action)|Failed to download action|could not fetch [0-9a-f]+ from promisor remote|fatal: (?:unable to access|early EOF|the remote end hung up)|RPC failed|Error: Unable to process command .* successfully|The operation was canceled|<!DOCTYPE html|answered with an HTML page|Failed to start (?!.*\b(?:mattermost|server)\b)[^\n]* container|(?:download|fetch|pull|registry|container|image|artifact|cache)[^\n]*HTTP code 404|manifest unknown|pull access denied|failed: 50[0234](?:\s+null)?/i;
 var CI_CODE_PATTERNS = [
   [
     /(?:clang(?:\+\+)?|swiftc|rustc): error:|linker command failed|ld: (?:Too many personality routines|symbol\(s\) not found|library not found|framework not found|Undefined symbols|[^\n]*\berror:)|Undefined symbols for architecture|error TS\d{4}:|Module not found|Cannot find module|cannot find symbol|SyntaxError:|xcodebuild: error|Execution failed for task|Compilation failed/i,
@@ -3383,7 +3383,7 @@ async function findStackedPRs({
   const nonTrunkBase = prBase && prBase !== trunkBranch ? prBase : null;
   const ownHead = prHead && prHead !== trunkBranch && prHead !== prBase ? prHead : null;
   if (!ownHead && !nonTrunkBase) return excluded;
-  const candidates = /* @__PURE__ */ new Set();
+  const perTest = [];
   for (const rows of history.values()) {
     const testCandidates = /* @__PURE__ */ new Set();
     for (const o of rows) {
@@ -3395,16 +3395,28 @@ async function findStackedPRs({
       if (nonTrunkBase && o.branch && o.branch === nonTrunkBase) continue;
       testCandidates.add(pr);
     }
-    if (testCandidates.size > MAX_STACKED_PR_LOOKUPS) continue;
-    for (const pr of testCandidates) {
-      candidates.add(pr);
-      if (candidates.size >= MAX_STACKED_PR_LOOKUPS) break;
-    }
-    if (candidates.size >= MAX_STACKED_PR_LOOKUPS) break;
+    if (testCandidates.size) perTest.push(testCandidates);
   }
-  if (!candidates.size) return excluded;
+  if (!perTest.length) return excluded;
+  const allCandidates = /* @__PURE__ */ new Set();
+  for (const s of perTest) for (const pr of s) allCandidates.add(pr);
+  const ordered = [
+    ...perTest.filter((s) => s.size <= MAX_STACKED_PR_LOOKUPS),
+    ...perTest.filter((s) => s.size > MAX_STACKED_PR_LOOKUPS)
+  ];
+  const toLookup = /* @__PURE__ */ new Set();
+  for (const s of ordered) {
+    for (const pr of s) {
+      if (toLookup.size >= MAX_STACKED_PR_LOOKUPS) break;
+      toLookup.add(pr);
+    }
+    if (toLookup.size >= MAX_STACKED_PR_LOOKUPS) break;
+  }
+  for (const pr of allCandidates) {
+    if (!toLookup.has(pr)) excluded.add(pr);
+  }
   const cache = /* @__PURE__ */ new Map();
-  for (const otherPr of candidates) {
+  for (const otherPr of toLookup) {
     let info = cache.get(otherPr);
     if (info === void 0) {
       try {
@@ -3415,8 +3427,12 @@ async function findStackedPRs({
       }
       cache.set(otherPr, info);
     }
-    const otherBase = info?.base?.ref ?? null;
-    const otherHead = info?.head?.ref ?? null;
+    if (info == null) {
+      excluded.add(otherPr);
+      continue;
+    }
+    const otherBase = info.base?.ref ?? null;
+    const otherHead = info.head?.ref ?? null;
     if (ownHead && otherBase === ownHead || nonTrunkBase && (otherBase === nonTrunkBase || otherHead === nonTrunkBase)) {
       excluded.add(otherPr);
     }
@@ -3498,7 +3514,7 @@ function buildPack(finding, compareFiles, pr, others, ctx = NO_CHANGE_CONTEXT) {
     const trunkClean = Boolean(t && t.runs >= minTrunk && (t.lane_runs ?? t.runs) >= minTrunk && t.fails === 0 && t.flaky === 0 && t.latest === "passed");
     if (repeatSameError || everyTry && trunkClean && !finding.cross_pr?.prs.length) {
       const product = [...compareFiles.entries()].filter(([, f]) => f.patch && f.filename !== ownPath && isProductChange(f.filename));
-      for (const [index, f] of product.slice(0, 4)) hunks.push({ id: `hunk_${index}`, file: f.filename, related: true, patch: patchExcerpt(f.patch ?? "", null, 2500) });
+      for (const [index, f] of product.slice(0, 4)) hunks.push({ id: `hunk_${index}_ctx`, file: f.filename, related: true, patch: patchExcerpt(f.patch ?? "", null, 2500) });
     }
   }
   const signature = errorSignature(finding.error);
@@ -3733,11 +3749,10 @@ async function enrichFindings({
         if (cmp) {
           const files = cmp.files;
           const related = files.filter((x) => namesChangedFile(f, x.filename)).map((x) => ({ file: x.filename, patch: x.patch.slice(0, 2e3) }));
-          const relatedFiles = new Set(related.map((r) => r.file));
           f.since_last_pass = {
             files: files.map((x) => x.filename),
             related,
-            changes: f.this_pr?.latest === "passed" && files.length <= 10 ? files.filter((x) => !relatedFiles.has(x.filename)).slice(0, 5).map((x) => ({ file: x.filename, patch: x.patch.slice(0, 1500) })) : [],
+            changes: [],
             // A cut-off list cannot show that nothing related changed, so it never clears (see thisPrHistory).
             complete: cmp.complete
           };
@@ -3750,6 +3765,11 @@ async function enrichFindings({
             }
             const then = atPass.get(sha);
             if (then) f.since_last_pass.pr_changed = prChangedSince(f.since_last_pass.files, prFiles, then);
+          }
+          if (f.this_pr?.latest === "passed" && files.length <= 10) {
+            const own = f.since_last_pass.pr_changed ? new Set(f.since_last_pass.pr_changed) : null;
+            const shownRelated = new Set(related.filter((r) => !own || own.has(r.file)).slice(0, 3).map((r) => r.file));
+            f.since_last_pass.changes = files.filter((x) => !shownRelated.has(x.filename)).slice(0, 5).map((x) => ({ file: x.filename, patch: x.patch.slice(0, 1500) }));
           }
         }
       }
@@ -4989,7 +5009,7 @@ function diagnoseLane(facts) {
   const unseen = hidden.filter((c) => !SETUP_STEP2.test(c.job.step ?? ""));
   const unjudgedFailed = (o?.failed ?? []).filter((u) => !sameSpec(u.spec, facts.judgedSpecs ?? []));
   const allRanAccounted = Boolean(
-    o && o.units.length > 0 && o.units.length === o.totalUnits && !o.unfinished.length && o.tests.passed + o.tests.flaky > 0 && (allPassed(o) || o.failed.length > 0 && !unjudgedFailed.length && facts.testsBlock === false)
+    o && o.units.length > 0 && o.units.length === o.totalUnits && !o.unfinished.length && o.tests.passed + o.tests.flaky > 0 && (allPassed(o) || o.failed.length > 0 && !unjudgedFailed.length && facts.testsBlock === false && !facts.reportsMissing)
   );
   if (allRanAccounted && !unseen.length) {
     const slow = o.units.filter((u) => u.attempts.some((a) => a.expired) && longestRun(u) > 0).sort((a, b) => longestRun(b) - longestRun(a));
@@ -5130,7 +5150,7 @@ async function readLaneJobs({ fetchImpl, token, repository, runId, attempt, runn
 function lanePathsOf(testRoot, supportPaths) {
   return [testRoot, ...supportPaths].filter((p) => Boolean(p && p !== "."));
 }
-async function judgeLane({ env, fetchImpl, api, tsio, id, context, base, trunkRun, prFiles, lanePaths, judgedSpecs, testsBlock, noResults = false, reportAttempt = null, log }) {
+async function judgeLane({ env, fetchImpl, api, tsio, id, context, base, trunkRun, prFiles, lanePaths, judgedSpecs, testsBlock, reportsMissing = false, noResults = false, reportAttempt = null, log }) {
   let orchestration = null;
   let orchestrationError = null;
   const orchId = reportAttempt != null ? { ...id, gh_run_attempt: String(reportAttempt) } : id;
@@ -5164,7 +5184,7 @@ async function judgeLane({ env, fetchImpl, api, tsio, id, context, base, trunkRu
   }
   let baseline = null;
   if ((orchestration || noResults) && !allPassed(orchestration) && base) baseline = await readBaseline({ api, fetchImpl, tsio, id, context, base, trunkRun, log, historyLane: env.HISTORY_LANE || null });
-  const verdict = diagnoseLane({ trunkRun, orchestration, orchestrationError, jobs: jobs?.jobs ?? null, jobsError, prFiles, baseline, lanePaths, staleRerun, judgedSpecs, testsBlock });
+  const verdict = diagnoseLane({ trunkRun, orchestration, orchestrationError, jobs: jobs?.jobs ?? null, jobsError, prFiles, baseline, lanePaths, staleRerun, judgedSpecs, testsBlock, reportsMissing });
   const startName = env.LANE_START_JOB || "prepare-run";
   const startJobId = (jobs?.allJobs ?? jobs?.jobs)?.find((j) => j.short === startName)?.id ?? null;
   return { verdict, orchestration, orchestrationError, jobs, baseline, startJobId };
@@ -5546,6 +5566,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = /*
         lanePaths: lanePathsOf(testRoot, cfg.supportPaths),
         judgedSpecs: run2.failing.filter((t) => !isShardPlaceholder(t)).map((t) => t.file),
         testsBlock,
+        reportsMissing: Boolean(run2.missing),
         noResults: Boolean(laneOnly),
         reportAttempt: run2.attempt ?? null,
         log
@@ -5594,7 +5615,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = /*
       }
     }
     if (cfg.budgetLabel) result.ai.budgetLabel = cfg.budgetLabel;
-    const laneRed = redWhy === "outside" || redWhy === "incomplete" || redWhy === "upstream";
+    const laneRed = !lateReportsClean && (redWhy === "outside" || redWhy === "incomplete" || redWhy === "upstream");
     if (flakyOnly)
       notes.push(`No test failed: the ${run2.counts.flaky === 1 ? "1 test that failed a try" : `${run2.counts.flaky} tests that failed a try`} passed on a retry. The lane counted ${run2.counts.flaky === 1 ? "it" : "them"} as failed.`);
     const laneRerun = lane && lane.verdict.rerun !== "none" && attempt <= cfg.rerunAttempts ? lane.verdict.rerun : null;

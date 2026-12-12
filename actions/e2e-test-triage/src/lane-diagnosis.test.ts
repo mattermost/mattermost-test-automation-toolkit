@@ -517,6 +517,7 @@ test("jobCause classifies Docker/Testcontainers pull 404 and TSIO 504 as infra, 
   assert.equal(jobCause(job({ tail: "Failed to start minio container: HTTP code 404\nminio exited with code 1" })).kind, "infra");
   assert.equal(jobCause(job({ tail: "Failed to start mattermost container: HTTP code 404" })).kind, "infra");
   assert.equal(jobCause(job({ tail: "Failed to start mattermost container: container not healthy" })).kind, "code");
+  assert.equal(jobCause(job({ tail: "Error: server is not healthy: HTTP code 404" })).kind, "code");
   assert.equal(jobCause(job({ tail: "Error response from daemon: manifest unknown" })).kind, "infra");
   assert.equal(jobCause(job({ tail: "pull access denied for mattermost/ee" })).kind, "infra");
   assert.equal(jobCause(job({ tail: "uploadShard failed: 504 null" })).kind, "infra");
@@ -577,6 +578,13 @@ test("P1.2: diagnoseLane allows all specs ran when every failed orchestration sp
   const notDone = diagnoseLane(facts({ orchestration: unfinished, jobs: workers(30, { 2: OIDC }), judgedSpecs: ["functional/a.spec.ts"], testsBlock: false }));
   assert.notEqual(notDone.label, "all specs ran");
   assert.equal(notDone.state, "failure");
+  // If any shard report is missing while a spec failed in orchestration -> fails closed (another lease may have failed)
+  const missingReport = diagnoseLane(facts({ orchestration: o, jobs: workers(30, { 2: OIDC }), judgedSpecs: ["functional/a.spec.ts"], testsBlock: false, reportsMissing: true }));
+  assert.notEqual(missingReport.label, "all specs ran");
+  assert.equal(missingReport.state, "failure");
+  // When every spec passed in orchestration, a missing report still turns green
+  const allPassMissing = diagnoseLane(facts({ orchestration: orch(passing(400)), jobs: workers(30, { 2: OIDC }), reportsMissing: true }));
+  assert.deepEqual([allPassMissing.label, allPassMissing.state], ["all specs ran", "success"]);
 });
 
 test("P1.1 fail-closed: lateReportsClean refuses 500 orchestration, in_progress workers, and non-REPORTS_INCOMPLETE failures", async () => {
@@ -625,4 +633,35 @@ test("P1.2 fail-closed: shard placeholder on a failed orchestration spec never c
   const result = await triage({ env: { ...baseEnv }, fetchImpl, log: () => {} });
   assert.equal(result.verdict, "FAILURE");
   assert.ok(fetchImpl.posts.every((p) => p.body.state !== "success"), "placeholder failure must never publish success");
+});
+
+test("lateReportsClean clears laneRed in GITHUB_STEP_SUMMARY instead of showing red outside the tests", async () => {
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "mm-late-clean-"));
+  const summaryPath = join(dir, "summary.md");
+  try {
+    const fetchImpl = fake([
+      ["/reports?", () => Response.json({ reports: [{ id: "g1", repository: "o/r", commit: "abc", name: "playwright-full", gh_run_id: "12", gh_run_attempt: "1", status: "completed" }] })],
+      ["/reports/g1/suites", () => Response.json({ suites: [{ id: "s1", file_path: "functional/a.spec.ts" }] })],
+      ["/reports/g1/cases", () => Response.json([{ suite_id: "s1", title: "t1", status: "passed", retry_count: 0, ordinal: 0 }])],
+      ["/orchestration/status", () => new Response("not found", { status: 404 })],
+      ["/commits/abc/statuses", () => Response.json([{ context: "e2e-test/playwright", state: "failure", description: REPORTS_INCOMPLETE, target_url: "https://github.com/o/r/actions/runs/12" }])],
+      ["/pulls/5/files", () => Response.json([{ filename: "server/x.go" }])],
+      ["/pulls/5", () => Response.json({ base: { ref: "master" }, labels: [] })],
+      ["/actions/runs/12/attempts/1/jobs", () => Response.json({ total_count: 2, jobs: [
+        { id: 1, name: "e2e-playwright / playwright-full / prepare-run", status: "completed", conclusion: "success", steps: [] },
+        { id: 2, name: "e2e-playwright / playwright-full / dispatch-run-playwright--chrome-1", status: "completed", conclusion: "success", steps: [] },
+      ] })],
+      ["/statuses/abc", () => Response.json({})],
+    ]);
+    const result = await triage({ env: { ...baseEnv, GITHUB_STEP_SUMMARY: summaryPath }, fetchImpl, log: () => {} });
+    assert.equal(result.verdict, "SUCCESS");
+    const md = readFileSync(summaryPath, "utf8");
+    assert.match(md, /nothing failed/);
+    assert.doesNotMatch(md, /red outside the tests/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

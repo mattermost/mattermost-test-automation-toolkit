@@ -704,7 +704,7 @@ export async function findStackedPRs({
   // Never treat a shared trunk/base branch name as a unique PR head (e.g. a fork PR from fork:master -> origin:master).
   const ownHead = prHead && prHead !== trunkBranch && prHead !== prBase ? prHead : null;
   if (!ownHead && !nonTrunkBase) return excluded;
-  const candidates = new Set<number>();
+  const perTest: Set<number>[] = [];
   for (const rows of history.values()) {
     const testCandidates = new Set<number>();
     for (const o of rows) {
@@ -716,17 +716,30 @@ export async function findStackedPRs({
       if (nonTrunkBase && o.branch && o.branch === nonTrunkBase) continue;
       testCandidates.add(pr);
     }
-    // Skip tests with many distinct failing PRs so one noisy test cannot starve stacked-PR checks for another test.
-    if (testCandidates.size > MAX_STACKED_PR_LOOKUPS) continue;
-    for (const pr of testCandidates) {
-      candidates.add(pr);
-      if (candidates.size >= MAX_STACKED_PR_LOOKUPS) break;
-    }
-    if (candidates.size >= MAX_STACKED_PR_LOOKUPS) break;
+    if (testCandidates.size) perTest.push(testCandidates);
   }
-  if (!candidates.size) return excluded;
+  if (!perTest.length) return excluded;
+  const allCandidates = new Set<number>();
+  for (const s of perTest) for (const pr of s) allCandidates.add(pr);
+  // Prioritize tests with <= MAX_STACKED_PR_LOOKUPS candidates so one noisy test cannot starve stacked-PR checks for another test.
+  const ordered = [
+    ...perTest.filter((s) => s.size <= MAX_STACKED_PR_LOOKUPS),
+    ...perTest.filter((s) => s.size > MAX_STACKED_PR_LOOKUPS),
+  ];
+  const toLookup = new Set<number>();
+  for (const s of ordered) {
+    for (const pr of s) {
+      if (toLookup.size >= MAX_STACKED_PR_LOOKUPS) break;
+      toLookup.add(pr);
+    }
+    if (toLookup.size >= MAX_STACKED_PR_LOOKUPS) break;
+  }
+  // Any candidate outside the lookup budget was not verified independent, so exclude it from cross-PR clearing.
+  for (const pr of allCandidates) {
+    if (!toLookup.has(pr)) excluded.add(pr);
+  }
   const cache = new Map<number, { base?: { ref?: string | null } | null; head?: { ref?: string | null } | null } | null>();
-  for (const otherPr of candidates) {
+  for (const otherPr of toLookup) {
     let info = cache.get(otherPr);
     if (info === undefined) {
       try {
@@ -737,8 +750,13 @@ export async function findStackedPRs({
       }
       cache.set(otherPr, info);
     }
-    const otherBase = info?.base?.ref ?? null;
-    const otherHead = info?.head?.ref ?? null;
+    // Fail closed: an unresolved lookup cannot be treated as a verified independent PR.
+    if (info == null) {
+      excluded.add(otherPr);
+      continue;
+    }
+    const otherBase = info.base?.ref ?? null;
+    const otherHead = info.head?.ref ?? null;
     if ((ownHead && otherBase === ownHead) || (nonTrunkBase && (otherBase === nonTrunkBase || otherHead === nonTrunkBase))) {
       excluded.add(otherPr);
     }
