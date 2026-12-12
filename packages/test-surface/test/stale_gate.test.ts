@@ -284,7 +284,7 @@ test("write does not replace the report when the page objects cannot be generate
     );
     const noField = run("write", "--from-report");
     assert.equal(noField.status, 1);
-    assert.match(noField.stdout, /part "row" of family "F" whose key type has no module/);
+    assert.match(noField.stdout, /part "row" of family "F" whose entity key lacks its entity, field or module/);
 
     fs.writeFileSync(
       report,
@@ -357,6 +357,30 @@ test("write does not replace the report when the page objects cannot be generate
     const bareId = run("write", "--from-report");
     assert.equal(bareId.status, 1);
     assert.match(bareId.stdout, /part "row" of family "F" whose key type has no module/);
+
+    fs.writeFileSync(
+      report,
+      '{"version": 4, "families": {"F": {"parts": {"row": {"source": "S"}}}}, "scopes": {}, "operations": {}, "sets": {}, "pages": {}}',
+    );
+    const noRole = run("write", "--from-report");
+    assert.equal(noRole.status, 1);
+    assert.match(noRole.stdout, /part "row" of family "F" with no role/);
+
+    fs.writeFileSync(
+      report,
+      '{"version": 4, "families": {"F": {"container": {}}}, "scopes": {}, "operations": {}, "sets": {}, "pages": {}}',
+    );
+    const noContainerRole = run("write", "--from-report");
+    assert.equal(noContainerRole.status, 1);
+    assert.match(noContainerRole.stdout, /family "F" with an invalid container/);
+
+    fs.writeFileSync(
+      report,
+      '{"version": 4, "families": {"F": {"children": {"c": {"family": {"toString": null}}}}}, "scopes": {}, "operations": {}, "sets": {}, "pages": {}}',
+    );
+    const oddChild = run("write", "--from-report");
+    assert.equal(oddChild.status, 1);
+    assert.match(oddChild.stdout, /child "c" of family "F" whose family is not a name/);
 
     fs.writeFileSync(
       report,

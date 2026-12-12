@@ -1551,3 +1551,13 @@ test("generate: a native file part with a role suffix is an error", () => {
     messages.join("\n"),
   );
 });
+
+test("generate: a keyed part named `then` is an error, since it would make the class awaitable", () => {
+  const messages = errorsOf((r) => {
+    r.families.Recaps.parts!.then = { role: "button", key: { kind: "id", value: "then" } } as never;
+  });
+  assert.ok(
+    messages.some((m) => m.includes('"then"')),
+    messages.join("\n"),
+  );
+});

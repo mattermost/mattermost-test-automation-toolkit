@@ -248,6 +248,16 @@ async function generateFromReport(config: Config, log: (s: string) => void): Pro
           if (members !== undefined && !isObject(members)) {
             return `has ${group} of family "${family}" that is not an object`;
           }
+          // a part says its role, `null` for none: a part that lost its `role` would otherwise be taken for a plain one
+          const roleless =
+            group === "parts" && isObject(members)
+              ? Object.entries(members as Record<string, unknown>).find(
+                  ([, m]) => isObject(m) && !("role" in (m as object)),
+                )
+              : undefined;
+          if (roleless) {
+            return `has part "${roleless[0]}" of family "${family}" with no role (null, or a role)`;
+          }
           // a part's role is null or one the generator has a driver for
           const unknownRole =
             group === "parts" && isObject(members)
@@ -267,20 +277,37 @@ async function generateFromReport(config: Config, log: (s: string) => void): Pro
           if (
             container !== undefined &&
             (!isObject(container) ||
+              !("role" in (container as object)) ||
               (container.role !== null &&
                 container.role !== undefined &&
                 (typeof container.role !== "string" || !Object.hasOwn(ROLE_TABLE, container.role))))
           ) {
             return `has family "${family}" with an invalid container`;
           }
+          // a child names the family it mounts
+          const oddFamily =
+            group === "children" && isObject(members)
+              ? Object.entries(members as Record<string, unknown>).find(
+                  ([, m]) => isObject(m) && typeof (m as { family?: unknown }).family !== "string",
+                )
+              : undefined;
+          if (oddFamily) {
+            return `has child "${oddFamily[0]}" of family "${family}" whose family is not a name`;
+          }
           // a key's `as` type is imported from a module: both have to be there
           const badKey = isObject(members)
             ? Object.entries(members as Record<string, unknown>).find(
-                ([, m]) => incompleteKeyType(m) || incompleteEntityKey(m) || unknownKeyKind(m),
+                ([, m]) => incompleteKeyType(m) || unknownKeyKind(m),
               )
             : undefined;
           if (badKey) {
             return `has ${group === "parts" ? "part" : "child"} "${badKey[0]}" of family "${family}" whose key type has no module`;
+          }
+          const incompleteEntity = isObject(members)
+            ? Object.entries(members as Record<string, unknown>).find(([, m]) => incompleteEntityKey(m))
+            : undefined;
+          if (incompleteEntity) {
+            return `has ${group === "parts" ? "part" : "child"} "${incompleteEntity[0]}" of family "${family}" whose entity key lacks its entity, field or module`;
           }
           // the scopes a family renders inside its own element are a list of scope paths
           const renders = declared.renders;

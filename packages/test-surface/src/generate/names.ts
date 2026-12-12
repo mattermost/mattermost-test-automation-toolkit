@@ -35,6 +35,8 @@ export function roleWord(role: TestIdRole | null): string {
  * methods. A testid that would produce one is an error, never renamed.
  */
 export const RESERVED_MEMBERS: ReadonlySet<string> = new Set([
+  // a member named `then` would make every instance of the class awaitable as a promise
+  "then",
   "page",
   "scope",
   "root",
