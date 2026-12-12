@@ -99,3 +99,10 @@ test("config: a barrel at the root of an entity directory is the bare module", (
 test("pages: an escaped parenthesis does not close a route pattern", () => {
   assert.equal(displayPath("/:id(foo\\)bar)/edit"), "/:id/edit");
 });
+
+test("scan: a part named `then` is a valid testid word; only the generator refuses it", () => {
+  const out = scanSource({
+    "a.tsx": "import React from 'react';\nexport const A = () => <button data-testid='x.then--button'/>;\n",
+  });
+  assert.ok(out.manifest.elements.some((e) => e.template === "x.then--button"));
+});

@@ -10,10 +10,11 @@ Use Node 24.11 or newer. Install the scanned project's dependencies before scann
 
 ```sh
 npx test-surface write --config /path/to/config.json
+npx test-surface write --from-report --config /path/to/config.json
 npx test-surface check --config /path/to/config.json
 ```
 
-`write` scans and writes the configured version 4 report when the app has no scan errors. Commit it with the source/config change. `check` fails on scan errors or a report that differs from a fresh scan, without updating it. The consuming Playwright library owns its runtime compilation and integration commands.
+`write` scans, writes the configured version 4 report when the app has no scan errors, and then generates the SDK from it. Commit the report with the source/config change; generated files must be regenerated, not edited. `write --from-report` skips the scan and generates from the committed report, which is what a library build needs. `check` fails on scan errors or a report that differs from a fresh scan, without updating it. The consuming Playwright library owns its runtime compilation and integration commands.
 
 Invalid configs, compiler options and syntax errors stop analysis. Semantic TypeScript errors do not stop a scan of a partially typed program; a successful scan is not a substitute for the project's compiler gate.
 
