@@ -1,4 +1,4 @@
-# diff-bug-hunter
+# MatterWolf
 
 Two Claude Code skills that find bugs cheaply and only report what a deterministic check proves:
 
@@ -81,7 +81,7 @@ Two Claude Code skills that find bugs cheaply and only report what a determinist
 
 ### Measuring `/hunt` on real bugs and self-improvement loop
 
-Run from `packages/diff-bug-hunter/` (passing `--dispatch '<cmd>'` where `<cmd>` executes the request and writes `response_path` for fresh hunter benchmarks):
+Run from `packages/matterwolf/` (passing `--dispatch '<cmd>'` where `<cmd>` executes the request and writes `response_path` for fresh hunter benchmarks):
 
 - `.claude/skills/hunt/scripts/eval_bugs.py eval/bugs_2026.json --repo <full mattermost clone> [--signals hunters,diff,old,pr,review] [--skip-missing] [--dispatch '<cmd>']`
   (plus `eval/revert_cases.json`) evaluates `/hunt` across reverts, `v12.x` RC
@@ -226,7 +226,7 @@ Run it where `require("playwright")` resolves (e.g. `mattermost/e2e-tests/playwr
 ## Install and run locally
 
 ```bash
-packages/diff-bug-hunter/scripts/install-skill.sh ~/src/mattermost
+packages/matterwolf/scripts/install-skill.sh ~/src/mattermost
 ```
 
 That symlinks `.claude/skills/hunt` and `.claude/skills/verify` into the target repository and git-ignores them
@@ -244,20 +244,20 @@ those `node_modules` unless the PR changes `package-lock.json`.
 
 ## CI integration
 
-Package self-test: the full pytest suite (`pytest -q tests`), run by this repository's `.github/workflows/diff-bug-hunter.yml` when
-`packages/diff-bug-hunter/` changes. The /verify tests need the Chromium build that matches the pinned Playwright, installed from the fixture
+Package self-test: the full pytest suite (`pytest -q tests`), run by this repository's `.github/workflows/matterwolf.yml` when
+`packages/matterwolf/` changes. The /verify tests need the Chromium build that matches the pinned Playwright, installed from the fixture
 directory:
 
 ```bash
-make -C packages/diff-bug-hunter jest-deps verify-deps
+make -C packages/matterwolf jest-deps verify-deps
 ```
 
 ```bash
-(cd packages/diff-bug-hunter/tests/verify_fixtures && npx playwright install --with-deps chromium)
+(cd packages/matterwolf/tests/verify_fixtures && npx playwright install --with-deps chromium)
 ```
 
 ```bash
-make -C packages/diff-bug-hunter self-test lint
+make -C packages/matterwolf self-test lint
 ```
 
 Running a hunt from a workflow is possible with
@@ -286,7 +286,7 @@ jobs:
           repository: mattermost/mattermost-test-automation-toolkit
           persist-credentials: false
       - run: sudo apt-get install -y postgresql-client redis-tools
-      - run: packages/diff-bug-hunter/scripts/install-skill.sh --copy .
+      - run: packages/matterwolf/scripts/install-skill.sh --copy .
       - uses: anthropics/claude-code-action@6d5ae526d25ce88daa2200be073e1a373167f064  # v1.0.265
         with:
           github_token: ${{ github.token }}
