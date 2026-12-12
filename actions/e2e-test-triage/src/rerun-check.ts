@@ -156,7 +156,7 @@ export function askCauseWith(
     };
     const text = `Jobs (JSON). Answer each by its id.\n${JSON.stringify(jobs.map((j) => ({ id: String(j.id), name: j.name, conclusion: j.conclusion, failed_step: j.step, log_tail: j.tail })))}`;
     if (budgetUsd !== undefined) {
-      const worst = costOf({ input_tokens: (SYSTEM.length + text.length) / 3, output_tokens: expectedOutput(model, jobs.length) }, model, prices);
+      const worst = costOf({ input_tokens: (SYSTEM.length + text.length + JSON.stringify(schema).length) / 3, output_tokens: expectedOutput(model, jobs.length) }, model, prices);
       const spent = ledgerTotals(ledger).cost_usd;
       const budgetIsAmount = Number.isFinite(budgetUsd) && budgetUsd >= 0;
       if (worst == null || !Number.isFinite(worst) || spent == null || !Number.isFinite(spent) || !budgetIsAmount || spent + worst > budgetUsd) {

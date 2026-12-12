@@ -9,7 +9,7 @@ import { crc32 } from "node:zlib";
 import { canChange, decide, decideRelease, judge, unblocks } from "./decision.ts";
 import { EXONERATED_ON_TRUNK, changeTouchesFailure, classify, classifyNotRun, errorSignature, failureAnchors, holdFailedEverywhere, infraVerdict, isInfraError, isShardPlaceholder, markEarlierFailures, sameFailure } from "./classify.ts";
 import { DEFAULTS, PR_SPEND_KEY, configFrom, historyLane, laneOf, laneOfReport, repoPath } from "./config.ts";
-import { SYSTEM_RELEASE, answerKey, askModelBatch, buildBatchRequestText, cachedAnswer, packKey, parseAnswer, samplingFor, servedMatches } from "./judge.ts";
+import { SYSTEM_RELEASE, answerKey, askModelBatch, batchSchema, buildBatchRequestText, cachedAnswer, expectedOutput, packKey, parseAnswer, samplingFor, servedMatches, systemFor } from "./judge.ts";
 import type { OutOfDateResult } from "./history.ts";
 import { OUT_OF_DATE_DIR_CAP, dropStormRuns, fetchChangedFiles, fetchHistory, fetchSpecRuns, findStackedPRs, markBrokeBy, markFixedOnTrunk, markOutOfDate, trunkRunsOn } from "./history.ts";
 import { commonSenseClear, onlyOnPlatform, platformOf } from "./common-sense.ts";
@@ -6650,6 +6650,31 @@ test("P2.1: batch worst-case uses deduplicated wire payload and shrinks oversize
   }, { ...DEFAULTS, model, escalationModel: "", budgetUsd: tightBudget }, () => {}, false, ledger);
   assert.deepEqual(sent, [3], "shrunk to largest fitting prefix instead of skipping all 8");
   assert.equal(ledger.skipped.budget, 5);
+});
+
+test("the judge's worst case counts the output schema: a budget only the text estimate fits holds the call", async () => {
+  const model = "claude-haiku-4-5";
+  const fresh = (): { f: Finding; pack: Pack } => {
+    const f = classify(failing, [...trunkPasses(8), ...crossPR(31)], [], DEFAULTS, 5);
+    return { f, pack: buildPack(f, [], prCtx, []) };
+  };
+  const { pack } = fresh();
+  const worst = (chars: number): number => costOf({ input_tokens: chars / 3, output_tokens: expectedOutput(model, 1) }, model) ?? NaN;
+  const chars = systemFor(pack).length + buildBatchRequestText([pack]).length;
+  const textOnly = worst(chars);
+  const full = worst(chars + JSON.stringify(batchSchema(["f1"])).length);
+  const run = async (budgetUsd: number): Promise<[number, number]> => {
+    const { f, pack: p } = fresh();
+    const ledger = newLedger();
+    let asked = 0;
+    await judge([f], [p], async (ps, m) => {
+      asked++;
+      return ok(flakyAnswer)(ps, m);
+    }, { ...DEFAULTS, model, escalationModel: "", budgetUsd }, () => {}, false, ledger);
+    return [asked, ledger.skipped.budget];
+  };
+  assert.deepEqual(await run((textOnly + full) / 2), [0, 1], "a budget between the text-only and the full estimate holds the call");
+  assert.deepEqual(await run(full * 1.01), [1, 0], "a budget the full estimate fits still calls the model");
 });
 
 test("P2.2: Tier 1 + Opus escalation run before Tier 2 advisory, reproducibleCandidate stays in Tier 1, and failed_everywhere/pr_streak skip unblock escalation", async () => {

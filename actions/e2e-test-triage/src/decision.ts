@@ -5,7 +5,7 @@ import { FAILED_STATUSES } from "../../shared/src/tsio.ts";
 import { errorSignature, exoneratedSet, isInfraError, JUDGED } from "./classify.ts";
 import { DEFAULTS } from "./config.ts";
 import { chainClears, CLEARING, evidenceIds, PACK_IMAGES, serverOf } from "./pack.ts";
-import { answerKey, buildBatchRequestText, cachedAnswer, expectedOutput, systemFor } from "./judge.ts";
+import { answerKey, batchSchema, buildBatchRequestText, cachedAnswer, causesFor, expectedOutput, systemFor } from "./judge.ts";
 import { costOf, ledgerTotals, newLedger } from "./pricing.ts";
 import type { Answer, BatchResult, Config, Finding, Ledger, Pack } from "./types.ts";
 
@@ -223,7 +223,9 @@ export async function judge(
     }
   };
   const estimateWorst = (model: string, chunk: Group[]): number | null => {
-    const chars = systemFor(chunk[0].lead.pack).length + buildBatchRequestText(chunk.map((g) => g.lead.pack)).length;
+    const packs = chunk.map((g) => g.lead.pack);
+    const schema = batchSchema(packs.map((_, i) => `f${i + 1}`), causesFor(packs[0]));
+    const chars = systemFor(packs[0]).length + buildBatchRequestText(packs).length + JSON.stringify(schema).length;
     const images = chunk.reduce((n, g) => n + (PACK_IMAGES.get(g.lead.pack)?.length ?? 0), 0);
     return costOf({ input_tokens: chars / 3 + images * 1600, output_tokens: expectedOutput(model, chunk.length) }, model, cfg.prices);
   };

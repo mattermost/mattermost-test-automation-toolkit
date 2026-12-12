@@ -4253,7 +4253,9 @@ async function judge(findings, packs, askMany, cfg = DEFAULTS, warn = () => {
     }
   };
   const estimateWorst = (model, chunk) => {
-    const chars = systemFor(chunk[0].lead.pack).length + buildBatchRequestText(chunk.map((g) => g.lead.pack)).length;
+    const packs2 = chunk.map((g) => g.lead.pack);
+    const schema = batchSchema(packs2.map((_, i) => `f${i + 1}`), causesFor(packs2[0]));
+    const chars = systemFor(packs2[0]).length + buildBatchRequestText(packs2).length + JSON.stringify(schema).length;
     const images = chunk.reduce((n, g) => n + (PACK_IMAGES.get(g.lead.pack)?.length ?? 0), 0);
     return costOf({ input_tokens: chars / 3 + images * 1600, output_tokens: expectedOutput(model, chunk.length) }, model, cfg.prices);
   };
@@ -4706,7 +4708,7 @@ function askCauseWith(fetchImpl, apiKey, model, ledger, prices, budgetUsd, warn 
     const text = `Jobs (JSON). Answer each by its id.
 ${JSON.stringify(jobs.map((j) => ({ id: String(j.id), name: j.name, conclusion: j.conclusion, failed_step: j.step, log_tail: j.tail })))}`;
     if (budgetUsd !== void 0) {
-      const worst = costOf({ input_tokens: (SYSTEM2.length + text.length) / 3, output_tokens: expectedOutput(model, jobs.length) }, model, prices);
+      const worst = costOf({ input_tokens: (SYSTEM2.length + text.length + JSON.stringify(schema).length) / 3, output_tokens: expectedOutput(model, jobs.length) }, model, prices);
       const spent = ledgerTotals(ledger).cost_usd;
       const budgetIsAmount = Number.isFinite(budgetUsd) && budgetUsd >= 0;
       if (worst == null || !Number.isFinite(worst) || spent == null || !Number.isFinite(spent) || !budgetIsAmount || spent + worst > budgetUsd) {

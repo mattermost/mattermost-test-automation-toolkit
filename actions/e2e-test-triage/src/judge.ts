@@ -157,7 +157,7 @@ Rules:
 
 const RELEASE_CAUSES: readonly Cause[] = ["app_bug", "test_bug", "flaky_environment", "server_compat"];
 export const systemFor = (pack: Pack): string => (pack.release ? SYSTEM_RELEASE : SYSTEM);
-const causesFor = (pack: Pack): readonly Cause[] => (pack.release ? RELEASE_CAUSES : CAUSES);
+export const causesFor = (pack: Pack): readonly Cause[] => (pack.release ? RELEASE_CAUSES : CAUSES);
 
 // Models that accept temperature (newer ones reject it with a 400).
 const TEMPERATURE_MODELS = ["claude-haiku-4-5", "claude-opus-4-6", "claude-sonnet-4-6"];
