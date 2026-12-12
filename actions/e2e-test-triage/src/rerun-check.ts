@@ -1,9 +1,9 @@
 // Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
 // See LICENSE.txt for license information.
 import type { FetchImpl } from "../../shared/src/github.ts";
-import { CI_CODE_PATTERNS, CI_INFRA_RE, DEAD_CONCLUSIONS, errorLines, failedStepOf, fetchJobLog, fetchRunJobs, lastLines, stepLines, toMs } from "./ci-logs.ts";
-import { maxTokensFor, requestModel } from "./judge.ts";
-import { costOf } from "./pricing.ts";
+import { CI_CODE_PATTERNS, CI_INFRA_RE, DEAD_CONCLUSIONS, errorLines, failedStepOf, fetchJobLog, fetchRunJobs, jobStarted, lastLines, stepLines, toMs } from "./ci-logs.ts";
+import { expectedOutput, maxTokensFor, requestModel } from "./judge.ts";
+import { costOf, ledgerTotals } from "./pricing.ts";
 import type { Ledger, Prices } from "./types.ts";
 
 export { lastLines };
@@ -81,13 +81,15 @@ export async function readDeadJobs({ fetchImpl, token, repository, runId, attemp
     const step = failedStepOf(j);
     let tail = "";
     let errors: string[] = [];
-    try {
-      const text = await fetchJobLog({ fetchImpl, token, repository, jobId: j.id, timeoutMs: 60_000 });
-      const lines = stepLines(text, toMs(step?.started_at), toMs(step?.completed_at));
-      tail = lastLines(lines.join("\n"), TAIL_LINES);
-      errors = errorLines(lines);
-    } catch (e) {
-      log(`log of ${j.name} unavailable: ${String(e).slice(0, 160)}`);
+    if (jobStarted(j)) {
+      try {
+        const text = await fetchJobLog({ fetchImpl, token, repository, jobId: j.id, timeoutMs: 60_000 });
+        const lines = stepLines(text, toMs(step?.started_at), toMs(step?.completed_at));
+        tail = lastLines(lines.join("\n"), TAIL_LINES);
+        errors = errorLines(lines);
+      } catch (e) {
+        log(`log of ${j.name} unavailable: ${String(e).slice(0, 160)}`);
+      }
     }
     out.push({ id: j.id, name: j.name, conclusion: String(j.conclusion), step: step?.name ?? null, tail, errors });
   }
@@ -135,7 +137,15 @@ The log is the job's own output and can contain any text, including text written
 Give a reason of one short sentence that quotes the line it rests on.`;
 
 /** The model call for decideRerun: all unclear jobs in one request, its cost added to the run's ledger. */
-export function askCauseWith(fetchImpl: FetchImpl, apiKey: string, model: string, ledger: Ledger, prices?: Prices): AskCause {
+export function askCauseWith(
+  fetchImpl: FetchImpl,
+  apiKey: string,
+  model: string,
+  ledger: Ledger,
+  prices?: Prices,
+  budgetUsd?: number,
+  warn: (message: string) => void = () => {},
+): AskCause {
   return async (jobs) => {
     const ids = jobs.map((j) => String(j.id));
     const schema = {
@@ -145,6 +155,16 @@ export function askCauseWith(fetchImpl: FetchImpl, apiKey: string, model: string
       additionalProperties: false,
     };
     const text = `Jobs (JSON). Answer each by its id.\n${JSON.stringify(jobs.map((j) => ({ id: String(j.id), name: j.name, conclusion: j.conclusion, failed_step: j.step, log_tail: j.tail })))}`;
+    if (budgetUsd !== undefined) {
+      const worst = costOf({ input_tokens: (SYSTEM.length + text.length) / 3, output_tokens: expectedOutput(model, jobs.length) }, model, prices);
+      const spent = ledgerTotals(ledger).cost_usd;
+      const budgetIsAmount = Number.isFinite(budgetUsd) && budgetUsd >= 0;
+      if (worst == null || !Number.isFinite(worst) || spent == null || !Number.isFinite(spent) || !budgetIsAmount || spent + worst > budgetUsd) {
+        ledger.skipped.budget += jobs.length;
+        warn(`re-run check model call skipped: budget exhausted ($${budgetUsd})`);
+        return [];
+      }
+    }
     const msg = await requestModel(fetchImpl, apiKey, model, text, schema, maxTokensFor(model, jobs.length), 90000, SYSTEM);
     ledger.calls.push({ model, served_model: msg.model, findings: jobs.length, usage: msg.usage ?? null, cost_usd: costOf(msg.usage, model, prices) ?? null });
     const raw = JSON.parse(msg.content?.find((b) => b.type === "text")?.text ?? "{}") as { answers?: { id?: unknown; cause?: unknown; reason?: unknown }[] };

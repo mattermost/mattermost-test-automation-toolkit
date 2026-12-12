@@ -3,6 +3,7 @@
 
 import { createHash } from "node:crypto";
 import type { FetchImpl } from "../../shared/src/github.ts";
+import { osOfReport } from "./config.ts";
 import { evidenceIds, PACK_IMAGES } from "./pack.ts";
 import type { AnswerOrError, BatchResult, Cause, Answer, Hunk, Pack, Provenance, Usage } from "./types.ts";
 
@@ -186,10 +187,16 @@ export const servedMatches = (requested: string, served: unknown): boolean =>
 // so an answer given without one must not be reused once it arrives.
 // A release pack keys them too: its rules read the other lanes.
 const UNKEYED_FIELDS: ReadonlySet<string> = new Set(["same_test_other_platforms_this_run"]);
-export const packKey = (model: string, pack: Pack): string =>
-  createHash("sha256")
-    .update(model + "\n" + JSON.stringify(Object.fromEntries(Object.entries(pack).filter(([k]) => pack.release || pack.earlier_failure_same_spec || !UNKEYED_FIELDS.has(k)))))
+export const packKey = (model: string, pack: Pack): string => {
+  const normalizedTest =
+    !pack.release && pack.test.report_name != null && osOfReport(pack.test.report_name) == null
+      ? { ...pack.test, report_name: null }
+      : pack.test;
+  const normalized = normalizedTest === pack.test ? pack : { ...pack, test: normalizedTest };
+  return createHash("sha256")
+    .update(model + "\n" + JSON.stringify(Object.fromEntries(Object.entries(normalized).filter(([k]) => pack.release || pack.earlier_failure_same_spec || !UNKEYED_FIELDS.has(k)))))
     .digest("hex");
+};
 
 export interface ImageBlock {
   type: "image";
@@ -310,10 +317,11 @@ export function batchSchema(ids: string[], causes: readonly Cause[] = CAUSES): o
 const isMissing = (e: unknown): boolean => Boolean((e as { missing?: unknown } | null | undefined)?.missing);
 
 /**
- * All of a run's findings in one request, shared context sent once. Returns one
- * answer or Error per pack; a finding left out gets an Error with `missing` set.
+ * Builds the deduplicated wire payload for one batch of packs: shared PR/diff context once
+ * (with redundant change_summary.examples omitted when changed_file_count <= 200), plus per-finding deltas.
+ * Also used by decision.ts so budget worst-case estimates reflect actual wire size.
  */
-export async function askModelBatch(fetchImpl: FetchImpl, apiKey: string, model: string, packs: Pack[], timeoutMs = 90000): Promise<BatchResult> {
+export function buildBatchRequestText(packs: Pack[]): string {
   const ids = packs.map((_, i) => `f${i + 1}`);
   const hunks = [...new Map<string, Hunk>(packs.flatMap((p) => p.diff_hunks_of_files_named_in_error).map((h): [string, Hunk] => [h.id, h])).values()];
   const release = Boolean(packs[0].release);
@@ -321,11 +329,32 @@ export async function askModelBatch(fetchImpl: FetchImpl, apiKey: string, model:
     const { pr, diff_hunks_of_files_named_in_error: own, ...rest } = p;
     return { id: ids[i], valid_evidence_ids: evidenceIds(p), ...(release ? {} : { related_hunks: own.map((h) => h.id) }), ...rest };
   });
+  const sharedPr = packs[0].pr;
+  const wirePr =
+    sharedPr.change_summary && sharedPr.changed_file_count <= 200
+      ? {
+          ...sharedPr,
+          change_summary: Object.fromEntries(
+            Object.entries(sharedPr.change_summary).map(([k, v]) => [k, { count: v.count }]),
+          ),
+        }
+      : sharedPr;
   // A release run's findings each carry their own release; a PR run shares its PR and diff.
-  const shared = release ? {} : { pr: packs[0].pr, diff_hunks: hunks };
-  const text = `Shared context for every finding (JSON):\n${JSON.stringify(shared)}\n\n` +
+  const shared = release ? {} : { pr: wirePr, diff_hunks: hunks };
+  return (
+    `Shared context for every finding (JSON):\n${JSON.stringify(shared)}\n\n` +
     `Findings (JSON). Answer every finding by its id, citing only that finding's valid_evidence_ids. ` +
-    `Return exactly ${ids.length} answer(s), one for each of: ${ids.join(", ")}.\n${JSON.stringify(items)}`;
+    `Return exactly ${ids.length} answer(s), one for each of: ${ids.join(", ")}.\n${JSON.stringify(items)}`
+  );
+}
+
+/**
+ * All of a run's findings in one request, shared context sent once. Returns one
+ * answer or Error per pack; a finding left out gets an Error with `missing` set.
+ */
+export async function askModelBatch(fetchImpl: FetchImpl, apiKey: string, model: string, packs: Pack[], timeoutMs = 90000): Promise<BatchResult> {
+  const ids = packs.map((_, i) => `f${i + 1}`);
+  const text = buildBatchRequestText(packs);
   const content: ContentBlock[] = [];
   for (const [i, p] of packs.entries()) {
     const images = PACK_IMAGES.get(p) ?? [];
@@ -392,5 +421,6 @@ export function parseAnswer(text: string, causes: readonly Cause[] = CAUSES): Om
 // v6: the pack no longer carries the rules' class and reason, so the model reads the evidence unanchored. Every v5
 // answer is a miss.
 // v8: packs carry ci_logs and service_logs and prompts instruct models on logs + screenshots. Every v7 answer is a miss.
+// v9: packKey normalizes non-OS dynamic worker report_name to null so cache hits survive worker reassignment across attempts.
 // A release pack is keyed with its own question, so a PR answer is never reused for it.
-export const answerKey = (model: string, pack: Pack): string => `v8:${packKey(model + "\n" + JSON.stringify(samplingFor(model)) + "\n" + systemFor(pack), pack)}`;
+export const answerKey = (model: string, pack: Pack): string => `v9:${packKey(model + "\n" + JSON.stringify(samplingFor(model)) + "\n" + systemFor(pack), pack)}`;

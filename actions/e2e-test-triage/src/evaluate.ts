@@ -63,6 +63,12 @@ export interface EvaluateParams {
   brokeBy?: ((findings: Finding[]) => Promise<void>) | null;
   /** Past runs of the specs a stopped Jest process skipped (see classifyNotRun); null when they could not be read. */
   specHistory?: SpecHistory | null;
+  /** The PR's base branch (e.g. a stacked parent PR's branch). */
+  prBase?: string | null;
+  /** The PR's head branch. */
+  prHead?: string | null;
+  /** Other PR numbers known to be stacked/sibling PRs (excluded from cross_pr). */
+  excludedPRs?: ReadonlySet<number> | null;
 }
 
 /** A run flagged as a whole (see infraVerdict) is red for it while any failure still blocks, or when none is named. */
@@ -96,6 +102,9 @@ export async function evaluateRun({
   fixedOnTrunk = null,
   brokeBy = null,
   specHistory = null,
+  prBase = null,
+  prHead = null,
+  excludedPRs = null,
 }: EvaluateParams): Promise<EvaluatedRun> {
   const isTrunkRun = prNumber == null;
   // A shard placeholder (no test name, a desktop shard stub, a mobile spec that did not run) has no history to read and
@@ -124,7 +133,7 @@ export async function evaluateRun({
     const files = (diff.files ?? []).map((f: ChangedFile) => ({ filename: f.filename, patch: f.patch }));
     const changed = files.map((f) => f.filename);
     const withPaths = tests.map((t) => ({ ...t, repo_path: repoPath(testRoot, t.file) }));
-    const changeContext = { testRoot, failingSpecs: withPaths.map((t) => t.repo_path).filter((p): p is string => Boolean(p)) };
+    const changeContext = { testRoot, failingSpecs: withPaths.map((t) => t.repo_path).filter((p): p is string => Boolean(p)), minTrunkRuns: cfg.minTrunkRuns };
     const unresolved = (t: { identity_unresolved?: boolean }, key: string): boolean => Boolean(t.identity_unresolved) || (history.ambiguous?.has(key) ?? false);
     result.findings = withPaths.map((t) => {
       const key = identityKey(t);
@@ -135,6 +144,9 @@ export async function evaluateRun({
         commitSha: id.commit_sha,
         // A cut-off list could hide the change: only a complete one may name the PR's line.
         patches: diff.ok ? files : null,
+        prBase,
+        prHead,
+        excludedPRs,
       });
     });
     // A PR that breaks its own server fails every test on the environment, so on a flagged run only the judge clears

@@ -30,6 +30,9 @@ test("a dead shard whose build, test server or dependencies broke is held, with 
   const server = classifyDeadJob(job({ step: "start-server", tail: "Waiting for http://localhost:8065\nserver is not healthy after 120s" }));
   assert.deepEqual([server.verdict, server.short], ["hold", "the test server did not start"]);
   assert.match(server.reason, /server is not healthy after 120s/);
+  const server404 = classifyDeadJob(job({ step: "start-server", tail: "Error: server is not healthy: HTTP code 404" }));
+  assert.deepEqual([server404.verdict, server404.short], ["hold", "the test server did not start"]);
+  assert.equal(classifyDeadJob(job({ step: "start-server", tail: "Failed to download artifact: HTTP code 404" })).verdict, "rerun");
   // A step's name alone, with no log line that shows what broke, holds nothing: it is re-run once to tell.
   assert.equal(classifyDeadJob(job({ step: "start-server", tail: "exited with code 1" })).verdict, "unclear");
   assert.equal(classifyDeadJob(job({ step: "Build app", tail: "" })).verdict, "unclear");
@@ -243,4 +246,46 @@ test("classifyDeadJob holds build failures present in errors when trailing warni
   }));
   assert.deepEqual([call.verdict, call.short], ["hold", "the build failed"]);
   assert.match(call.reason, /linker command failed/);
+});
+
+test("readDeadJobs skips /logs for never-started jobs", async () => {
+  const logCalls: number[] = [];
+  const fetchImpl = (async (url: string) => {
+    if (url.includes("/jobs?")) {
+      return Response.json({
+        total_count: 2,
+        jobs: [
+          { id: 1, name: "machine-1", status: "completed", conclusion: "cancelled", steps: [] },
+          { id: 2, name: "machine-2", status: "completed", conclusion: "failure", steps: [{ name: "Run tests", conclusion: "failure", started_at: "2026-11-04T12:00:00Z", completed_at: "2026-11-04T12:01:00Z" }] },
+        ],
+      });
+    }
+    const m = /\/jobs\/(\d+)\/logs/.exec(url);
+    if (m) {
+      logCalls.push(Number(m[1]));
+      return new Response("2026-11-04T12:00:30Z ECONNRESET");
+    }
+    throw new Error(`unexpected ${url}`);
+  }) as FetchImpl;
+  const dead = await readDeadJobs({ fetchImpl, token: "t", repository: "o/r", runId: "1", attempt: "1", log: () => {} });
+  assert.equal(dead.length, 2);
+  assert.deepEqual(logCalls, [2]);
+  assert.equal(dead[0].tail, "");
+  assert.match(dead[1].tail, /ECONNRESET/);
+});
+
+test("P2.3: askCauseWith respects remaining budgetUsd and falls back gracefully to rerun when exhausted", async () => {
+  let called = 0;
+  const fetchImpl = (async () => {
+    called++;
+    return Response.json({});
+  }) as FetchImpl;
+  const ledger = newLedger();
+  const warnings: string[] = [];
+  const ask = askCauseWith(fetchImpl, "AK", "claude-sonnet-5-5", ledger, undefined, 0.0001, (w) => warnings.push(w));
+  const decision = await decideRerun([job({ id: 3, conclusion: "cancelled", step: "Run tests", tail: "Booting simulator" })], ask);
+  assert.equal(called, 0, "model was not called when budget was exhausted");
+  assert.equal(decision.rerun, true, "falls back gracefully to rerun");
+  assert.equal(ledger.skipped.budget, 1);
+  assert.ok(warnings.some((w) => /budget exhausted/.test(w)));
 });

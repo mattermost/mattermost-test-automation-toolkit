@@ -223,10 +223,11 @@ export async function enrichFindings({
         // the error doesn't name can still be what broke the test.
         if (cmp) {
           const files = cmp.files;
+          const related = files.filter((x) => namesChangedFile(f, x.filename)).map((x) => ({ file: x.filename, patch: x.patch.slice(0, 2000) }));
           f.since_last_pass = {
             files: files.map((x) => x.filename),
-            related: files.filter((x) => namesChangedFile(f, x.filename)).map((x) => ({ file: x.filename, patch: x.patch.slice(0, 2000) })),
-            changes: files.length <= 10 ? files.slice(0, 5).map((x) => ({ file: x.filename, patch: x.patch.slice(0, 1500) })) : [],
+            related,
+            changes: [],
             // A cut-off list cannot show that nothing related changed, so it never clears (see thisPrHistory).
             complete: cmp.complete,
           };
@@ -242,6 +243,16 @@ export async function enrichFindings({
             }
             const then = atPass.get(sha);
             if (then) f.since_last_pass.pr_changed = prChangedSince(f.since_last_pass.files, prFiles, then);
+          }
+          if (f.this_pr?.latest === "passed" && files.length <= 10) {
+            // Only exclude files whose patches will appear in related_changes (up to 3 PR-own related files);
+            // base-branch related files move to related_from_base (filenames only), so keep their patches in changes.
+            const own = f.since_last_pass.pr_changed ? new Set(f.since_last_pass.pr_changed) : null;
+            const shownRelated = new Set(related.filter((r) => !own || own.has(r.file)).slice(0, 3).map((r) => r.file));
+            f.since_last_pass.changes = files
+              .filter((x) => !shownRelated.has(x.filename))
+              .slice(0, 5)
+              .map((x) => ({ file: x.filename, patch: x.patch.slice(0, 1500) }));
           }
         }
       }

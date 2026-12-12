@@ -10,10 +10,10 @@ import { compositeIdentityFrom, fetchRun, missingArrived, NoResultsError, Supers
 import type { CompositeIdentity, RunResult, Wait } from "../../shared/src/tsio.ts";
 import { isShardPlaceholder, isSpecNotRun, isSpecStopped } from "./classify.ts";
 import { skimRunArtifacts } from "./artifacts.ts";
-import { skimCiLogsForFindings } from "./ci-logs.ts";
+import { OWN_RESULT_JOB, skimCiLogsForFindings } from "./ci-logs.ts";
 import { configFrom, DEFAULTS, historyLane, PR_SPEND_KEY } from "./config.ts";
 import { evidenceFor, loadEvidence, mergeEvidence } from "./evidence.ts";
-import { dropStormRuns, fetchChangedFiles, fetchHistory, fetchSpecRuns, markBrokeBy, markFixedOnTrunk, markOutOfDate, trunkRunsOn } from "./history.ts";
+import { dropStormRuns, fetchChangedFiles, fetchHistory, fetchSpecRuns, findStackedPRs, markBrokeBy, markFixedOnTrunk, markOutOfDate, trunkRunsOn } from "./history.ts";
 import { enrichFindings, siblingPlatforms } from "./enrich.ts";
 import { askModelBatch } from "./judge.ts";
 import { evaluateRun } from "./evaluate.ts";
@@ -40,6 +40,7 @@ export interface TriageIdentity extends CompositeIdentity {
 interface PullInfo {
   title?: string;
   base?: { ref?: string | null } | null;
+  head?: { ref?: string | null; repo?: { full_name?: string | null } | null } | null;
   labels?: ({ name?: string } | null)[] | null;
 }
 
@@ -198,7 +199,7 @@ async function redOutsideTests(api: GhApi, id: TriageIdentity, context: string, 
   }
 }
 
-async function laneRedWhy(api: GhApi, id: TriageIdentity, context: string, flaky: number, log: (message: string) => void): Promise<"flaky" | "upstream" | "outside" | null> {
+async function laneRedWhy(api: GhApi, id: TriageIdentity, context: string, flaky: number, log: (message: string) => void): Promise<"flaky" | "upstream" | "incomplete" | "outside" | null> {
   try {
     const own = (await readStatuses(api, id)).find((r) => r.context === context);
     if (own?.state !== "failure" && own?.state !== "error") return null;
@@ -207,6 +208,7 @@ async function laneRedWhy(api: GhApi, id: TriageIdentity, context: string, flaky
     const text = String(own.description ?? "");
     // A job outside the tests failed (a dead worker), and e2e-test-status said so: a re-run may be asked for.
     if (isUpstreamFailed(text)) return "upstream";
+    if (own.state === "failure" && isReportsIncomplete(text)) return "incomplete";
     const testsFailed = /\b[1-9]\d* failed\b/.test(text) || text.startsWith(FAILED_TESTS);
     return flaky > 0 && own.state === "failure" && testsFailed && !isUpstreamFailed(text) && !isReportsIncomplete(text) ? "flaky" : "outside";
   } catch (e) {
@@ -296,7 +298,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
   const flakyOnly = redWhy === "flaky";
   // A lane red outside its test results: no results, missing reports, or a job outside the tests died. Triage gives
   // it a verdict of its own (see judgeLane): every red lane gets one.
-  const outsideTests = Boolean(laneOnly) || Boolean(run.missing) || redWhy === "upstream" || redWhy === "outside";
+  const outsideTests = Boolean(laneOnly) || Boolean(run.missing) || redWhy === "upstream" || redWhy === "incomplete" || redWhy === "outside";
   // What triage decides from the tests: failures, missing reports, or a lane red only for tests that passed on a retry.
   // A lane red outside its tests is decided too, but only once its verdict rests on what TSIO's orchestration says
   // (see grounded below): a job that died is not, by itself, a reason to write anything.
@@ -331,7 +333,10 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
     // A PR's trunk is its base branch, when TSIO has enough of that branch's runs to judge by (a stacked PR's base often has
     // too few); otherwise it is the repository's default branch, and the summary says so.
     const prBase = isTrunkRun ? null : pull.base?.ref ?? null;
+    const isForkPr = Boolean(pull.head?.repo?.full_name && pull.head.repo.full_name.toLowerCase() !== id.repository.toLowerCase());
+    const prHead = isTrunkRun || isForkPr ? null : pull.head?.ref ?? id.branch ?? null;
     let trunkBranch: string | null | undefined = isTrunkRun ? id.branch : prBase;
+    let excludedPRs: Set<number> | null = null;
     // A run with no PR on a branch other than the default (a release candidate's CMT) runs that branch's own copies of
     // the tests, which the default branch may have changed since: the default branch is its base.
     if (isTrunkRun && id.branch && run.failing.length) {
@@ -371,6 +376,9 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
         }
       }
       await dropStormRuns({ history, fetchImpl, base, minFailures: cfg.infraMinFailures, trunkBranch, own: run.group_id, pr: prNumber, log });
+      if (!isTrunkRun && prNumber != null && !history.unavailable) {
+        excludedPRs = await findStackedPRs({ history, api, repository: id.repository, prNumber, prHead, prBase, trunkBranch, commitSha: id.commit_sha, log });
+      }
     } else if (run.failing.some(isSpecStopped)) {
       // A skipped spec is never cleared while the change edits it (see classifyNotRun).
       diff = await fetchChangedFiles(api, id, prNumber, log);
@@ -490,6 +498,9 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
       fixedOnTrunk: (findings) => markFixedOnTrunk({ findings, api, id, baseBranch: trunkBranch, log }),
       brokeBy: (findings) => markBrokeBy({ findings, api, id, log }),
       specHistory,
+      prBase,
+      prHead,
+      excludedPRs,
     });
     seen.result = result;
     // A lane red outside its tests, or one with so many failures that triage flagged the run instead of judging them:
@@ -497,21 +508,33 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
     // and replaces a flag (a mass failure is the base branch's or the PR's, not "many failures").
     const flagged = activeFlag(result.infra, result.findings);
     let lane: JudgedLane | null = null;
+    let lateReportsClean = false;
     if ((outsideTests || flagged) && context) {
       if (!diff.ok && prNumber) diff = await fetchChangedFiles(api, id, prNumber, log);
       const laneBase = isTrunkRun ? id.branch ?? null : prBase;
+      const testsBlock = result.findings.some((f) => f.blocking) || Boolean(result.unnamed);
       const judged = await judgeLane({
         env, fetchImpl, api, tsio: base, id, context, base: laneBase, trunkRun: isTrunkRun,
         prFiles: diff.ok ? diff.files.map((f) => f.filename) : null, lanePaths: lanePathsOf(testRoot, cfg.supportPaths),
-        judgedSpecs: run.failing.map((t) => t.file), noResults: Boolean(laneOnly), reportAttempt: run.attempt ?? null, log,
+        judgedSpecs: run.failing.filter((t) => !isShardPlaceholder(t)).map((t) => t.file), testsBlock, reportsMissing: Boolean(run.missing), noResults: Boolean(laneOnly), reportAttempt: run.attempt ?? null, log,
       });
       const mass = ["broken on main", "fixed on main", "caused by PR"].includes(judged.verdict.label);
-      const testsBlock = result.findings.some((f) => f.blocking);
       // A lane without an orchestration (one that does not lease its specs) keeps the judgement it had: its jobs alone
       // cannot show that every spec ran. A lane with no results at all is judged on whatever could be read.
       const grounded = Boolean(judged.orchestration) || Boolean(laneOnly);
       if (grounded && (outsideTests ? !testsBlock || (flagged && mass) : mass)) lane = judged;
-      if (lane) {
+      // Early-polling race (#40831): the lane status was written as failure (e.g. REPORTS_INCOMPLETE) before all reports
+      // arrived, but now every report is in with 0 failures, passing tests, no orchestration (confirmed 404), and every
+      // non-result job completed cleanly. Allow triage to publish success (still gated by publisher.write / mayPublish).
+      const nonResultJobs = (judged.jobs?.jobs ?? []).filter((j) => !OWN_RESULT_JOB.test(j.short));
+      const allJobsGreen =
+        nonResultJobs.length > 0 &&
+        nonResultJobs.every((j) => j.conclusion === "success" || j.conclusion === "skipped") &&
+        nonResultJobs.some((j) => j.conclusion === "success");
+      if (!lane && !judged.orchestration && !judged.orchestrationError && !run.failing.length && !run.missing && run.counts.passed + run.counts.flaky > 0 && redWhy === "incomplete" && allJobsGreen) {
+        lateReportsClean = true;
+      }
+      if (lane || lateReportsClean) {
         decides = true;
         if (enforce && !announce) {
           announce = true;
@@ -520,7 +543,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
           }
         }
       }
-      log(`e2e-test-triage: lane ${lane ? "verdict" : "read (tests decide)"}: ${judged.verdict.label} (${judged.verdict.fault}): ${judged.verdict.what}`);
+      log(`e2e-test-triage: lane ${lane ? "verdict" : lateReportsClean ? "late reports clean" : "read (tests decide)"}: ${judged.verdict.label} (${judged.verdict.fault}): ${judged.verdict.what}`);
     }
     // A lane red only for placeholders and missing reports, no test's result. Within the repo's allowance the failed jobs
     // are re-run, and the new attempt is triaged again (see e2e-test-rerun); the last attempt asks a person. A lane a test
@@ -540,7 +563,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
     if (!lane && (onlyNoResults || onlyDeadJobs)) {
       try {
         const dead = await readDeadJobs({ fetchImpl, token: String(env.GITHUB_TOKEN), repository: id.repository, runId: String(id.gh_run_id), attempt: String(attempt), log });
-        rerunCheck = await decideRerun(dead, apiKey && !prSpendUnknown ? askCauseWith(fetchImpl, apiKey, cfg.model, result.ai, cfg.prices) : null, log);
+        rerunCheck = await decideRerun(dead, apiKey && !prSpendUnknown ? askCauseWith(fetchImpl, apiKey, cfg.model, result.ai, cfg.prices, cfg.budgetUsd, log) : null, log);
       } catch (e) {
         rerunCheck = { rerun: false, held: null, reason: `the run's jobs could not be read (${String(e).slice(0, 120)}; the action needs actions: read)` };
       }
@@ -560,7 +583,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
       }
     }
     if (cfg.budgetLabel) result.ai.budgetLabel = cfg.budgetLabel;
-    const laneRed = redWhy === "outside" || redWhy === "upstream";
+    const laneRed = !lateReportsClean && (redWhy === "outside" || redWhy === "incomplete" || redWhy === "upstream");
     if (flakyOnly)
       notes.push(`No test failed: the ${run.counts.flaky === 1 ? "1 test that failed a try" : `${run.counts.flaky} tests that failed a try`} passed on a retry. The lane counted ${run.counts.flaky === 1 ? "it" : "them"} as failed.`);
     // The lane's own re-run: only for a machine failure, and only within the repo's allowance. A lane whose orchestration
@@ -578,7 +601,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
     // died, a report is missing) turns green only on the orchestration ("all specs ran"). Tests that all cleared beside a
     // dead job leave it red, so success is never written for a lane that gate would keep red. A run that writes nothing
     // (decides is false) is left to the gate.
-    if (decides && result.verdict === "SUCCESS" && lane?.verdict.label !== "all specs ran" && context && (outsideTests || (run.failing.length > 0 && (await redOutsideTests(api, id, context, log)))))
+    if (decides && result.verdict === "SUCCESS" && lane?.verdict.label !== "all specs ran" && !lateReportsClean && context && (outsideTests || (run.failing.length > 0 && (await redOutsideTests(api, id, context, log)))))
       result.verdict = "FAILURE";
     // The lane's own text agrees with what is written: a verdict held red above renders red too (report-only keeps it).
     if (enforce && lane && lane.verdict.state === "success" && result.verdict !== "SUCCESS") lane = { ...lane, verdict: { ...lane.verdict, state: "failure" } };
@@ -643,7 +666,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
     else if (announce) {
       // The same labels as the E2E check's text (see statusDescription), and its re-run wording.
       const again = held ? `not re-run: ${held}` : rerun ? RERUNNING : RERUN;
-      await postTriageCheck(result.verdict === "SUCCESS" ? "success" : "failure", lane ? description : flakyOnly ? `${run.counts.flaky} flaky, passed on retry · no test failed` : (flag && !result.findings.length
+      await postTriageCheck(result.verdict === "SUCCESS" ? "success" : "failure", lane || lateReportsClean ? description : flakyOnly ? `${run.counts.flaky} flaky, passed on retry · no test failed` : (flag && !result.findings.length
         ? `${run.counts.failed} failed · not triaged, ${runFlag(flag)}`
         : `${run.counts.failed} failed → ${statusLabels(result.findings, run.counts.failed).map((l) => (l === RERUN ? again : l)).join(", ") || "none cleared"}${flag ? ` · ${runFlag(flag)}` : ""}${result.unnamed && result.findings.length ? ` · ${again}` : ""}`) + (result.missing ? ` · ${result.missing.short}` : ""));
     }

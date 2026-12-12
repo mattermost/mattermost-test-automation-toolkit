@@ -81,6 +81,8 @@ export interface ThisPRStats {
   last_pass: At | null;
   /** The status of this PR's most recent earlier run of the test ("" when there is none). */
   latest: string;
+  /** True when at least one earlier failure on this PR failed with this same error (ids masked). */
+  same_error?: boolean;
 }
 
 /** One test's verdict input: the test, its class and reason, and the history statistics behind them. */
