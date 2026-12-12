@@ -9,7 +9,7 @@ import { crc32 } from "node:zlib";
 import { canChange, decide, decideRelease, judge, unblocks } from "./decision.ts";
 import { EXONERATED_ON_TRUNK, changeTouchesFailure, classify, classifyNotRun, errorSignature, failureAnchors, holdFailedEverywhere, infraVerdict, isInfraError, isShardPlaceholder, markEarlierFailures, sameFailure } from "./classify.ts";
 import { DEFAULTS, PR_SPEND_KEY, configFrom, historyLane, laneOf, laneOfReport, repoPath } from "./config.ts";
-import { SYSTEM_RELEASE, answerKey, askModelBatch, cachedAnswer, packKey, parseAnswer, samplingFor, servedMatches } from "./judge.ts";
+import { SYSTEM_RELEASE, answerKey, askModelBatch, buildBatchRequestText, cachedAnswer, packKey, parseAnswer, samplingFor, servedMatches } from "./judge.ts";
 import type { OutOfDateResult } from "./history.ts";
 import { OUT_OF_DATE_DIR_CAP, dropStormRuns, fetchChangedFiles, fetchHistory, fetchSpecRuns, findStackedPRs, markBrokeBy, markFixedOnTrunk, markOutOfDate, trunkRunsOn } from "./history.ts";
 import { commonSenseClear, onlyOnPlatform, platformOf } from "./common-sense.ts";
@@ -2394,7 +2394,7 @@ test("extra evidence: changes since the last pass, the code at the failure, othe
   await siblingPlatforms({ findings: [f], fetchImpl: tsio, base: "http://tsio", id: { repository: "o/r", commit_sha: "head", gh_run_id: "9", gh_run_attempt: "1", name: "pw" }, log: (m) => logs.push(m) });
   assert.deepEqual(f.since_last_pass?.files, [".github/ci.yml", "specs/a.spec.ts"]);
   assert.deepEqual(f.since_last_pass?.related.map((r) => r.file), ["specs/a.spec.ts"], "the spec itself changed since the pass");
-  assert.equal(f.since_last_pass?.changes?.length, 2, "a small change set goes to the judge whole");
+  assert.deepEqual(f.since_last_pass?.changes?.map((c) => c.file), [".github/ci.yml"], "other files in a small change set go to the judge without duplicating related");
   assert.equal(f.code_near_failure, "1  one\n2  two\n3> three\n4  four");
   assert.deepEqual(f.other_lanes, [{ platform: "detox-ios", result: "passed" }], "only this run's other platforms");
   const noLogs: string[] = [];
@@ -3588,8 +3588,8 @@ test("the answer-cache key ignores the other-platform evidence, and is the v8 ke
   assert.equal(answerKey("claude-sonnet-5-5", withOthers), answerKey("claude-sonnet-5-5", pack), "the evidence is not part of the key");
   // v8 for this pack: packs carry ci_logs and service_logs and prompts instruct models on logs + screenshots, so every v7 answer is a miss.
   // A cached v8 answer keeps this key, so no call is paid again.
-  assert.match(answerKey("claude-sonnet-5-5", pack), /^v8:/);
-  assert.equal(answerKey("claude-sonnet-5-5", pack), "v8:96679da784bbf7958215992701b823ddd01cedab7d686360a87eff4ff99c890c");
+  assert.match(answerKey("claude-sonnet-5-5", pack), /^v9:/);
+  assert.equal(answerKey("claude-sonnet-5-5", pack), "v9:96679da784bbf7958215992701b823ddd01cedab7d686360a87eff4ff99c890c");
 });
 
 test("a sibling's same leaf title in another describe block is another test: no other-platform line", async () => {
@@ -6621,4 +6621,99 @@ test("P1.1: lane status stuck on REPORTS_INCOMPLETE publishes success once all r
     assert.equal(statuses.filter((s) => s.context === "e2e-test/playwright").length, 0);
     assert.match(readFileSync(output, "utf8"), /^published=false$/m);
   });
+});
+
+test("P2.1: batch worst-case uses deduplicated wire payload and shrinks oversized chunks to the largest fitting prefix", async () => {
+  const files = Array.from({ length: 100 }, (_, i) => ({ filename: `webapp/src/file_${i}.tsx`, patch: "@@ -1 +1 @@\n+x" }));
+  const findings = Array.from({ length: 8 }, (_, i) =>
+    classify({ file: `specs/s${i}.spec.ts`, title: `t${i}`, error: `AssertionError: boom ${i}` }, [...trunkPasses(8), ...crossPR(31)], files.map((f) => f.filename), DEFAULTS, 5),
+  );
+  const packs = findings.map((f) => buildPack(f, files, prCtx, []));
+  const naiveChars = packs.reduce((n, p) => n + JSON.stringify(p).length, 0);
+  const wireChars = buildBatchRequestText(packs).length;
+  assert.ok(wireChars < naiveChars / 2, `deduplicated wire (${wireChars}) is much smaller than naive (${naiveChars})`);
+
+  const model = "claude-haiku-4-5";
+  const costOfK = (k: number) => {
+    const c = buildBatchRequestText(packs.slice(0, k)).length + 8000;
+    return ((c / 3) * 1 + (100 + 250 * k) * 5) / 1_000_000;
+  };
+  const tightBudget = (costOfK(3) + costOfK(4)) / 2;
+  const sent: number[] = [];
+  const ledger = newLedger();
+  await judge(findings, packs, async (ps, m) => {
+    sent.push(ps.length);
+    return ok(flakyAnswer)(ps, m);
+  }, { ...DEFAULTS, model, escalationModel: "", budgetUsd: tightBudget }, () => {}, false, ledger);
+  assert.deepEqual(sent, [3], "shrunk to largest fitting prefix instead of skipping all 8");
+  assert.equal(ledger.skipped.budget, 5);
+});
+
+test("P2.2: Tier 1 + Opus escalation run before Tier 2 advisory, reproducibleCandidate stays in Tier 1, and failed_everywhere/pr_streak skip unblock escalation", async () => {
+  const t1 = classify({ ...failing, file: "specs/t1.spec.ts" }, [...trunkPasses(8), ...crossPR(31)], [], DEFAULTS, 5);
+  const t2 = classify({ ...failing, file: "specs/t2.spec.ts", error: "AssertionError: totally novel" }, trunkPasses(8), [], DEFAULTS, 5);
+  const order: string[] = [];
+  await judge([t1, t2], [buildPack(t1, [], prCtx, []), buildPack(t2, [], prCtx, [])], async (ps, m) => {
+    order.push(`${m}:${ps.map((p) => p.test.file).join(",")}`);
+    return ok({ ...flakyAnswer, confidence: m === DEFAULTS.model ? 0.72 : 0.92 })(ps, m);
+  }, { ...WITH_FABLE, advise: true }, () => {});
+  assert.deepEqual(order, [
+    `${DEFAULTS.model}:specs/t1.spec.ts`,
+    `${WITH_FABLE.escalationModel}:specs/t1.spec.ts`,
+    `${DEFAULTS.model}:specs/t2.spec.ts`,
+  ]);
+
+  const repro = classify({ ...failing, error: "AssertionError: totally novel", tries: { ran: 2, failed: 2 } }, trunkPasses(8), [], DEFAULTS, 5);
+  const reproAsked: string[] = [];
+  await judge([repro], [buildPack(repro, [], prCtx, [])], async (ps, m) => {
+    reproAsked.push(m);
+    return ok({ cause: "flaky_environment", confidence: 0.8, cited_evidence: ["error"], explanation: "transient" })(ps, m);
+  }, { ...DEFAULTS, escalationModel: "", advise: false }, () => {});
+  assert.deepEqual(reproAsked, [DEFAULTS.model], "reproducibleCandidate is asked even with advise=false");
+
+  const fe = classify({ ...failing, error: "Error: expected visible" }, [...trunkPasses(8), ...crossPR(31)], [], DEFAULTS, 5);
+  fe.failed_everywhere = ["windows"];
+  const feAsked: string[] = [];
+  await judge([fe], [buildPack(fe, [], prCtx, [])], async (ps, m) => {
+    feAsked.push(m);
+    return ok({ ...flakyAnswer, confidence: 0.72 })(ps, m);
+  }, WITH_FABLE, () => {});
+  assert.deepEqual(feAsked, [DEFAULTS.model], "failed_everywhere does not escalate for a non-PR unblock");
+});
+
+test("P2.4: packKey normalizes non-OS dynamic worker report_name to null while preserving OS names and release packs", () => {
+  const f = classify(failing, [...trunkPasses(8), ...crossPR(31)], [], DEFAULTS, 5);
+  const w1 = buildPack({ ...f, report_name: "dispatch-run-playwright--chrome-14" }, [], prCtx, []);
+  const w2 = buildPack({ ...f, report_name: "dispatch-run-playwright--chrome-7" }, [], prCtx, []);
+  const wNull = buildPack({ ...f, report_name: null }, [], prCtx, []);
+  assert.equal(packKey(DEFAULTS.model, w1), packKey(DEFAULTS.model, w2));
+  assert.equal(packKey(DEFAULTS.model, w1), packKey(DEFAULTS.model, wNull));
+  const win = buildPack({ ...f, report_name: "e2e-on-windows-latest" }, [], prCtx, []);
+  const mac = buildPack({ ...f, report_name: "e2e-on-macos-latest" }, [], prCtx, []);
+  assert.notEqual(packKey(DEFAULTS.model, win), packKey(DEFAULTS.model, mac));
+});
+
+test("P2.5: wire payload omits change_summary.examples when changed_file_count <= 200 and enrich only attaches non-duplicate changes when latest === passed", async () => {
+  const f = classify(failing, [...trunkPasses(8), ...crossPR(31)], ["app/a.ts"], DEFAULTS, 5);
+  const pack = buildPack(f, [{ filename: "app/a.ts", patch: "@@ -1 +1 @@" }], prCtx, []);
+  const wire = buildBatchRequestText([pack]);
+  assert.ok(!wire.includes(`"examples":`), "redundant examples stripped when changed_file_count <= 200");
+
+  const fFail = classify(failing, [
+    { file: failing.file, title: failing.title, retry_count: 0, status: "failed", gh_pr_number: 5, commit_sha: "c2" },
+    { file: failing.file, title: failing.title, retry_count: 0, status: "passed", gh_pr_number: 5, commit_sha: "c1" },
+  ], [], DEFAULTS, 5);
+  const fPass = classify({ ...failing, error: "Error: expected server_form" }, [
+    { file: failing.file, title: failing.title, retry_count: 0, status: "passed", gh_pr_number: 5, commit_sha: "c1" },
+  ], [], DEFAULTS, 5);
+  const api = async (_m: string, path: string) => {
+    if (path.includes("/compare/")) {
+      return { files: [{ filename: "app/server_form.tsx", patch: "@@ -1 +1 @@" }, { filename: "app/other.tsx", patch: "@@ -2 +2 @@" }] };
+    }
+    return null;
+  };
+  await enrichFindings({ findings: [fFail, fPass], api, id: { repository: "o/r", commit_sha: "cur" }, testRoot: "." });
+  assert.deepEqual(fFail.since_last_pass?.changes, [], "no changes attached when latest !== passed");
+  assert.deepEqual(fPass.since_last_pass?.related.map((r) => r.file), ["app/server_form.tsx"]);
+  assert.deepEqual(fPass.since_last_pass?.changes?.map((c) => c.file), ["app/other.tsx"], "related file not duplicated in changes");
 });

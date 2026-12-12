@@ -223,10 +223,15 @@ export async function enrichFindings({
         // the error doesn't name can still be what broke the test.
         if (cmp) {
           const files = cmp.files;
+          const related = files.filter((x) => namesChangedFile(f, x.filename)).map((x) => ({ file: x.filename, patch: x.patch.slice(0, 2000) }));
+          const relatedFiles = new Set(related.map((r) => r.file));
           f.since_last_pass = {
             files: files.map((x) => x.filename),
-            related: files.filter((x) => namesChangedFile(f, x.filename)).map((x) => ({ file: x.filename, patch: x.patch.slice(0, 2000) })),
-            changes: files.length <= 10 ? files.slice(0, 5).map((x) => ({ file: x.filename, patch: x.patch.slice(0, 1500) })) : [],
+            related,
+            changes:
+              f.this_pr?.latest === "passed" && files.length <= 10
+                ? files.filter((x) => !relatedFiles.has(x.filename)).slice(0, 5).map((x) => ({ file: x.filename, patch: x.patch.slice(0, 1500) }))
+                : [],
             // A cut-off list cannot show that nothing related changed, so it never clears (see thisPrHistory).
             complete: cmp.complete,
           };

@@ -270,3 +270,19 @@ test("readDeadJobs skips /logs for never-started jobs", async () => {
   assert.equal(dead[0].tail, "");
   assert.match(dead[1].tail, /ECONNRESET/);
 });
+
+test("P2.3: askCauseWith respects remaining budgetUsd and falls back gracefully to rerun when exhausted", async () => {
+  let called = 0;
+  const fetchImpl = (async () => {
+    called++;
+    return Response.json({});
+  }) as FetchImpl;
+  const ledger = newLedger();
+  const warnings: string[] = [];
+  const ask = askCauseWith(fetchImpl, "AK", "claude-sonnet-5-5", ledger, undefined, 0.0001, (w) => warnings.push(w));
+  const decision = await decideRerun([job({ id: 3, conclusion: "cancelled", step: "Run tests", tail: "Booting simulator" })], ask);
+  assert.equal(called, 0, "model was not called when budget was exhausted");
+  assert.equal(decision.rerun, true, "falls back gracefully to rerun");
+  assert.equal(ledger.skipped.budget, 1);
+  assert.ok(warnings.some((w) => /budget exhausted/.test(w)));
+});

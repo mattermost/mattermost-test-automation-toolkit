@@ -5,7 +5,7 @@ import { FAILED_STATUSES } from "../../shared/src/tsio.ts";
 import { errorSignature, exoneratedSet, isInfraError, JUDGED } from "./classify.ts";
 import { DEFAULTS } from "./config.ts";
 import { chainClears, CLEARING, evidenceIds, PACK_IMAGES, serverOf } from "./pack.ts";
-import { answerKey, cachedAnswer, expectedOutput, maxTokensFor, systemFor } from "./judge.ts";
+import { answerKey, buildBatchRequestText, cachedAnswer, expectedOutput, systemFor } from "./judge.ts";
 import { costOf, ledgerTotals, newLedger } from "./pricing.ts";
 import type { Answer, BatchResult, Config, Finding, Ledger, Pack } from "./types.ts";
 
@@ -107,8 +107,10 @@ export function canChange(cls: string, pack: Pack, isTrunkRun = false, infraClea
 // An answer that would change the outcome at a higher confidence, and fell short; or
 // one that blames the PR without the change that would explain it, which the judge's
 // rules forbid and which would otherwise keep a failure red on no evidence.
-function nearMiss(cls: string, answer: Answer | null | undefined, pack: Pack, cfg: Config, isTrunkRun: boolean): boolean {
+function nearMiss(f: Finding, answer: Answer | null | undefined, pack: Pack, cfg: Config, isTrunkRun: boolean): boolean {
   if (!answer) return false;
+  const cls = f.class;
+  const heldNoUnblock = Boolean(f.failed_everywhere?.length || f.pr_streak);
   const known = new Set(evidenceIds(pack));
   const cited = answer.cited_evidence.filter((c) => known.has(c));
   if (pack.release) {
@@ -120,11 +122,11 @@ function nearMiss(cls: string, answer: Answer | null | undefined, pack: Pack, cf
   if (JUDGED.has(cls) && answer.cause === "caused_by_pr" && !hunk && hasPackHunk) return true;
   if (answer.confidence < cfg.escalateMin) {
     const richRuntime = Boolean(pack.ci_logs || pack.service_logs || (pack.producer_evidence?.screenshots.length ?? 0) > 0);
-    return richRuntime && !exoneratedSet(isTrunkRun).has(cls) && canChange(cls, pack, isTrunkRun, cfg.infraClears);
+    return richRuntime && !exoneratedSet(isTrunkRun).has(cls) && (heldNoUnblock ? hasPackHunk : canChange(cls, pack, isTrunkRun, cfg.infraClears));
   }
   if (exoneratedSet(isTrunkRun).has(cls)) return answer.cause === "caused_by_pr" && hunk && answer.confidence < cfg.vetoMin;
   if (JUDGED.has(cls) && answer.cause === "caused_by_pr" && hunk && answer.confidence < cfg.minConfidence) return true;
-  return JUDGED.has(cls) && answer.cause !== "caused_by_pr" && answer.confidence < cfg.minConfidence && unblocks(answer.cause, cited, pack, cls, cfg.infraClears);
+  return !heldNoUnblock && JUDGED.has(cls) && answer.cause !== "caused_by_pr" && answer.confidence < cfg.minConfidence && unblocks(answer.cause, cited, pack, cls, cfg.infraClears);
 }
 
 /** A group of findings that share one question to the model: the first is asked, the others take its answer. */
@@ -173,7 +175,15 @@ export async function judge(
     if (!pack || f.identity_unresolved || !(pack.release ? f.blocking : (JUDGED.has(f.class) && f.blocking) || exoneratedSet(isTrunkRun).has(f.class))) continue;
     // A held streak with a related hunk is asked: the one change an answer can make is to blame the PR from it.
     const blamable = Boolean(f.pr_streak) && evidenceIds(pack).some((id) => id.startsWith("hunk_"));
-    const advisory = !pack.release && !blamable && !canChange(f.class, pack, isTrunkRun, cfg.infraClears);
+    // A reproducible_regression candidate can be cleared by judgeClearsEnv (flaky_environment >= 0.7, no hunk) in settlePR.
+    const reproducibleCandidate =
+      f.blocking &&
+      f.class !== "INFRA_ERROR" &&
+      !f.failed_everywhere?.length &&
+      !f.cross_pr?.prs.length &&
+      Boolean(f.tries && f.tries.ran >= 2 && f.tries.failed === f.tries.ran) &&
+      Boolean(f.trunk && f.trunk.runs >= cfg.minTrunkRuns && (f.trunk.lane_runs ?? f.trunk.runs) >= cfg.minTrunkRuns && f.trunk.fails === 0 && f.trunk.flaky === 0 && f.trunk.latest === "passed");
+    const advisory = !pack.release && !blamable && !reproducibleCandidate && !canChange(f.class, pack, isTrunkRun, cfg.infraClears);
     if (advisory && !(cfg.advise && f.blocking && JUDGED.has(f.class))) {
       ledger.skipped.no_effect++;
       f.ai = { skipped: "nothing the model could change" };
@@ -211,35 +221,60 @@ export async function judge(
       else Object.assign(m.f, { blocking: d.blocking, decision: d.decision, judge: d.answer });
     }
   };
-  // One model call, made only when its worst case fits what is left of the budget.
+  const estimateWorst = (model: string, chunk: Group[]): number | null => {
+    const chars = systemFor(chunk[0].lead.pack).length + buildBatchRequestText(chunk.map((g) => g.lead.pack)).length;
+    const images = chunk.reduce((n, g) => n + (PACK_IMAGES.get(g.lead.pack)?.length ?? 0), 0);
+    return costOf({ input_tokens: chars / 3 + images * 1600, output_tokens: expectedOutput(model, chunk.length) }, model, cfg.prices);
+  };
+  // One model call, made only when its worst case fits what is left of the budget (shrinking to a fitting prefix if needed).
   const call = async (model: string, fresh: Group[], retryMissing: boolean): Promise<void> => {
-    const chars = fresh.reduce((n, g) => n + JSON.stringify(g.lead.pack).length, systemFor(fresh[0].lead.pack).length);
-    const images = fresh.reduce((n, g) => n + (PACK_IMAGES.get(g.lead.pack)?.length ?? 0), 0);
-    const worst = costOf({ input_tokens: chars / 3 + images * 1600, output_tokens: expectedOutput(model, fresh.length) }, model, cfg.prices);
+    let batch = fresh;
+    let worst = estimateWorst(model, batch);
     // Fail closed: a call is made only when its cost is bounded (the model is priced), the spend so far
     // is known, and the budget is a real amount. Otherwise the budget check would pass for nothing.
     const spent = ledgerTotals(ledger).cost_usd;
     const budgetIsAmount = Number.isFinite(cfg.budgetUsd) && cfg.budgetUsd >= 0;
+    const which = cfg.budgetLabel ?? `$${cfg.budgetUsd} run budget`;
+    if (worst != null && Number.isFinite(worst) && spent != null && Number.isFinite(spent) && budgetIsAmount && spent + worst > cfg.budgetUsd && batch.length > 1) {
+      let fit = 0;
+      let fitWorst: number | null = null;
+      for (let k = batch.length - 1; k >= 1; k--) {
+        const w = estimateWorst(model, batch.slice(0, k));
+        if (w != null && Number.isFinite(w) && spent + w <= cfg.budgetUsd) {
+          fit = k;
+          fitWorst = w;
+          break;
+        }
+      }
+      if (fit > 0 && fitWorst != null) {
+        const dropped = batch.slice(fit);
+        const why = `up to $${worst.toFixed(4)} would cross the ${which}`;
+        ledger.skipped.budget += dropped.length;
+        warn(`model call shrunk from ${batch.length} to ${fit}: ${why}`);
+        for (const g of dropped) for (const m of g.members) m.f.ai ??= { skipped: why };
+        batch = batch.slice(0, fit);
+        worst = fitWorst;
+      }
+    }
     // A NaN cost or spend compares false against the budget, so it must be refused here, not compared.
     if (worst == null || !Number.isFinite(worst) || spent == null || !Number.isFinite(spent) || !budgetIsAmount || spent + worst > cfg.budgetUsd) {
-      ledger.skipped.budget += fresh.length;
-      const which = cfg.budgetLabel ?? `$${cfg.budgetUsd} run budget`;
+      ledger.skipped.budget += batch.length;
       const why =
         worst == null || !Number.isFinite(worst) ? `${model} has no price, so its cost cannot be bounded`
         : spent == null || !Number.isFinite(spent) ? "an earlier call's cost is unknown"
         : !budgetIsAmount ? `the budget ${JSON.stringify(cfg.budgetUsd)} is not an amount of 0 or more`
         : `up to $${worst.toFixed(4)} would cross the ${which}`;
       warn(`model call skipped: ${why}`);
-      for (const g of fresh) for (const m of g.members) m.f.ai ??= { skipped: why };
+      for (const g of batch) for (const m of g.members) m.f.ai ??= { skipped: why };
       return;
     }
-    const count = fresh.reduce((n, g) => n + g.members.length, 0);
+    const count = batch.reduce((n, g) => n + g.members.length, 0);
     // A response's cost is its usage at list price. Without usage the cost is unknown, so the worst-case
     // estimate stands in for it: the PR's spend must never be counted low.
-    const costOfResponse = (usage: BatchResult["usage"]): number => costOf(usage, model, cfg.prices) ?? worst;
+    const costOfResponse = (usage: BatchResult["usage"]): number => costOf(usage, model, cfg.prices) ?? worst!;
     let res: BatchResult;
     try {
-      res = await askMany(fresh.map((g) => g.lead.pack), model);
+      res = await askMany(batch.map((g) => g.lead.pack), model);
     } catch (e) {
       // A rejected response (cut off, or from another model) is not used, but it was billed.
       const usage = (e as { usage?: BatchResult["usage"] } | null | undefined)?.usage;
@@ -248,13 +283,13 @@ export async function judge(
         ledger.calls.push({ model, served_model: servedModel ?? model, findings: count, usage, cost_usd: costOfResponse(usage), rejected: String(e).slice(0, 120) });
       }
       warn(`judge unavailable (${model}): ${String(e).slice(0, 200)}`);
-      for (const g of fresh) g.error = e;
+      for (const g of batch) g.error = e;
       return;
     }
     const cost = costOfResponse(res.usage);
     ledger.calls.push({ model, served_model: res.served_model ?? model, findings: count, usage: res.usage, cost_usd: cost });
     const share = cost / count;
-    for (const [i, g] of fresh.entries()) {
+    for (const [i, g] of batch.entries()) {
       const a = res.answers[i];
       if (a instanceof Error) {
         const missing = (a as { missing?: unknown }).missing === true;
@@ -286,19 +321,28 @@ export async function judge(
       await ask(model, missed, false);
     }
   };
-  await ask(cfg.model, pending);
-  for (const g of pending) settle(g, g.answer, g.answer ? null : g.error ?? null);
-  const escalate = cfg.escalationModel && cfg.escalationModel !== cfg.model
-    ? pending.filter((g) => !g.advisory && g.answer && nearMiss(g.lead.f.class, g.answer, g.lead.pack, cfg, isTrunkRun))
-    : [];
-  if (escalate.length) {
-    for (const g of escalate) delete g.answer;
-    await ask(cfg.escalationModel, escalate);
-    for (const g of escalate) {
-      if (!g.answer) continue;
-      settle(g, g.answer, null);
-      for (const m of g.members) m.f.escalated = true;
+  // Tier 1 (outcome-changing) -> escalation -> Tier 2 (decorative advice), so advisory calls never starve escalation.
+  const tier1 = pending.filter((g) => !g.advisory);
+  const tier2 = pending.filter((g) => g.advisory);
+  if (tier1.length) {
+    await ask(cfg.model, tier1);
+    for (const g of tier1) settle(g, g.answer, g.answer ? null : g.error ?? null);
+    const escalate = cfg.escalationModel && cfg.escalationModel !== cfg.model
+      ? tier1.filter((g) => g.answer && nearMiss(g.lead.f, g.answer, g.lead.pack, cfg, isTrunkRun))
+      : [];
+    if (escalate.length) {
+      for (const g of escalate) delete g.answer;
+      await ask(cfg.escalationModel, escalate);
+      for (const g of escalate) {
+        if (!g.answer) continue;
+        settle(g, g.answer, null);
+        for (const m of g.members) m.f.escalated = true;
+      }
     }
+  }
+  if (tier2.length) {
+    await ask(cfg.model, tier2);
+    for (const g of tier2) settle(g, g.answer, g.answer ? null : g.error ?? null);
   }
   return findings;
 }
