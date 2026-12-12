@@ -517,7 +517,9 @@ export default {
             head = widened;
           }
           frames.pop();
-          return join(tested, ...exits);
+          // `do … while (true)` leaves only through a `break`: the test never sends it on
+          const alwaysAgain = unwrap(node.test).type === "Literal" && Boolean(unwrap(node.test).value);
+          return join(alwaysAgain ? null : tested, ...exits);
         }
         if (node.type === "ForStatement" && node.init) {
           entry = node.init.type === "VariableDeclaration" ? statement(node.init, entry) : expression(node.init, entry);
@@ -702,7 +704,13 @@ export default {
                 selecting = expression(branch.test, selecting);
               }
               // after a guaranteed match only a fall-through reaches a later case
-              const selected = matchAt >= 0 && index > matchAt ? null : selecting;
+              // (and a case whose literal differs from the literal subject is not entered by selection at all)
+              const cannotMatch =
+                subject.type === "Literal" &&
+                branch.test &&
+                unwrap(branch.test).type === "Literal" &&
+                unwrap(branch.test).value !== subject.value;
+              const selected = (matchAt >= 0 && index > matchAt) || cannotMatch ? null : selecting;
               let current = join(branch.test ? selected : matchAt >= 0 ? null : unmatched, fall);
               for (const child of branch.consequent) {
                 current = statement(child, current);
