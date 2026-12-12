@@ -194,8 +194,18 @@ export function buildModel(report: SurfaceReport, diagnostics: Diagnostic[], { m
   }
 
   const scopeFile = new Map<string, FileName>();
+  // two first words can share one module name (`aux` takes `aux_scope`, which a scope `aux_scope` also is)
+  const wordOfFile = new Map<string, string>();
   for (const scope of Object.keys(report.scopes)) {
-    scopeFile.set(scope, fileOfScope(scope));
+    const file = fileOfScope(scope);
+    scopeFile.set(scope, file);
+    const word = scope.split(".")[0];
+    const prev = wordOfFile.get(file);
+    if (prev === undefined) {
+      wordOfFile.set(file, word);
+    } else if (prev !== word) {
+      error(scope, `Scopes "${prev}" and "${word}" would both generate ${file}.ts.`, "Rename a testid scope word.");
+    }
   }
   for (const [scope, mount] of Object.entries(report.scopes)) {
     checkBind(report, scope, mount, error);
@@ -437,6 +447,9 @@ function checkBind(report: SurfaceReport, scope: string, mount: Mount, error: (a
     const pb = own(mount.bind, word);
     return pb !== false && !pb?.key;
   };
+  if (family.container?.key?.kind === "mount" && keyless(CONTAINER)) {
+    error(scope, `"${scope}.${CONTAINER}" is keyed by its mount, but the mount says nothing about the key.`);
+  }
   for (const [word, part] of Object.entries(family.parts ?? {})) {
     if (part.key?.kind === "mount" && keyless(word)) {
       error(scope, `"${scope}.${word}" is keyed by its mount, but the mount says nothing about the key.`);

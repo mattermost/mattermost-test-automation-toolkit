@@ -1561,3 +1561,24 @@ test("generate: a keyed part named `then` is an error, since it would make the c
     messages.join("\n"),
   );
 });
+
+test("generate: a container keyed by its mount that the mount leaves unkeyed is an error", () => {
+  const messages = errorsOf((r) => {
+    r.families.Recaps.container = { role: "region", key: { kind: "mount" } } as never;
+  });
+  assert.ok(
+    messages.some((m) => m.includes('"recaps.$container" is keyed by its mount')),
+    messages.join("\n"),
+  );
+});
+
+test("generate: scopes whose first words share one module name are an error", () => {
+  const messages = errorsOf((r) => {
+    r.scopes.aux = { ...r.scopes.recaps };
+    r.scopes.aux_scope = { ...r.scopes.recaps };
+  });
+  assert.ok(
+    messages.some((m) => m.includes("would both generate aux_scope.ts")),
+    messages.join("\n"),
+  );
+});
