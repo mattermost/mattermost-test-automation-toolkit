@@ -104,6 +104,10 @@ ruleTester.run("e2e-observe-actions", observeActions, {
       "await app.settings.saveButton.click(); try {} catch { await helper(page); } await expect(app.settings.panel).toBeVisible();",
     ),
 
+    // `do … while (true)` has no normal exit, and a case that cannot match the literal subject is not entered
+    body("do { await app.settings.saveButton.click(); } while (true); await helper(page);"),
+    body("switch (1) { case 0: await app.settings.saveButton.click(); break; case 1: break; } await helper(page);"),
+
     // `while (true)` has no normal exit: each turn chains the next click
     body("while (true) { await app.settings.saveButton.click(); }"),
 
