@@ -4086,11 +4086,8 @@ async function judge(findings, packs, askMany, cfg = DEFAULTS, warn = () => {
         }
       }
       if (fit > 0 && fitWorst != null) {
-        const dropped = batch.slice(fit);
         const why = `up to $${worst.toFixed(4)} would cross the ${which}`;
-        ledger.skipped.budget += dropped.length;
         warn(`model call shrunk from ${batch.length} to ${fit}: ${why}`);
-        for (const g of dropped) for (const m of g.members) m.f.ai ??= { skipped: why };
         batch = batch.slice(0, fit);
         worst = fitWorst;
       }
@@ -4100,7 +4097,7 @@ async function judge(findings, packs, askMany, cfg = DEFAULTS, warn = () => {
       const why = worst == null || !Number.isFinite(worst) ? `${model} has no price, so its cost cannot be bounded` : spent == null || !Number.isFinite(spent) ? "an earlier call's cost is unknown" : !budgetIsAmount ? `the budget ${JSON.stringify(cfg.budgetUsd)} is not an amount of 0 or more` : `up to $${worst.toFixed(4)} would cross the ${which}`;
       warn(`model call skipped: ${why}`);
       for (const g of batch) for (const m of g.members) m.f.ai ??= { skipped: why };
-      return;
+      return batch.length;
     }
     const count2 = batch.reduce((n, g) => n + g.members.length, 0);
     const costOfResponse = (usage) => costOf(usage, model, cfg.prices) ?? worst;
@@ -4115,7 +4112,7 @@ async function judge(findings, packs, askMany, cfg = DEFAULTS, warn = () => {
       }
       warn(`judge unavailable (${model}): ${String(e).slice(0, 200)}`);
       for (const g of batch) g.error = e;
-      return;
+      return batch.length;
     }
     const cost = costOfResponse(res.usage);
     ledger.calls.push({ model, served_model: res.served_model ?? model, findings: count2, usage: res.usage, cost_usd: cost });
@@ -4132,6 +4129,7 @@ async function judge(findings, packs, askMany, cfg = DEFAULTS, warn = () => {
       }
       for (const m of g.members) m.f.ai = { model, cost_usd: (m.f.ai?.cost_usd ?? 0) + share };
     }
+    return batch.length;
   };
   const ask = async (model, batch, retryMissing = true) => {
     const fresh = [];
@@ -4142,7 +4140,7 @@ async function judge(findings, packs, askMany, cfg = DEFAULTS, warn = () => {
         g.answer = cached;
       } else fresh.push(g);
     }
-    for (let i = 0; i < fresh.length; i += JUDGED_PER_CALL) await call(model, fresh.slice(i, i + JUDGED_PER_CALL), retryMissing);
+    for (let i = 0; i < fresh.length; ) i += Math.max(1, await call(model, fresh.slice(i, i + JUDGED_PER_CALL), retryMissing));
     const isMissing = (e) => e?.missing === true;
     const missed = fresh.filter((g) => isMissing(g.error));
     if (retryMissing && missed.length) {

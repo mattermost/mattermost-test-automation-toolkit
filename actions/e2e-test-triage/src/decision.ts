@@ -230,7 +230,8 @@ export async function judge(
     return costOf({ input_tokens: chars / 3 + images * 1600, output_tokens: expectedOutput(model, chunk.length) }, model, cfg.prices);
   };
   // One model call, made only when its worst case fits what is left of the budget (shrinking to a fitting prefix if needed).
-  const call = async (model: string, fresh: Group[], retryMissing: boolean): Promise<void> => {
+  // Returns the number of groups consumed (sent, errored, or finally budget-skipped) so ask() resumes at the next group.
+  const call = async (model: string, fresh: Group[], retryMissing: boolean): Promise<number> => {
     let batch = fresh;
     let worst = estimateWorst(model, batch);
     // Fail closed: a call is made only when its cost is bounded (the model is priced), the spend so far
@@ -250,11 +251,8 @@ export async function judge(
         }
       }
       if (fit > 0 && fitWorst != null) {
-        const dropped = batch.slice(fit);
         const why = `up to $${worst.toFixed(4)} would cross the ${which}`;
-        ledger.skipped.budget += dropped.length;
         warn(`model call shrunk from ${batch.length} to ${fit}: ${why}`);
-        for (const g of dropped) for (const m of g.members) m.f.ai ??= { skipped: why };
         batch = batch.slice(0, fit);
         worst = fitWorst;
       }
@@ -269,7 +267,7 @@ export async function judge(
         : `up to $${worst.toFixed(4)} would cross the ${which}`;
       warn(`model call skipped: ${why}`);
       for (const g of batch) for (const m of g.members) m.f.ai ??= { skipped: why };
-      return;
+      return batch.length;
     }
     const count = batch.reduce((n, g) => n + g.members.length, 0);
     // A response's cost is its usage at list price. Without usage the cost is unknown, so the worst-case
@@ -287,7 +285,7 @@ export async function judge(
       }
       warn(`judge unavailable (${model}): ${String(e).slice(0, 200)}`);
       for (const g of batch) g.error = e;
-      return;
+      return batch.length;
     }
     const cost = costOfResponse(res.usage);
     ledger.calls.push({ model, served_model: res.served_model ?? model, findings: count, usage: res.usage, cost_usd: cost });
@@ -304,6 +302,7 @@ export async function judge(
       }
       for (const m of g.members) m.f.ai = { model, cost_usd: (m.f.ai?.cost_usd ?? 0) + share };
     }
+    return batch.length;
   };
   // A finding a response left out is asked once more, on its own.
   const ask = async (model: string, batch: Group[], retryMissing = true): Promise<void> => {
@@ -315,7 +314,7 @@ export async function judge(
         g.answer = cached;
       } else fresh.push(g);
     }
-    for (let i = 0; i < fresh.length; i += JUDGED_PER_CALL) await call(model, fresh.slice(i, i + JUDGED_PER_CALL), retryMissing);
+    for (let i = 0; i < fresh.length; ) i += Math.max(1, await call(model, fresh.slice(i, i + JUDGED_PER_CALL), retryMissing));
     const isMissing = (e: unknown): boolean => (e as { missing?: unknown } | null | undefined)?.missing === true;
     const missed = fresh.filter((g) => isMissing(g.error));
     if (retryMissing && missed.length) {
