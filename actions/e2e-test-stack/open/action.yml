@@ -39,10 +39,20 @@ outputs:
   mail-token:
     description: The server's Inbucket HTTP Basic password, user inbucket. Masked
     value: ${{ steps.open.outputs.mail_token }}
+  mail-host:
+    description: The server's mail- (Inbucket) host, empty when it has none. Not a secret
+    value: ${{ steps.open.outputs.mail_host }}
+  sso-host:
+    description: The server's sso- (Keycloak) host, empty when it has none. Not a secret
+    value: ${{ steps.open.outputs.sso_host }}
+  ldap-host:
+    description: The server's ldap- (OpenLDAP) host, empty when it has none. Not a secret
+    value: ${{ steps.open.outputs.ldap_host }}
   instances:
     description: >-
       JSON array, index-aligned with the batch, null where a server is not ready: site_url, state, admin_username,
-      admin_email, admin_password, mail_token, credentials and facts. Secrets masked
+      admin_email, admin_password, mail_token, mail_host, sso_host, ldap_host, credentials and facts. Secrets masked;
+      the hosts are empty strings when the server has none
     value: ${{ steps.open.outputs.instances }}
   batch-id:
     description: The batch's id

@@ -32829,6 +32829,9 @@ function instance(lease, site, opened) {
     admin_email: text3(lease.admin?.email),
     admin_password: text3(opened.admin_password),
     mail_token: text3(opened.mail_token),
+    mail_host: text3(lease.mail_host),
+    sso_host: text3(lease.sso_host),
+    ldap_host: text3(lease.ldap_host),
     credentials: strings(opened.credentials),
     facts: strings(opened.facts)
   };
@@ -32907,6 +32910,9 @@ async function openServer(env2, deps) {
     outputs.admin_email = one.admin_email;
     outputs.admin_password = one.admin_password;
     outputs.mail_token = one.mail_token;
+    outputs.mail_host = one.mail_host;
+    outputs.sso_host = one.sso_host;
+    outputs.ldap_host = one.ldap_host;
     log(`e2e-test-stack: opened server ${inputs.index} of batch ${batchId}, created in attempt ${createdIn}`);
   } catch (e7) {
     failure = e7;

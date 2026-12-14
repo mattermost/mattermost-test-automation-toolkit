@@ -28,8 +28,12 @@ export interface Lease {
   containers?: string[];
   server_image?: { ref?: string; digest?: string; created_at?: string; age?: string; source?: string };
   ami_name?: string;
+  /** The mail- host (Inbucket), for an instance created with it. */
+  mail_host?: string;
   /** Keycloak's sso- host, for an instance created with it. */
   sso_host?: string;
+  /** The ldap- host (OpenLDAP), for an instance created with it; a newer control plane returns it. */
+  ldap_host?: string;
   /** From destroy. */
   cost?: Cost;
   metrics?: { cpu_average?: number; cpu_peak?: number };

@@ -148,12 +148,53 @@ test("open finds this run's create response, masks every secret, and sets the se
     admin_email: "sysadmin@sample.mattermost.com",
     admin_password: "admin-pw-0",
     mail_token: "mail-0",
+    mail_host: "",
+    sso_host: "",
+    ldap_host: "",
     credentials: { "postgres.user": "mmuser", "postgres.password": "pg-pw-0" },
     facts: { "openldap.bind_dn": "cn=admin,dc=mm,dc=test", "openldap.bind_password": "ldap-pw-0" },
   });
   for (const s of SECRET_VALUES) assert.ok(masks(h).includes(s), `${s} is masked`);
   assert.ok(!masks(h).includes("mmuser"), "a credential that names something is not masked");
   assert.ok(h.logged.some((l) => l === `e2e-test-stack: opened server 1 of batch ${BATCH_ID}, created in attempt 1`));
+});
+
+test("the mail, sso and ldap hosts are set as outputs and in instances, unmasked", async () => {
+  const hosts = {
+    mail_host: "mail-x-01.test.example",
+    sso_host: "sso-x-01.test.example",
+    ldap_host: "ldap-x-01.test.example",
+  };
+  const body = response();
+  body.batch.instances[1] = lease(1, hosts);
+  const h = harness({ STACK_INDEX: "1" }, archive(body));
+  await h.go();
+  const out = readOutputs(h.output);
+  assert.equal(out.mail_host, hosts.mail_host);
+  assert.equal(out.sso_host, hosts.sso_host);
+  assert.equal(out.ldap_host, hosts.ldap_host);
+  const one = (JSON.parse(out.instances) as Record<string, unknown>[])[1];
+  assert.equal(one.mail_host, hosts.mail_host);
+  assert.equal(one.sso_host, hosts.sso_host);
+  assert.equal(one.ldap_host, hosts.ldap_host);
+  for (const v of Object.values(hosts)) assert.ok(!masks(h).includes(v), `${v} is not masked`);
+  assert.equal(out.site_url, `https://${BATCH_ID}-01.test.example`, "the existing outputs are unchanged");
+  assert.equal(out.mail_token, "mail-1");
+});
+
+test("hosts the control plane does not return, or returns as non-strings, are empty strings", async () => {
+  const body = response();
+  body.batch.instances[0] = lease(0, { sso_host: "sso-x-00.test.example", mail_host: 5, ldap_host: null });
+  const h = harness({}, archive(body));
+  await h.go();
+  const out = readOutputs(h.output);
+  assert.equal(out.mail_host, "");
+  assert.equal(out.sso_host, "sso-x-00.test.example");
+  assert.equal(out.ldap_host, "");
+  const [one, two] = JSON.parse(out.instances) as Record<string, unknown>[];
+  assert.equal(one.mail_host, "");
+  assert.equal(one.ldap_host, "");
+  assert.deepEqual([two.mail_host, two.sso_host, two.ldap_host], ["", "", ""]);
 });
 
 test("the listing and the API call carry the token; the storage URL gets none", async () => {
