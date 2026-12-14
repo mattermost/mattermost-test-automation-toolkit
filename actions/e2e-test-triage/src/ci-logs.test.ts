@@ -26,6 +26,8 @@ test("shared CI infra and code failure classifiers cover runner/OIDC and build/s
   assert.equal(CI_INFRA_RE.test("Failed to start postgres container: error response from server"), true);
   assert.equal(CI_INFRA_RE.test("Failed to start minio container: cannot reach mattermost server"), true);
   assert.equal(CI_INFRA_RE.test("Failed to start mattermost container: container not healthy"), false);
+  assert.equal(CI_INFRA_RE.test("Failed to start mattermost container: Error: server is not healthy: HTTP code 404"), false);
+  assert.equal(CI_INFRA_RE.test("Failed to start mattermost container: Error: server is not healthy: request failed: 500"), false);
   assert.equal(CI_INFRA_RE.test("Failed to start test server container: exited with code 1"), false);
   assert.equal(CI_CODE_PATTERNS.some(([re]) => re.test("error TS2304: Cannot find name 'foo'")), true);
   assert.equal(CI_CODE_PATTERNS.some(([re]) => re.test("** BUILD FAILED **")), true);
