@@ -273,28 +273,38 @@ test("a spec the PR changed that outlasts its worker is the PR's; specs failed i
   assert.deepEqual([v.label, v.fault, v.action], ["caused by PR", "PR", "make team_advanced_rules.spec.ts faster or split it"]);
   // Not the PR's spec: a slow machine, re-run.
   assert.equal(diagnoseLane(facts({ orchestration: o, jobs: workers(30, { 8: timeout }), prFiles: ["server/x.go"] })).label, "machine failure");
-  // Two specs failed in a report that never arrived: named, the PR's when it changed them.
+  // Two specs failed in a report that never arrived: named, the PR's when it changed them and no dead worker hit infra.
   const lost = orch([...passing(400), unit("specs/functional/a.spec.ts", "completed_fail"), unit("specs/functional/b.spec.ts", "completed_fail")]);
-  const named = diagnoseLane(facts({ orchestration: lost, jobs: workers(30, { 2: OIDC }), prFiles: ["e2e-tests/playwright/specs/functional/a.spec.ts"] }));
+  const named = diagnoseLane(facts({ orchestration: lost, jobs: workers(30), prFiles: ["e2e-tests/playwright/specs/functional/a.spec.ts"] }));
   assert.deepEqual([named.label, named.state], ["caused by PR", "failure"]);
   assert.match(named.what, /2 specs failed in a lost report: a\.spec\.ts, b\.spec\.ts/);
+  // When a dead worker hit an infrastructure error (e.g. OIDC or TSIO 504 on upload), do not blame the PR with zero stack trace.
+  const infraLost = diagnoseLane(facts({ orchestration: lost, jobs: workers(30, { 2: OIDC }), prFiles: ["e2e-tests/playwright/specs/functional/a.spec.ts"] }));
+  assert.deepEqual([infraLost.label, infraLost.fault, infraLost.rerun], ["machine failure", "infrastructure", "lane"]);
   // Not the PR's specs: the report was lost in delivery, so the lane is re-run for it (never "needs a look").
-  const unowned = diagnoseLane(facts({ orchestration: lost, jobs: workers(30, { 2: OIDC }), prFiles: ["server/x.go"] }));
+  const unowned = diagnoseLane(facts({ orchestration: lost, jobs: workers(30), prFiles: ["server/x.go"] }));
   assert.deepEqual([unowned.label, unowned.fault, unowned.rerun], ["machine failure", "unknown", "lane"], "the failure's error is in the lost report: not blamed on the machines");
   // Failures the arrived reports hold were judged test by test: they are not judged again here.
   assert.equal(diagnoseLane(facts({ orchestration: lost, jobs: workers(30, { 2: OIDC }), judgedSpecs: ["functional/a.spec.ts", "functional/b.spec.ts"] })).label, "machine failure");
 });
 
-test("a lane red for no reason shown is re-run as a machine failure, or the PR's when it changes the lane's code", () => {
-  // A spec never finished, no job failed, nothing timed out.
+test("a lane red for no reason shown is re-run as a machine failure when no job died, or the PR's when a dead job is unclear and PR touches the lane", () => {
+  // A spec never finished, no job failed, nothing timed out: zero dead jobs -> always machine failure + rerun.
   const o = orch([...passing(400), unit("specs/functional/x.spec.ts", "pending", [])], "timed_out");
   const machine = diagnoseLane(facts({ orchestration: o, jobs: workers(30), prFiles: ["server/x.go"] }));
   assert.deepEqual([machine.label, machine.fault, machine.rerun], ["machine failure", "infrastructure", "lane"]);
   assert.match(machine.what, /1 spec never finished and no job says why/);
-  const mine = diagnoseLane(facts({ orchestration: o, jobs: workers(30), prFiles: ["e2e-tests/playwright/lib/src/server.ts"] }));
-  assert.deepEqual([mine.label, mine.fault, mine.rerun], ["caused by PR", "PR", "none"]);
+  const zeroDeadPrTouches = diagnoseLane(facts({ orchestration: o, jobs: workers(30), prFiles: ["e2e-tests/playwright/lib/src/server.ts"] }));
+  assert.deepEqual([zeroDeadPrTouches.label, zeroDeadPrTouches.fault, zeroDeadPrTouches.rerun], ["machine failure", "infrastructure", "lane"]);
+  // An unclear dead non-worker job falls through Branch 6 to Branch 7 and is blamed on the PR when PR touches the lane.
+  const unclearDead = diagnoseLane(facts({
+    orchestration: o,
+    jobs: [...workers(30), job({ short: "prepare-run", step: "prepare", conclusion: "failure", worker: false, tail: "something odd happened" })],
+    prFiles: ["e2e-tests/playwright/lib/src/server.ts"],
+  }));
+  assert.deepEqual([unclearDead.label, unclearDead.fault, unclearDead.rerun], ["caused by PR", "PR", "none"]);
   // No label is ever "needs investigation" or "out of date".
-  for (const v of [machine, mine]) assert.doesNotMatch(laneDescription(v, false, "master"), /needs investigation|out of date/);
+  for (const v of [machine, zeroDeadPrTouches, unclearDead]) assert.doesNotMatch(laneDescription(v, false, "master"), /needs investigation|out of date/);
 });
 
 test("specs left when the workers hit their deadline are a machine failure, even for a PR that changes the lane's code", () => {
@@ -305,9 +315,9 @@ test("specs left when the workers hit their deadline are a machine failure, even
   const v = diagnoseLane(facts({ orchestration: out([killed("specs/functional/k.spec.ts"), unit("specs/functional/p.spec.ts", "pending", [])]), prFiles: ["e2e-tests/playwright/lib/src/ui/x.ts", "e2e-tests/playwright/specs/functional/s3.spec.ts"] }));
   assert.deepEqual([v.label, v.fault, v.rerun], ["machine failure", "infrastructure", "lane"]);
   assert.match(v.what, /2 specs never finished before the workers' deadline/);
-  // One of the PR's own specs among those left: still the PR's to look at.
+  // Zero dead jobs: never blamed on the PR via prTouchesLane even when one of the unfinished specs was changed.
   const mine = diagnoseLane(facts({ orchestration: out([killed("specs/functional/k.spec.ts")]), prFiles: ["e2e-tests/playwright/specs/functional/k.spec.ts"] }));
-  assert.deepEqual([mine.label, mine.fault, mine.rerun], ["caused by PR", "PR", "none"]);
+  assert.deepEqual([mine.label, mine.fault, mine.rerun], ["machine failure", "infrastructure", "lane"]);
 });
 
 test("a lane the base branch explains turns the run green only with complete results; all specs ran always may", () => {
@@ -501,4 +511,157 @@ test("diagnoseLane surfaces caused by PR linker failure despite code-frame repea
   assert.deepEqual([v.label, v.fault, v.rerun], ["caused by PR", "PR", "none"]);
   assert.match(v.what, /linker command failed|Too many personality routines/);
   assert.doesNotMatch(v.what, /The error message body/);
+});
+
+test("jobCause classifies Docker/Testcontainers pull 404 and TSIO 504 as infra, and npm 127 / command not found as code", () => {
+  assert.equal(jobCause(job({ tail: "Failed to start minio container: HTTP code 404\nminio exited with code 1" })).kind, "infra");
+  assert.equal(jobCause(job({ tail: "Failed to start mattermost container: HTTP code 404" })).kind, "infra");
+  assert.equal(jobCause(job({ tail: "Failed to start mattermost container: container not healthy" })).kind, "code");
+  assert.equal(jobCause(job({ tail: "Error: server is not healthy: HTTP code 404" })).kind, "code");
+  assert.equal(jobCause(job({ tail: "Error response from daemon: manifest unknown" })).kind, "infra");
+  assert.equal(jobCause(job({ tail: "pull access denied for mattermost/ee" })).kind, "infra");
+  assert.equal(jobCause(job({ tail: "uploadShard failed: 504 null" })).kind, "infra");
+  // Generic sidecar exit without mattermost/server does not match CODE_RE
+  assert.equal(jobCause(job({ tail: "sidecar-minio exited with code 1" })).kind, "unclear");
+  assert.equal(jobCause(job({ tail: "mattermost-server exited with code 1" })).kind, "code");
+  assert.deepEqual(jobCause(job({ tail: "npm ERR! code 127" })), { kind: "code", short: "the test setup failed", line: "npm ERR! code 127" });
+  assert.deepEqual(jobCause(job({ tail: "sh: 1: playwright: not found" })), { kind: "code", short: "the test setup failed", line: "sh: 1: playwright: not found" });
+});
+
+test("readLaneJobs skips /logs for skipped and never-started jobs without burning workerLogs slots", async () => {
+  const jobs = [
+    ...Array.from({ length: 12 }, (_, i) => ({
+      id: 100 + i,
+      name: `dispatch-run-playwright--chrome-${i + 1}`,
+      status: "completed",
+      conclusion: i < 2 ? "skipped" : "cancelled",
+      steps: i < 2 ? [] : [{ name: "Run tests", conclusion: "cancelled", started_at: null }],
+    })),
+    {
+      id: 200,
+      name: "dispatch-run-playwright--chrome-13",
+      status: "completed",
+      conclusion: "failure",
+      steps: [{ name: "Run tests", conclusion: "failure", started_at: "2026-11-04T12:00:00Z", completed_at: "2026-11-04T12:01:00Z" }],
+    },
+  ];
+  const logCalls: number[] = [];
+  const fetchImpl = (async (url: string) => {
+    if (url.includes("/jobs?")) return Response.json({ total_count: jobs.length, jobs });
+    const m = /\/jobs\/(\d+)\/logs/.exec(url);
+    if (m) {
+      logCalls.push(Number(m[1]));
+      return new Response("2026-11-04T12:00:30Z ##[error]real worker error");
+    }
+    throw new Error(`unexpected ${url}`);
+  }) as FetchImpl;
+  const res = await readLaneJobs({ fetchImpl, token: "t", repository: "o/r", runId: "1", attempt: "1", log: () => {} });
+  assert.deepEqual(logCalls, [200], "only the worker that actually started had its log downloaded");
+  assert.match(res.jobs.find((j) => j.id === 200)?.tail ?? "", /real worker error/);
+});
+
+test("P1.2: diagnoseLane allows all specs ran when every failed orchestration spec is judged and cleared with 0 blocking, and still fails closed otherwise", () => {
+  const o = orch([...passing(399), unit("specs/functional/a.spec.ts", "completed_fail")]);
+  // All failed specs judged and cleared (testsBlock === false) -> all specs ran
+  const green = diagnoseLane(facts({ orchestration: o, jobs: workers(30, { 2: OIDC }), judgedSpecs: ["functional/a.spec.ts"], testsBlock: false }));
+  assert.deepEqual([green.label, green.state, green.rerun], ["all specs ran", "success", "none"]);
+  // If testsBlock is true -> fails closed (not all specs ran)
+  const blocked = diagnoseLane(facts({ orchestration: o, jobs: workers(30, { 2: OIDC }), judgedSpecs: ["functional/a.spec.ts"], testsBlock: true }));
+  assert.notEqual(blocked.label, "all specs ran");
+  assert.equal(blocked.state, "failure");
+  // If any failed spec is NOT in judgedSpecs -> fails closed
+  const unjudged = diagnoseLane(facts({ orchestration: o, jobs: workers(30, { 2: OIDC }), judgedSpecs: [], testsBlock: false }));
+  assert.notEqual(unjudged.label, "all specs ran");
+  assert.equal(unjudged.state, "failure");
+  // If any spec is unfinished -> fails closed
+  const unfinished = orch([...passing(398), unit("specs/functional/a.spec.ts", "completed_fail"), unit("specs/functional/b.spec.ts", "pending", [])]);
+  const notDone = diagnoseLane(facts({ orchestration: unfinished, jobs: workers(30, { 2: OIDC }), judgedSpecs: ["functional/a.spec.ts"], testsBlock: false }));
+  assert.notEqual(notDone.label, "all specs ran");
+  assert.equal(notDone.state, "failure");
+  // If any shard report is missing while a spec failed in orchestration -> fails closed (another lease may have failed)
+  const missingReport = diagnoseLane(facts({ orchestration: o, jobs: workers(30, { 2: OIDC }), judgedSpecs: ["functional/a.spec.ts"], testsBlock: false, reportsMissing: true }));
+  assert.notEqual(missingReport.label, "all specs ran");
+  assert.equal(missingReport.state, "failure");
+  // When every spec passed in orchestration, a missing report still turns green
+  const allPassMissing = diagnoseLane(facts({ orchestration: orch(passing(400)), jobs: workers(30, { 2: OIDC }), reportsMissing: true }));
+  assert.deepEqual([allPassMissing.label, allPassMissing.state], ["all specs ran", "success"]);
+});
+
+test("P1.1 fail-closed: lateReportsClean refuses 500 orchestration, in_progress workers, and non-REPORTS_INCOMPLETE failures", async () => {
+  const runCase = async (over: { orchStatus?: number; jobs?: unknown[]; statusDesc?: string }) => {
+    const fetchImpl = fake([
+      ["/reports?", () => Response.json({ reports: [{ id: "g1", repository: "o/r", commit: "abc", name: "playwright-full", gh_run_id: "12", gh_run_attempt: "1", status: "completed" }] })],
+      ["/reports/g1/suites", () => Response.json({ suites: [{ id: "s1", file_path: "functional/a.spec.ts" }] })],
+      ["/reports/g1/cases", () => Response.json([{ suite_id: "s1", title: "t1", status: "passed", retry_count: 0, ordinal: 0 }])],
+      ["/orchestration/status", () => new Response("err", { status: over.orchStatus ?? 404 })],
+      ["/commits/abc/statuses", () => Response.json([{ context: "e2e-test/playwright", state: "failure", description: over.statusDesc ?? REPORTS_INCOMPLETE, target_url: "https://github.com/o/r/actions/runs/12" }])],
+      ["/pulls/5/files", () => Response.json([{ filename: "server/x.go" }])],
+      ["/pulls/5", () => Response.json({ base: { ref: "master" }, labels: [] })],
+      ["/actions/runs/12/attempts/1/jobs", () => Response.json({ total_count: (over.jobs ?? []).length, jobs: over.jobs ?? [
+        { id: 1, name: "e2e-playwright / playwright-full / prepare-run", status: "completed", conclusion: "success", steps: [] },
+        { id: 2, name: "e2e-playwright / playwright-full / dispatch-run-playwright--chrome-1", status: "completed", conclusion: "success", steps: [] },
+      ] })],
+    ]);
+    await triage({ env: { ...baseEnv }, fetchImpl, log: () => {} });
+    return fetchImpl.posts;
+  };
+  assert.equal((await runCase({ orchStatus: 500 })).length, 0, "unreadable orchestration (500) must not flip green");
+  assert.equal((await runCase({
+    jobs: [
+      { id: 1, name: "e2e-playwright / playwright-full / prepare-run", status: "completed", conclusion: "success", steps: [] },
+      { id: 2, name: "e2e-playwright / playwright-full / dispatch-run-playwright--chrome-1", status: "in_progress", conclusion: null, steps: [] },
+    ],
+  })).length, 0, "in-progress worker must not flip green");
+  assert.equal((await runCase({ statusDesc: "Manual hold: do not merge" })).length, 0, "non-REPORTS_INCOMPLETE red status must not flip green");
+});
+
+test("P1.2 fail-closed: shard placeholder on a failed orchestration spec never counts as judged or flips green", async () => {
+  const fetchImpl = fake([
+    ["/reports?", () => Response.json({ reports: [{ id: "g1", repository: "o/r", commit: "abc", name: "playwright-full", gh_run_id: "12", gh_run_attempt: "1", status: "completed" }] })],
+    ["/reports/g1/suites", () => Response.json({ suites: [{ id: "s1", file_path: "functional/a.spec.ts" }] })],
+    ["/reports/g1/cases", () => Response.json([{ suite_id: "s1", title: "", status: "failed", retry_count: 0, ordinal: 0, error_message: "worker died" }])],
+    ["/orchestration/status", () => Response.json({ status: "completed", total_units: 2, tests: { passed: 2, failed: 1, total: 3 }, units: [{ spec_path: "specs/functional/a.spec.ts", state: "completed_fail", attempts: [{ status: "failed" }] }, { spec_path: "specs/functional/b.spec.ts", state: "completed_pass", attempts: [{ status: "passed" }] }] })],
+    ["/commits/abc/statuses", () => Response.json([{ context: "e2e-test/playwright", state: "failure", description: UPSTREAM_FAILED, target_url: "https://github.com/o/r/actions/runs/12" }])],
+    ["/pulls/5/files", () => Response.json([{ filename: "server/x.go" }])],
+    ["/pulls/5", () => Response.json({ base: { ref: "master" }, labels: [] })],
+    ["/actions/runs/12/attempts/1/jobs", () => Response.json(laneJobsBody([{ name: "dispatch-run-playwright--chrome-14", step: "ci/dispatch-run", id: 14 }]))],
+    ["/actions/jobs/14/logs", () => new Response("2026-11-04T12:01:00.0000000Z ##[error]drain loop failed: Error message: Failed to get ID Token.")],
+    ["/compare/", () => Response.json({ merge_base_commit: { sha: "m1" }, behind_by: 0 })],
+    ["/commits?sha=", () => Response.json([{ sha: "m1" }])],
+    ["/commits/m1/statuses", () => Response.json([{ context: "e2e-test/playwright/master", state: "success", description: "100% passed" }])],
+  ]);
+  const result = await triage({ env: { ...baseEnv }, fetchImpl, log: () => {} });
+  assert.equal(result.verdict, "FAILURE");
+  assert.ok(fetchImpl.posts.every((p) => p.body.state !== "success"), "placeholder failure must never publish success");
+});
+
+test("lateReportsClean clears laneRed in GITHUB_STEP_SUMMARY instead of showing red outside the tests", async () => {
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "mm-late-clean-"));
+  const summaryPath = join(dir, "summary.md");
+  try {
+    const fetchImpl = fake([
+      ["/reports?", () => Response.json({ reports: [{ id: "g1", repository: "o/r", commit: "abc", name: "playwright-full", gh_run_id: "12", gh_run_attempt: "1", status: "completed" }] })],
+      ["/reports/g1/suites", () => Response.json({ suites: [{ id: "s1", file_path: "functional/a.spec.ts" }] })],
+      ["/reports/g1/cases", () => Response.json([{ suite_id: "s1", title: "t1", status: "passed", retry_count: 0, ordinal: 0 }])],
+      ["/orchestration/status", () => new Response("not found", { status: 404 })],
+      ["/commits/abc/statuses", () => Response.json([{ context: "e2e-test/playwright", state: "failure", description: REPORTS_INCOMPLETE, target_url: "https://github.com/o/r/actions/runs/12" }])],
+      ["/pulls/5/files", () => Response.json([{ filename: "server/x.go" }])],
+      ["/pulls/5", () => Response.json({ base: { ref: "master" }, labels: [] })],
+      ["/actions/runs/12/attempts/1/jobs", () => Response.json({ total_count: 2, jobs: [
+        { id: 1, name: "e2e-playwright / playwright-full / prepare-run", status: "completed", conclusion: "success", steps: [] },
+        { id: 2, name: "e2e-playwright / playwright-full / dispatch-run-playwright--chrome-1", status: "completed", conclusion: "success", steps: [] },
+      ] })],
+      ["/statuses/abc", () => Response.json({})],
+    ]);
+    const result = await triage({ env: { ...baseEnv, GITHUB_STEP_SUMMARY: summaryPath }, fetchImpl, log: () => {} });
+    assert.equal(result.verdict, "SUCCESS");
+    const md = readFileSync(summaryPath, "utf8");
+    assert.match(md, /nothing failed/);
+    assert.doesNotMatch(md, /red outside the tests/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -23,6 +23,12 @@ const makeFinding = (over: Partial<Finding>): Finding => ({
 test("shared CI infra and code failure classifiers cover runner/OIDC and build/server errors", () => {
   assert.equal(CI_INFRA_RE.test("Failed to get ID Token"), true);
   assert.equal(CI_INFRA_RE.test("<!DOCTYPE html><html>502"), true);
+  assert.equal(CI_INFRA_RE.test("Failed to start postgres container: error response from server"), true);
+  assert.equal(CI_INFRA_RE.test("Failed to start minio container: cannot reach mattermost server"), true);
+  assert.equal(CI_INFRA_RE.test("Failed to start mattermost container: container not healthy"), false);
+  assert.equal(CI_INFRA_RE.test("Failed to start mattermost container: Error: server is not healthy: HTTP code 404"), false);
+  assert.equal(CI_INFRA_RE.test("Failed to start mattermost container: Error: server is not healthy: request failed: 500"), false);
+  assert.equal(CI_INFRA_RE.test("Failed to start test server container: exited with code 1"), false);
   assert.equal(CI_CODE_PATTERNS.some(([re]) => re.test("error TS2304: Cannot find name 'foo'")), true);
   assert.equal(CI_CODE_PATTERNS.some(([re]) => re.test("** BUILD FAILED **")), true);
 });
@@ -395,4 +401,41 @@ test("fetchJobLog range-reads large redirected blob logs without forwarding auth
   }) as FetchImpl;
   const capped = await fetchJobLog({ fetchImpl: fallbackFetch, token: "SECRET_GH", repository: "o/r", jobId: 10, maxBytes: 40 });
   assert.equal(capped, "kept_line_1\nkept_line_2\n");
+});
+
+test("skimCiLogsForFindings skips /logs for skipped and never-started jobs without burning maxJobs slots", async () => {
+  const fetched: number[] = [];
+  const jobs = [
+    ...Array.from({ length: 7 }, (_, i) => ({
+      id: 10 + i,
+      name: `dispatch-run-${i + 1}`,
+      status: "completed",
+      conclusion: i < 2 ? "skipped" : "cancelled",
+      steps: i < 2 ? [] : [{ name: "Run tests", conclusion: "cancelled", started_at: null }],
+    })),
+    {
+      id: 99,
+      name: "dispatch-run-8",
+      status: "completed",
+      conclusion: "failure",
+      steps: [{ name: "Run tests", conclusion: "failure", started_at: "2026-11-20T10:00:00Z", completed_at: "2026-11-20T10:00:05Z" }],
+    },
+  ];
+  const fetchImpl = (async (url: string) => {
+    const u = String(url);
+    if (u.includes("/jobs?")) return Response.json({ total_count: jobs.length, jobs });
+    const id = Number(/\/jobs\/(\d+)\/logs/.exec(u)?.[1]);
+    fetched.push(id);
+    return new Response("2026-11-20T10:00:02.0000000Z Error: real worker failure");
+  }) as FetchImpl;
+  const skimmed = await skimCiLogsForFindings({
+    fetchImpl,
+    token: "TOK",
+    repository: "o/r",
+    runId: "109",
+    attempt: "1",
+    findings: [makeFinding({})],
+  });
+  assert.deepEqual(fetched, [99]);
+  assert.match(skimmed.runExcerpt, /real worker failure/);
 });

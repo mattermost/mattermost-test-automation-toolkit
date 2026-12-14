@@ -58,13 +58,17 @@ export interface LaneFacts {
   staleRerun: boolean;
   /** Spec files whose failures the arrived reports hold, which triage already judged test by test. */
   judgedSpecs?: string[];
+  /** Whether any test failure from the arrived reports still blocks the run. */
+  testsBlock?: boolean;
+  /** Whether any expected shard report for the run is still missing from TSIO. */
+  reportsMissing?: boolean;
 }
 
 // What only the code under test (or the base branch it carries) can break before a spec runs.
 const CODE_RE: [RegExp, string][] = [
   ...CI_CODE_PATTERNS,
-  [/exited with code [1-9]/i, "the test server did not start"],
-  [/Unknown [A-Z_]+ entry|Error: No tests found|Error: Project\(s\) .* not found/i, "the test setup failed"],
+  [/(?:mattermost|server)\b.*exited with code [1-9]/i, "the test server did not start"],
+  [/Unknown [A-Z_]+ entry|Error: No tests found|Error: Project\(s\) .* not found|npm (?:ERR!|error) (?:code )?(?:127|ELIFECYCLE)|(?:sh: \d+: .*: not found|command not found)/i, "the test setup failed"],
 ];
 const AFTER_TESTS_STEP = /upload-debug-artifacts|upload-artifact|debug artifacts|teardown/i;
 const RUN_STEP = /dispatch-run|run tests|run specs|\btest\b/i;
@@ -187,15 +191,25 @@ export function diagnoseLane(facts: LaneFacts): LaneVerdict {
   if (dead.length > 6) evidence.push(`… and ${plural(dead.length - 6, "more dead job")}`);
   const rerunKind: RerunKind = o ? "lane" : "failed-jobs";
 
-  // 1. Every spec ran and passed: only a worker, its report or a job after the tests was lost. Not where a worker's log
-  // shows tests that failed in a step outside dispatch (an upgrade harness): the orchestration never sees those. A
-  // worker's setup step is not such a step (see SETUP_STEP): a worker that failed it ran no spec.
+  // 1. Every spec ran and passed (or every failed spec in orchestration was already judged and cleared with 0 blocking):
+  // only a worker, its report or a job after the tests was lost. Not where a worker's log shows tests that failed in a
+  // step outside dispatch (an upgrade harness): the orchestration never sees those. A worker's setup step is not such a
+  // step (see SETUP_STEP): a worker that failed it ran no spec.
   const hidden = deadWorkers.filter((c) => !(c.job.step && RUN_STEP.test(c.job.step)) && TESTS_FAILED.test([c.job.tail, ...c.job.errors].join("\n")));
   const unseen = hidden.filter((c) => !SETUP_STEP.test(c.job.step ?? ""));
-  if (allPassed(o) && !unseen.length) {
+  const unjudgedFailed = (o?.failed ?? []).filter((u) => !sameSpec(u.spec, facts.judgedSpecs ?? []));
+  const allRanAccounted = Boolean(
+    o &&
+    o.units.length > 0 &&
+    o.units.length === o.totalUnits &&
+    !o.unfinished.length &&
+    o.tests.passed + o.tests.flaky > 0 &&
+    (allPassed(o) || (o.failed.length > 0 && !unjudgedFailed.length && facts.testsBlock === false && !facts.reportsMissing)),
+  );
+  if (allRanAccounted && !unseen.length) {
     const slow = o!.units.filter((u) => u.attempts.some((a) => a.expired) && longestRun(u) > 0).sort((a, b) => longestRun(b) - longestRun(a));
     const lost = deadWorkers.length;
-    const ev = [`TSIO orchestration ${o!.status}: ${o!.units.length} of ${o!.totalUnits} specs ran, ${o!.tests.total} tests, 0 failed`, ...evidence];
+    const ev = [`TSIO orchestration ${o!.status}: ${o!.units.length} of ${o!.totalUnits} specs ran, ${o!.tests.total} tests, ${o!.tests.failed} failed${o!.failed.length ? " (all judged and cleared)" : ""}`, ...evidence];
     for (const u of slow.slice(0, 2)) ev.push(`${u.spec} ran ${Math.round(longestRun(u) / 60000)} min, past its lease: split it or it can outlast a worker`);
     // Workers whose setup failed are named with what failed there (an outside service, as a rule), not just "lost".
     const inSetup = deadWorkers.filter((c) => SETUP_STEP.test(c.job.step ?? ""));
@@ -256,14 +270,16 @@ export function diagnoseLane(facts: LaneFacts): LaneVerdict {
   const unjudged = (o?.failed ?? []).filter((u) => !sameSpec(u.spec, facts.judgedSpecs ?? []));
   if (o && unjudged.length) {
     const specs = unjudged.map((u) => shortSpec(u.spec));
-    const mine = unjudged.filter((u) => changedByPR(u.spec, facts.prFiles));
+    const workerInfra = deadWorkers.some((c) => c.cause.kind === "infra");
+    const mine = workerInfra ? [] : unjudged.filter((u) => changedByPR(u.spec, facts.prFiles));
     // A report that never arrived is lost in delivery: re-run so its specs arrive and are judged test by test. One the PR
-    // changed is the PR's to look at either way. The rest failed with an error only the lost report holds, so whose
-    // fault the failure is stays unknown until the re-run judges it: never the machines' on the lost delivery alone.
+    // changed is the PR's to look at either way, unless a dead worker hit an infrastructure error (e.g. TSIO 504 on upload).
+    // The rest failed with an error only the lost report holds, so whose fault the failure is stays unknown until the re-run
+    // judges it: never the machines' on the lost delivery alone.
     return {
       label: mine.length ? "caused by PR" : "machine failure",
       state: "failure",
-      fault: mine.length ? "PR" : "unknown",
+      fault: mine.length ? "PR" : workerInfra ? "infrastructure" : "unknown",
       action: mine.length ? "fix the specs this PR changed" : rerunKind === "lane" ? "re-run all jobs" : "re-run the failed jobs",
       what: `${plural(unjudged.length, "spec")} failed in a lost report: ${clip(specs.join(", "), 80)}`,
       rerun: mine.length ? "none" : rerunKind,
@@ -289,7 +305,7 @@ export function diagnoseLane(facts: LaneFacts): LaneVerdict {
   }
 
   // 6. Dead jobs the code did not cause: the same code ran on the other workers, or the step failed outside it.
-  const notCode = causes.filter((c) => c.cause.kind !== "code");
+  const notCode = causes.filter((c) => c.cause.kind === "infra" || c.cause.kind === "timeout" || c.cause.kind === "after-tests");
   const someWorkers = deadWorkers.length > 0 && deadWorkers.length < workers.length;
   const infraLike = causes.length > 0 && (notCode.length === causes.length || (someWorkers && causes.every((c) => c.job.worker)));
   const stale = facts.staleRerun && Boolean(o);
@@ -302,12 +318,12 @@ export function diagnoseLane(facts: LaneFacts): LaneVerdict {
   }
 
   // 7. Nothing above shows the code failed. A PR that changes the lane's own code (its specs or support paths) owns the
-  // red lane; otherwise it is re-run as a machine failure, naming the step and its error.
+  // red lane when a job actually died; with zero dead jobs it is always re-run as a machine failure.
   const lead = causes[0];
   // A worker at its deadline exits green and TSIO fails the spec it killed with no lease reporting (see unitResult). No
   // job dead and none of the PR's specs left: the workers ran out of time, and the PR's code does not explain that.
   const outOfTime = !lead && !facts.jobsError && !mineUnfinished.length && unfinished.some((u) => u.state === "completed_fail");
-  const prTouchesLane = !facts.trunkRun && !outOfTime && (facts.prFiles ?? []).some((f) => facts.lanePaths.some((p) => p && f.startsWith(p.endsWith("/") ? p : `${p}/`)));
+  const prTouchesLane = Boolean(lead) && !facts.trunkRun && !outOfTime && (facts.prFiles ?? []).some((f) => facts.lanePaths.some((p) => p && f.startsWith(p.endsWith("/") ? p : `${p}/`)));
   return {
     label: prTouchesLane ? "caused by PR" : "machine failure",
     state: "failure",

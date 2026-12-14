@@ -8,7 +8,8 @@ import { test } from "node:test";
 import type { FetchImpl } from "../../shared/src/github.ts";
 import { UPSTREAM_FAILED } from "../../shared/src/status.ts";
 import { askCauseWith, classifyDeadJob, decideRerun, lastLines, readDeadJobs } from "./rerun-check.ts";
-import { newLedger } from "./pricing.ts";
+import { expectedOutput } from "./judge.ts";
+import { costOf, newLedger } from "./pricing.ts";
 import type { AskCause, DeadJob } from "./rerun-check.ts";
 import { renderSummary, statusDescription } from "./render.ts";
 import { triage } from "./triage.ts";
@@ -30,6 +31,9 @@ test("a dead shard whose build, test server or dependencies broke is held, with 
   const server = classifyDeadJob(job({ step: "start-server", tail: "Waiting for http://localhost:8065\nserver is not healthy after 120s" }));
   assert.deepEqual([server.verdict, server.short], ["hold", "the test server did not start"]);
   assert.match(server.reason, /server is not healthy after 120s/);
+  const server404 = classifyDeadJob(job({ step: "start-server", tail: "Error: server is not healthy: HTTP code 404" }));
+  assert.deepEqual([server404.verdict, server404.short], ["hold", "the test server did not start"]);
+  assert.equal(classifyDeadJob(job({ step: "start-server", tail: "Failed to download artifact: HTTP code 404" })).verdict, "rerun");
   // A step's name alone, with no log line that shows what broke, holds nothing: it is re-run once to tell.
   assert.equal(classifyDeadJob(job({ step: "start-server", tail: "exited with code 1" })).verdict, "unclear");
   assert.equal(classifyDeadJob(job({ step: "Build app", tail: "" })).verdict, "unclear");
@@ -243,4 +247,67 @@ test("classifyDeadJob holds build failures present in errors when trailing warni
   }));
   assert.deepEqual([call.verdict, call.short], ["hold", "the build failed"]);
   assert.match(call.reason, /linker command failed/);
+});
+
+test("readDeadJobs skips /logs for never-started jobs", async () => {
+  const logCalls: number[] = [];
+  const fetchImpl = (async (url: string) => {
+    if (url.includes("/jobs?")) {
+      return Response.json({
+        total_count: 2,
+        jobs: [
+          { id: 1, name: "machine-1", status: "completed", conclusion: "cancelled", steps: [] },
+          { id: 2, name: "machine-2", status: "completed", conclusion: "failure", steps: [{ name: "Run tests", conclusion: "failure", started_at: "2026-11-04T12:00:00Z", completed_at: "2026-11-04T12:01:00Z" }] },
+        ],
+      });
+    }
+    const m = /\/jobs\/(\d+)\/logs/.exec(url);
+    if (m) {
+      logCalls.push(Number(m[1]));
+      return new Response("2026-11-04T12:00:30Z ECONNRESET");
+    }
+    throw new Error(`unexpected ${url}`);
+  }) as FetchImpl;
+  const dead = await readDeadJobs({ fetchImpl, token: "t", repository: "o/r", runId: "1", attempt: "1", log: () => {} });
+  assert.equal(dead.length, 2);
+  assert.deepEqual(logCalls, [2]);
+  assert.equal(dead[0].tail, "");
+  assert.match(dead[1].tail, /ECONNRESET/);
+});
+
+test("P2.3: askCauseWith respects remaining budgetUsd and falls back gracefully to rerun when exhausted", async () => {
+  let called = 0;
+  const fetchImpl = (async () => {
+    called++;
+    return Response.json({});
+  }) as FetchImpl;
+  const ledger = newLedger();
+  const warnings: string[] = [];
+  const ask = askCauseWith(fetchImpl, "AK", "claude-sonnet-5-5", ledger, undefined, 0.0001, (w) => warnings.push(w));
+  const decision = await decideRerun([job({ id: 3, conclusion: "cancelled", step: "Run tests", tail: "Booting simulator" })], ask);
+  assert.equal(called, 0, "model was not called when budget was exhausted");
+  assert.equal(decision.rerun, true, "falls back gracefully to rerun");
+  assert.equal(ledger.skipped.budget, 1);
+  assert.ok(warnings.some((w) => /budget exhausted/.test(w)));
+});
+
+test("askCauseWith counts the output schema in its worst case: a budget only the text estimate fits holds the call", async () => {
+  const sent: { system: string; text: string; schema: object }[] = [];
+  const fetchImpl = (async (_url: string, init: RequestInit = {}) => {
+    const body = JSON.parse(String(init.body)) as { model: string; system: string; messages: { content: string }[]; output_config: { format: { schema: object } } };
+    sent.push({ system: body.system, text: body.messages[0].content, schema: body.output_config.format.schema });
+    return Response.json({ model: body.model, stop_reason: "end_turn", usage: { input_tokens: 800, output_tokens: 60 }, content: [{ type: "text", text: JSON.stringify({ answers: [] }) }] });
+  }) as FetchImpl;
+  const model = "claude-sonnet-5-5";
+  const jobs = [job({ id: 3, conclusion: "cancelled", tail: "Booting iPhone 17 Pro" })];
+  await askCauseWith(fetchImpl, "AK", model, newLedger())(jobs);
+  const worst = (chars: number): number => costOf({ input_tokens: chars / 3, output_tokens: expectedOutput(model, jobs.length) }, model) ?? NaN;
+  const textOnly = worst(sent[0].system.length + sent[0].text.length);
+  const full = worst(sent[0].system.length + sent[0].text.length + JSON.stringify(sent[0].schema).length);
+  const ledger = newLedger();
+  await askCauseWith(fetchImpl, "AK", model, ledger, undefined, (textOnly + full) / 2)(jobs);
+  assert.equal(sent.length, 1, "a budget between the text-only and the full estimate holds the call");
+  assert.equal(ledger.skipped.budget, 1);
+  await askCauseWith(fetchImpl, "AK", model, newLedger(), undefined, full * 1.01)(jobs);
+  assert.equal(sent.length, 2, "a budget the full estimate fits still calls the model");
 });

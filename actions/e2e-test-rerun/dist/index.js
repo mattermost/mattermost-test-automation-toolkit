@@ -71,6 +71,7 @@ async function requestRerun({ env, fetchImpl = fetch, log = console.log }) {
         const { jobs = [] } = await (await call("GET", `/repos/${repo}/actions/runs/${w.id}/jobs?per_page=10`)).json();
         for (const job of jobs) {
           if (!/^resolve-pr$|^Resolve E2E policy|^Compute build fingerprints|(?:^|\/ )\s*generate-build-variables$/i.test(job.name ?? "")) continue;
+          if (job.conclusion === "skipped" || !job.steps?.some((s) => Boolean(s.started_at))) continue;
           const rawLog = (await (await call("GET", `/repos/${repo}/actions/jobs/${job.id}/logs`)).text()).replace(/\x1b\[[0-9;]*m/g, "");
           const prMatch = /(?:Manual trigger: resolving commit SHA from|Found|Resolved) PR #(\d+)|PR #(\d+) head repo match=|Cache trust scope: pr-(\d+)|^\s*(?:INPUT_)?PR_NUMBER:\s*(\d+)\s*$/m.exec(rawLog);
           const foundPr = prMatch?.[1] ?? prMatch?.[2] ?? prMatch?.[3] ?? prMatch?.[4];
