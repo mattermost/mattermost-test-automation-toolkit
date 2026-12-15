@@ -65,9 +65,20 @@ jobs:
       - name: release/npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::notice::NPM_TOKEN is not set; the tarball is on the GitHub Release only"
+          # Two ways to authenticate, token first: the NPM_TOKEN secret, or npm trusted publishing (the job's OIDC
+          # identity, no secret), which the repository variable NPM_TRUSTED_PUBLISHING=true turns on once the trusted
+          # publisher is registered for this package and workflow on npmjs.com. With neither, the tarball stays on the
+          # GitHub Release only.
+          if [ -z "$NODE_AUTH_TOKEN" ] && [ "$TRUSTED_PUBLISHING" != "true" ]; then
+            echo "::notice::neither NPM_TOKEN nor NPM_TRUSTED_PUBLISHING is set; the tarball is on the GitHub Release only"
             exit 0
+          fi
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            # an empty token would be sent as credentials and hide the OIDC identity
+            unset NODE_AUTH_TOKEN
+            # trusted publishing needs npm 11.5.1 or newer
+            node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); if (a<11||(a===11&&(b<5||(b===5&&c<1)))) { console.error("::error::npm "+process.argv[1]+" is too old for trusted publishing (needs 11.5.1)"); process.exit(1); }' "$(npm --version)"
           fi
           npm publish "$RUNNER_TEMP"/pack/*.tgz --access public --provenance
