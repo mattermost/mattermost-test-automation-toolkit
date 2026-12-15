@@ -71,7 +71,8 @@ export function guardsAround(node: ts.Node, options: GuardOptions): Guard[] {
   return out;
 }
 
-function exits(statement: ts.Statement): boolean {
+/** Whether a statement always leaves its block: a return, a throw, or an if whose arms both do. */
+export function exits(statement: ts.Statement): boolean {
   if (typescript.isReturnStatement(statement) || typescript.isThrowStatement(statement)) {
     return true;
   }
