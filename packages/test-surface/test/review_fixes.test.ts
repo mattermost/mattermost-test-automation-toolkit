@@ -106,3 +106,33 @@ test("scan: a part named `then` is a valid testid word; only the generator refus
   });
   assert.ok(out.manifest.elements.some((e) => e.template === "x.then--button"));
 });
+
+test("a route whose `path` is an array of patterns is one page, its extra trailing params optional", () => {
+  const out = scanSource(
+    {
+      "src/routes.tsx": `
+        import React from 'react';
+        import {Route} from 'react-router-dom';
+
+        function ChannelController() {
+          return <div data-testid='channel.title--text'/>;
+        }
+
+        export function Root() {
+          return (
+            <Route
+              path={['/:team/:path(channels|messages)/:identifier/:postid', '/:team/:path(channels|messages)/:identifier', '/:team/channels/:identifier/:subpath(.+)']}
+              component={ChannelController}
+            />
+          );
+        }
+      `,
+    },
+    { include: ["src"] },
+  );
+  const paths = out.manifest.pages.map((p) => p.path).sort();
+  assert.deepEqual(paths, [
+    "/:team/:path(channels|messages)/:identifier/:postid?",
+    "/:team/channels/:identifier/:subpath",
+  ]);
+});

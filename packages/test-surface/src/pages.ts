@@ -97,10 +97,20 @@ export function discoverRoutes(ix: ProgramIndex, R: Resolver): Array<{ path: str
       if (isJsxTag(n) && ROUTE_TAG.test(n.tagName.getText()) && jsxAttr(n, "path")) {
         const comp = routeComponent(ix, n);
         if (comp && !ix.isLibraryNode(comp)) {
-          for (const v of R.resolve(attrValue(jsxAttr(n, "path")))) {
-            if (v.k === "lit" && v.s.startsWith("/")) {
-              out.push({ path: v.s, component: comp, at: ix.where(n) });
+          // `path` is one pattern, or an array of them (react-router v5): each is a path of the same component
+          const given = attrValue(jsxAttr(n, "path"));
+          const stripped = given ? strip(given) : null;
+          const patterns = stripped && typescript.isArrayLiteralExpression(stripped) ? [...stripped.elements] : [given];
+          const paths: string[] = [];
+          for (const pattern of patterns) {
+            for (const v of R.resolve(pattern)) {
+              if (v.k === "lit" && v.s.startsWith("/")) {
+                paths.push(v.s);
+              }
             }
+          }
+          for (const path of withOptionalTails(paths)) {
+            out.push({ path, component: comp, at: ix.where(n) });
           }
         }
       }
@@ -109,6 +119,43 @@ export function discoverRoutes(ix: ProgramIndex, R: Resolver): Array<{ path: str
     visit(sf);
   }
   return out;
+}
+
+/**
+ * The patterns of one route as pages. A pattern that only adds trailing params to another one of the same route
+ * (`/:team/:id/:postid` beside `/:team/:id`) is that page with those params optional, not a page of its own.
+ */
+function withOptionalTails(paths: string[]): string[] {
+  const parts = (p: string) => p.split("/");
+  const out: string[] = [];
+  for (const path of [...new Set(paths)]) {
+    const segs = parts(path);
+    const bases = paths.filter((other) => {
+      const o = parts(other);
+      return (
+        o.length < segs.length &&
+        o.every((seg, i) => seg === segs[i]) &&
+        segs.slice(o.length).every((s) => s.startsWith(":"))
+      );
+    });
+    if (!bases.length) {
+      const extended = paths.some((other) => {
+        const o = parts(other);
+        return (
+          o.length > segs.length &&
+          segs.every((seg, i) => seg === o[i]) &&
+          o.slice(segs.length).every((s) => s.startsWith(":"))
+        );
+      });
+      if (!extended) {
+        out.push(path);
+      }
+      continue;
+    }
+    const shortest = Math.min(...bases.map((b) => parts(b).length));
+    out.push(segs.map((seg, i) => (i >= shortest && !seg.endsWith("?") ? `${seg}?` : seg)).join("/"));
+  }
+  return [...new Set(out)];
 }
 
 function routeComponent(ix: ProgramIndex, tag: JsxTag): CodeNode | null {
