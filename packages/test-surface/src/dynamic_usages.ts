@@ -105,13 +105,47 @@ export function addDynamicUsages(
  * attribute with a static value (`testIdScope='x'`) is input of the wrapper's own, and keeps the tag a mount.
  */
 function forwardsWrapperProps(ix: ProgramIndex, tag: JsxTag, source: ts.Expression, target: CodeNode): boolean {
+  if (!forwardingFactoryOf(ix, tag)) {
+    return false;
+  }
+
+  // the wrapped component is the call's own argument, and the call unwraps to it
+  const call = source.parent;
+  return Boolean(
+    call && typescript.isCallExpression(call) && call.arguments.includes(source) && ix.unwrapExpr(call) === target,
+  );
+}
+
+/** Whether a function is a higher-order component that only forwards: a tag in a component it declares passes the wrapper's own props to its parameter. */
+export function isForwardingFactory(ix: ProgramIndex, fn: ts.Node): boolean {
+  let found = false;
+  const visit = (node: ts.Node) => {
+    if (found) {
+      return;
+    }
+    if (isJsxTag(node) && forwardingFactoryOf(ix, node) === fn) {
+      found = true;
+      return;
+    }
+    typescript.forEachChild(node, visit);
+  };
+  typescript.forEachChild(fn, visit);
+  return found;
+}
+
+/**
+ * The higher-order function a tag forwards for, when the tag is `<Wrapped {...props} …/>` in a component that function
+ * declares: the tag names the function's parameter, every spread is of things the wrapper itself holds (its props, what it
+ * destructured from them, `this.props`), and no attribute carries a static value of the wrapper's own.
+ */
+function forwardingFactoryOf(ix: ProgramIndex, tag: JsxTag): ts.Node | null {
   const name = strip(tag.tagName as ts.Expression);
   if (!typescript.isIdentifier(name)) {
-    return false;
+    return null;
   }
   const declaration = ix.symbolAt(name)?.valueDeclaration;
   if (!declaration || !typescript.isParameter(declaration)) {
-    return false;
+    return null;
   }
   const factory = declaration.parent;
   const within = (node: ts.Node, outer: ts.Node) => {
@@ -127,23 +161,11 @@ function forwardsWrapperProps(ix: ProgramIndex, tag: JsxTag, source: ts.Expressi
   const wrapper = enclosingFunction(tag);
   const holder = wrapper && typescript.isClassLike(wrapper.parent) ? wrapper.parent : wrapper;
   if (!wrapper || !holder || wrapper === factory || !within(holder, factory)) {
-    return false;
-  }
-
-  // the wrapped component is the call's own argument, and the call unwraps to it
-  const call = source.parent;
-  if (
-    !call ||
-    !typescript.isCallExpression(call) ||
-    !call.arguments.includes(source) ||
-    ix.unwrapExpr(call) !== target
-  ) {
-    return false;
+    return null;
   }
   let spreads = 0;
   for (const attribute of tag.attributes.properties) {
     if (typescript.isJsxSpreadAttribute(attribute)) {
-      // only things the wrapper itself holds: its props, what it destructured from them, `this.props`
       let local = true;
       const visit = (node: ts.Node) => {
         if (typescript.isTypeNode(node)) {
@@ -162,7 +184,7 @@ function forwardsWrapperProps(ix: ProgramIndex, tag: JsxTag, source: ts.Expressi
       };
       visit(strip(attribute.expression));
       if (!local) {
-        return false;
+        return null;
       }
       spreads++;
     } else if (attribute.name.getText() !== "ref" && attribute.name.getText() !== "key") {
@@ -180,11 +202,11 @@ function forwardsWrapperProps(ix: ProgramIndex, tag: JsxTag, source: ts.Expressi
           x.kind === typescript.SyntaxKind.TrueKeyword ||
           x.kind === typescript.SyntaxKind.FalseKeyword)
       ) {
-        return false;
+        return null;
       }
     }
   }
-  return spreads > 0;
+  return spreads > 0 ? factory : null;
 }
 
 // ---- whether a value can change after it is built ---------------------------------------
