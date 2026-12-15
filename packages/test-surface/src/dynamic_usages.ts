@@ -3,7 +3,7 @@
 
 import type ts from "typescript";
 
-import { isJsxTag, strip } from "./ast.ts";
+import { enclosingFunction, isJsxTag, strip, type JsxTag } from "./ast.ts";
 import type { Loc } from "./manifest_types.ts";
 import type { CodeNode, ProgramIndex } from "./program_index.ts";
 import { typescript } from "./typescript.ts";
@@ -46,8 +46,8 @@ export function addDynamicUsages(
     added++;
     paths++;
   };
-  const targetsOf = (e: ts.Expression): Array<[CodeNode, Loc[]]> => {
-    const out: Array<[CodeNode, Loc[]]> = [];
+  const targetsOf = (e: ts.Expression): Array<[CodeNode, Loc[], ts.Expression]> => {
+    const out: Array<[CodeNode, Loc[], ts.Expression]> = [];
     for (const src of sourcesOf(e)) {
       const s = strip(src.expr);
       if (typescript.isStringLiteralLike(s)) {
@@ -55,7 +55,7 @@ export function addDynamicUsages(
       }
       const n = ix.unwrapExpr(s);
       if (n) {
-        out.push([n, src.via]);
+        out.push([n, src.via, src.expr]);
       }
     }
     return out;
@@ -76,8 +76,10 @@ export function addDynamicUsages(
     for (const entry of ix.entries.values()) {
       for (const n of entry.dynamic) {
         if (isJsxTag(n)) {
-          for (const [t, via] of targetsOf(n.tagName as ts.Expression)) {
-            add(t, n, via);
+          for (const [t, via, source] of targetsOf(n.tagName as ts.Expression)) {
+            if (!forwardsWrapperProps(ix, n, source, t)) {
+              add(t, n, via);
+            }
           }
         } else if (typescript.isCallExpression(n)) {
           const u = calls.get(n) ?? { kind: "call", call: n, props: n.arguments[1] };
@@ -93,6 +95,96 @@ export function addDynamicUsages(
   ix.stats.dynamicUsages = added;
   ix.stats.dynamicPasses = passes;
   return { usages: added, passes, converged };
+}
+
+/**
+ * `<Wrapped {...props} intl={intl}/>` in the component a higher-order function builds around the component its parameter
+ * names. When a call of that function unwraps straight to the wrapped component (`injectIntl(Inner)` is `Inner` to the
+ * index), the component's real mounts are where the call's result is rendered: this tag only passes those props on, so
+ * it is not another mount of it, and counting it would give the component a mount whose props nothing can read. An
+ * attribute with a static value (`testIdScope='x'`) is input of the wrapper's own, and keeps the tag a mount.
+ */
+function forwardsWrapperProps(ix: ProgramIndex, tag: JsxTag, source: ts.Expression, target: CodeNode): boolean {
+  const name = strip(tag.tagName as ts.Expression);
+  if (!typescript.isIdentifier(name)) {
+    return false;
+  }
+  const declaration = ix.symbolAt(name)?.valueDeclaration;
+  if (!declaration || !typescript.isParameter(declaration)) {
+    return false;
+  }
+  const factory = declaration.parent;
+  const within = (node: ts.Node, outer: ts.Node) => {
+    for (let n: ts.Node | undefined = node; n; n = n.parent) {
+      if (n === outer) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // the tag is in a component the factory declares, not in the factory's own body
+  const wrapper = enclosingFunction(tag);
+  const holder = wrapper && typescript.isClassLike(wrapper.parent) ? wrapper.parent : wrapper;
+  if (!wrapper || !holder || wrapper === factory || !within(holder, factory)) {
+    return false;
+  }
+
+  // the wrapped component is the call's own argument, and the call unwraps to it
+  const call = source.parent;
+  if (
+    !call ||
+    !typescript.isCallExpression(call) ||
+    !call.arguments.includes(source) ||
+    ix.unwrapExpr(call) !== target
+  ) {
+    return false;
+  }
+  let spreads = 0;
+  for (const attribute of tag.attributes.properties) {
+    if (typescript.isJsxSpreadAttribute(attribute)) {
+      // only things the wrapper itself holds: its props, what it destructured from them, `this.props`
+      let local = true;
+      const visit = (node: ts.Node) => {
+        if (typescript.isTypeNode(node)) {
+          return;
+        }
+        if (typescript.isPropertyAccessExpression(node)) {
+          visit(node.expression);
+          return;
+        }
+        if (typescript.isIdentifier(node)) {
+          const d = ix.symbolAt(node)?.valueDeclaration;
+          local &&= Boolean(d && within(d, holder));
+          return;
+        }
+        typescript.forEachChild(node, visit);
+      };
+      visit(strip(attribute.expression));
+      if (!local) {
+        return false;
+      }
+      spreads++;
+    } else if (attribute.name.getText() !== "ref" && attribute.name.getText() !== "key") {
+      const value =
+        attribute.initializer && typescript.isJsxExpression(attribute.initializer)
+          ? attribute.initializer.expression
+          : attribute.initializer;
+      const x = value && strip(value);
+      if (
+        x &&
+        (typescript.isStringLiteralLike(x) ||
+          typescript.isNumericLiteral(x) ||
+          typescript.isTemplateExpression(x) ||
+          typescript.isObjectLiteralExpression(x) ||
+          x.kind === typescript.SyntaxKind.TrueKeyword ||
+          x.kind === typescript.SyntaxKind.FalseKeyword)
+      ) {
+        return false;
+      }
+    }
+  }
+  return spreads > 0;
 }
 
 // ---- whether a value can change after it is built ---------------------------------------
