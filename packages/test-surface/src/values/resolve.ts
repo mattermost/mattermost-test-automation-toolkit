@@ -46,7 +46,8 @@ import {
   strip,
   type FunctionLike,
 } from "../ast.ts";
-import { guardsAround } from "../conditions.ts";
+import { exits, guardsAround } from "../conditions.ts";
+import { isWritten } from "../dynamic_usages.ts";
 import { MAX_HELPER_RETURNS, MAX_RESOLVE_DEPTH } from "../limits.ts";
 import type { Loc } from "../manifest_types.ts";
 import type { ProgramIndex } from "../program_index.ts";
@@ -198,6 +199,145 @@ export class Resolver implements ResolveHooks {
   }
 
   /**
+   * A condition's values for the mounts: for a plain comparison the mount settles (`location === 'rhs'`, `a === 'x' ||
+   * b === 'y'`) every mount's answer, else the simple condition's as before. Anything the scan can't decide for every
+   * mount (an optional chain on a missing object, state, a call) keeps the old reading, so a branch is only said to be
+   * untaken at a mount when that is certain.
+   */
+  private mountCondition(
+    c: ts.Expression,
+    depth: number,
+    seen: Set<ts.Node>,
+    env: Env | null,
+    comparedOnly = false,
+  ): { vals: Value[]; negate: boolean } | null {
+    if (this.isPlainComparison(c) && this.mountDetermined(c, env)) {
+      const compared = this.condition(c, depth, seen, env, true);
+      if (compared?.vals.length && compared.vals.every((value) => value.k === "lit")) {
+        return compared;
+      }
+    }
+    return comparedOnly ? null : this.condition(c, depth, seen, env);
+  }
+
+  /** `a === 'x'`, `a !== 1`, joined by `&&` / `||` or negated: a comparison against a literal, with no optional chain. */
+  private isPlainComparison(c: ts.Expression): boolean {
+    const e = strip(peelNot(c).expr);
+    if (!typescript.isBinaryExpression(e)) {
+      return false;
+    }
+    const op = e.operatorToken.kind;
+    if (op === typescript.SyntaxKind.AmpersandAmpersandToken || op === typescript.SyntaxKind.BarBarToken) {
+      return this.isPlainComparison(e.left) && this.isPlainComparison(e.right);
+    }
+    if (
+      op !== typescript.SyntaxKind.EqualsEqualsEqualsToken &&
+      op !== typescript.SyntaxKind.ExclamationEqualsEqualsToken
+    ) {
+      return false;
+    }
+    const chained = (n: ts.Node): boolean =>
+      (typescript.isPropertyAccessExpression(n) ||
+        typescript.isElementAccessExpression(n) ||
+        typescript.isCallExpression(n)) &&
+      (Boolean(n.questionDotToken) || chained(n.expression));
+    const literal = (n: ts.Expression) => {
+      const x = strip(n);
+      return (
+        typescript.isStringLiteralLike(x) ||
+        typescript.isNumericLiteral(x) ||
+        x.kind === typescript.SyntaxKind.TrueKeyword ||
+        x.kind === typescript.SyntaxKind.FalseKeyword
+      );
+    };
+    return !chained(strip(e.left)) && !chained(strip(e.right)) && (literal(e.left) || literal(e.right));
+  }
+
+  /**
+   * Whether an expression's value is settled by the mount alone: literals, constants, enum members, props, and a helper's
+   * arguments (themselves settled the same way). State, refs, hook results, `let`s and calls are not, so a condition
+   * built from one of them can't be used to say a branch is never taken at a mount: validation may set the state later.
+   */
+  private mountDetermined(e: ts.Node, env: Env | null, seen: Set<ts.Node> = new Set(), depth = 0): boolean {
+    if (depth > 8) {
+      return false;
+    }
+    let settled = true;
+    const reference = (id: ts.Identifier): boolean => {
+      const symbol = this.ix.symbolAt(id);
+      const declaration = symbol?.valueDeclaration;
+      if (!symbol || !declaration) {
+        return id.text === "undefined";
+      }
+      if (typescript.isEnumDeclaration(declaration) || typescript.isEnumMember(declaration)) {
+        return true;
+      }
+      if (typescript.isParameter(declaration)) {
+        const bound = env?.get(symbol);
+        return bound ? this.mountDetermined(bound.expr, bound.env, seen, depth + 1) : Boolean(this.props.propsPath(id));
+      }
+      if (typescript.isBindingElement(declaration)) {
+        if (this.props.propsPath(id)) {
+          return true;
+        }
+        let owner: ts.Node = declaration;
+        while (!typescript.isVariableDeclaration(owner) && owner.parent) {
+          owner = owner.parent;
+        }
+        return typescript.isVariableDeclaration(owner) && this.constantSettled(owner, env, seen, depth);
+      }
+      if (typescript.isVariableDeclaration(declaration)) {
+        return this.constantSettled(declaration, env, seen, depth);
+      }
+      if (typescript.isImportSpecifier(declaration) || typescript.isImportClause(declaration)) {
+        const target = this.ix.resolveAlias(symbol)?.valueDeclaration;
+        return Boolean(
+          target &&
+          (typescript.isEnumDeclaration(target) ||
+            (typescript.isVariableDeclaration(target) && this.constantSettled(target, null, seen, depth))),
+        );
+      }
+      return false;
+    };
+    const visit = (n: ts.Node): void => {
+      if (!settled) {
+        return;
+      }
+      if (typescript.isPropertyAccessExpression(n) || typescript.isElementAccessExpression(n)) {
+        if (this.props.propsPath(n)) {
+          return;
+        }
+        visit(n.expression);
+        if (typescript.isElementAccessExpression(n)) {
+          visit(n.argumentExpression);
+        }
+        return;
+      }
+      if (typescript.isIdentifier(n)) {
+        settled = reference(n);
+        return;
+      }
+      if (n.kind === typescript.SyntaxKind.ThisKeyword || typescript.isCallExpression(n) || isFunctionLike(n)) {
+        settled = false;
+        return;
+      }
+      typescript.forEachChild(n, visit);
+    };
+    visit(e);
+    return settled;
+  }
+
+  /** A `const` whose initializer is settled by the mount, and not the result of a hook or any other call. */
+  private constantSettled(d: ts.VariableDeclaration, env: Env | null, seen: Set<ts.Node>, depth: number): boolean {
+    return (
+      Boolean(d.parent.flags & typescript.NodeFlags.Const) &&
+      Boolean(d.initializer) &&
+      !seen.has(d) &&
+      this.mountDetermined(d.initializer!, env, new Set([...seen, d]), depth + 1)
+    );
+  }
+
+  /**
    * The arms of a conditional with the conditions they were taken under. `read` reads one arm: the arm's value for
    * `resolve`, a member of it for `descend`, so a path through `cond ? undefined : {id}` keeps its arm identity.
    */
@@ -208,7 +348,9 @@ export class Resolver implements ResolveHooks {
     env: Env | null,
     read: (arm: ts.Expression) => Value[],
   ): Value[] {
-    const cond = this.condition(x.condition, depth, seen, env);
+    // comparisons (`location === 'rhs' ? … : …`) are evaluated per mount when the mount settles them (props, constants), not
+    // when state could change them later
+    const cond = this.mountCondition(x.condition, depth, seen, env);
     const arm = this.arms.armKey(x.condition);
     const t = withArm(
       this.narrowing(x.condition, true, () => read(x.whenTrue)),
@@ -223,8 +365,8 @@ export class Resolver implements ResolveHooks {
     const test = strip(x.condition);
     if (!cond && typescript.isBinaryExpression(test)) {
       // `a && b ? t : f`: t can't be taken where `a` or `b` is false; `a || b ? t : f`: f can't be taken where either is true
-      const left = this.condition(test.left, depth, seen, env);
-      const right = this.condition(test.right, depth, seen, env);
+      const left = this.mountCondition(test.left, depth, seen, env);
+      const right = this.mountCondition(test.right, depth, seen, env);
       const sides = [left, right].filter((c): c is NonNullable<typeof left> => Boolean(c));
       if (sides.length && test.operatorToken.kind === typescript.SyntaxKind.AmpersandAmpersandToken) {
         // f is taken where either side can be false
@@ -648,6 +790,12 @@ export class Resolver implements ResolveHooks {
         return r;
       }
     }
+    if (typescript.isElementAccessExpression(x)) {
+      const member = this.tableLookup(x, depth, seen, env);
+      if (member) {
+        return member;
+      }
+    }
     if (typescript.isPropertyAccessExpression(x) || typescript.isElementAccessExpression(x)) {
       const writes = seen.has(x) ? [] : this.importedWrites.alternatives(x);
       if (writes.length) {
@@ -863,7 +1011,8 @@ export class Resolver implements ResolveHooks {
       });
       const rets = returnsOf(fn);
       if (rets.length && rets.length <= MAX_HELPER_RETURNS) {
-        return rets.flatMap((r) => this.resolve(r, depth + 1, new Set([...seen, fn]), benv));
+        const inside = new Set([...seen, fn]);
+        return rets.flatMap((r) => this.guardedReturn(r, fn, depth, inside, benv));
       }
     }
     return [
@@ -871,6 +1020,159 @@ export class Resolver implements ResolveHooks {
         ? { k: "computed", at: this.ix.where(x), truthy: true }
         : { k: "computed", at: this.ix.where(x) },
     ];
+  }
+
+  /**
+   * `TABLE[key]` where TABLE is a constant object literal that nothing writes to and `key` is read, per mount, as known
+   * strings: the member each mount's key names. Null (the read stays as before) when the key is not known or names a
+   * member the table lacks.
+   */
+  private tableLookup(
+    x: ts.ElementAccessExpression,
+    depth: number,
+    seen: Set<ts.Node>,
+    env: Env | null,
+  ): Value[] | null {
+    const table = strip(x.expression);
+    if (!typescript.isIdentifier(table)) {
+      return null;
+    }
+    const symbol = this.ix.symbolAt(table);
+    const declaration = symbol?.valueDeclaration;
+    if (
+      !symbol ||
+      !declaration ||
+      !typescript.isVariableDeclaration(declaration) ||
+      !declaration.initializer ||
+      !(declaration.parent.flags & typescript.NodeFlags.Const) ||
+      seen.has(declaration) ||
+      isWritten(this.ix, symbol)
+    ) {
+      return null;
+    }
+    const literal = strip(declaration.initializer);
+    if (!typescript.isObjectLiteralExpression(literal)) {
+      return null;
+    }
+    if (!this.mountDetermined(x.argumentExpression, env)) {
+      return null;
+    }
+    const resolved = this.resolve(x.argumentExpression, depth + 1, seen, env);
+    const keys = resolved.filter((key): key is Value & { k: "lit" } => key.k === "lit");
+    if (!keys.length || keys.length !== resolved.length) {
+      return null;
+    }
+    const out: Value[] = [];
+    for (const key of keys) {
+      const members = this.descend(literal, [key.s], depth + 1, new Set([...seen, declaration]));
+      if (!members.length || members.some((member) => member.k === "absent")) {
+        return null;
+      }
+      out.push(...perInstance(members, { vals: [key] }));
+    }
+    return out;
+  }
+
+  /**
+   * A helper's returned value under the conditions it is returned under for this call's arguments: an if / else if /
+   * else arm, an early return (`if (l === 'a') return x;` leaves what follows for the other cases), a switch case.
+   * Each value then belongs to the mounts where its conditions hold, as an assignment's value does.
+   */
+  private guardedReturn(r: ts.Expression, fn: FunctionLike, depth: number, seen: Set<ts.Node>, env: Env): Value[] {
+    let vals = this.resolve(r, depth + 1, seen, env);
+    const guards = guardsAround(r, {
+      stop: (parent) => parent === fn,
+      orElse: true,
+      earlyExits: { test: (statement) => exits(statement.thenStatement), functionBodyOnly: true },
+    });
+    for (const guard of guards) {
+      const arm = this.arms.armKey(guard.expr) ?? { key: `guard:${this.ix.where(guard.expr)}`, negate: false };
+      // only a plain comparison on the mount's own values says a return is not taken at a mount: an early exit on
+      // `!decisions` or a counter says nothing sure about any mount
+      const condition = this.mountCondition(guard.expr, depth + 1, seen, env, true);
+      vals = withArm(vals, arm, guard.when);
+      if (condition) {
+        vals = distribute(vals, condition, guard.when);
+      }
+    }
+    for (let parent = r.parent; parent && parent !== fn; parent = parent.parent) {
+      if (typescript.isCaseOrDefaultClause(parent) && typescript.isSwitchStatement(parent.parent.parent)) {
+        const sw = parent.parent.parent;
+        const taken = this.caseCondition(sw, parent, depth, seen, env);
+        const arm = { key: `case:${this.ix.where(parent)}`, negate: false };
+        const isDefault = typescript.isDefaultClause(parent);
+        vals = withArm(vals, arm, !isDefault);
+        if (taken) {
+          vals = distribute(vals, taken, !isDefault);
+        }
+      }
+    }
+    return vals;
+  }
+
+  /**
+   * Whether a switch case is the one taken, per value of the switch's expression: true where it equals one of the labels
+   * that share the case's body (`case 'a': case 'b': return x`), or, for `default`, where it equals any label at all.
+   * Null when a value can't be compared.
+   */
+  private caseCondition(
+    sw: ts.SwitchStatement,
+    clause: ts.CaseOrDefaultClause,
+    depth: number,
+    seen: Set<ts.Node>,
+    env: Env | null,
+  ): { vals: Value[]; negate: boolean } | null {
+    const clauses = sw.caseBlock.clauses;
+    let first = clauses.indexOf(clause);
+    while (first > 0 && !clauses[first - 1].statements.length) {
+      first--;
+    }
+    const labelsOf = (list: readonly ts.CaseOrDefaultClause[]) =>
+      list.flatMap((c) => (typescript.isCaseClause(c) ? [c.expression] : []));
+    const named = typescript.isDefaultClause(clause)
+      ? labelsOf(clauses)
+      : labelsOf(clauses.slice(first, clauses.indexOf(clause) + 1));
+    const primitive = (expression: ts.Expression) => {
+      const type = this.checker.getTypeAtLocation(expression);
+      const parts = type.isUnion() ? type.types : [type];
+      return [
+        typescript.TypeFlags.StringLike,
+        typescript.TypeFlags.NumberLike,
+        typescript.TypeFlags.BooleanLike,
+        typescript.TypeFlags.BigIntLike,
+      ].some((flag) => parts.every((part) => Boolean(part.flags & flag)));
+    };
+    if (
+      !named.length ||
+      !primitive(sw.expression) ||
+      !named.every(primitive) ||
+      !this.mountDetermined(sw.expression, env)
+    ) {
+      return null;
+    }
+    const left = distinctValues(this.resolve(sw.expression, depth + 1, seen, env));
+    if (!left.length || !left.every((value) => value.k === "lit")) {
+      return null;
+    }
+    const labels = named.flatMap((label) => this.resolve(label, depth + 1, seen, env));
+    const vals: Value[] = [];
+    for (const a of left) {
+      const answers = labels.map((b): boolean | null => {
+        if (a.via && b.via && !prefixCompatible(a.via, b.via)) {
+          return false;
+        }
+        return b.k === "lit" ? (a.primitive ?? "string") === (b.primitive ?? "string") && a.s === b.s : null;
+      });
+      const answer = answers.includes(true) ? true : answers.every((value) => value === false) ? false : null;
+      vals.push({
+        ...(answer === null
+          ? this.unres("runtime-condition", sw.expression)
+          : lit(String(answer), undefined, "boolean")),
+        ...(a.via ? { via: a.via } : {}),
+        ...(a.arms ? { arms: a.arms } : {}),
+      });
+    }
+    return { vals: distinctValues(vals), negate: false };
   }
 
   private readonly conditionMemo = new Map<string, { vals: Value[]; negate: boolean } | null>();
