@@ -53,6 +53,17 @@ import type { ProgramIndex } from "../program_index.ts";
 import { typescript } from "../typescript.ts";
 import { usageNode } from "../usage.ts";
 
+/** `undefined`, `null` or `false`: a value that has no members to read. */
+function noMembers(expression: ts.Expression): boolean {
+  const x = strip(expression);
+  return (
+    x.kind === typescript.SyntaxKind.UndefinedKeyword ||
+    x.kind === typescript.SyntaxKind.NullKeyword ||
+    x.kind === typescript.SyntaxKind.FalseKeyword ||
+    (typescript.isIdentifier(x) && x.text === "undefined")
+  );
+}
+
 type SpreadFieldValue = Value & { missingField?: true };
 
 /**
@@ -186,6 +197,55 @@ export class Resolver implements ResolveHooks {
     }
   }
 
+  /**
+   * The arms of a conditional with the conditions they were taken under. `read` reads one arm: the arm's value for
+   * `resolve`, a member of it for `descend`, so a path through `cond ? undefined : {id}` keeps its arm identity.
+   */
+  private conditional(
+    x: ts.ConditionalExpression,
+    depth: number,
+    seen: Set<ts.Node>,
+    env: Env | null,
+    read: (arm: ts.Expression) => Value[],
+  ): Value[] {
+    const cond = this.condition(x.condition, depth, seen, env);
+    const arm = this.arms.armKey(x.condition);
+    const t = withArm(
+      this.narrowing(x.condition, true, () => read(x.whenTrue)),
+      arm,
+      true,
+    );
+    const f = withArm(
+      this.narrowing(x.condition, false, () => read(x.whenFalse)),
+      arm,
+      false,
+    );
+    const test = strip(x.condition);
+    if (!cond && typescript.isBinaryExpression(test)) {
+      // `a && b ? t : f`: t can't be taken where `a` or `b` is false; `a || b ? t : f`: f can't be taken where either is true
+      const left = this.condition(test.left, depth, seen, env);
+      const right = this.condition(test.right, depth, seen, env);
+      const sides = [left, right].filter((c): c is NonNullable<typeof left> => Boolean(c));
+      if (sides.length && test.operatorToken.kind === typescript.SyntaxKind.AmpersandAmpersandToken) {
+        // f is taken where either side can be false
+        const fs =
+          left && right ? union(distribute(f, left, false), distribute(f, right, false)) : perInstance(f, sides[0]);
+        return [...sides.reduce((vs, c) => distribute(vs, c, true), t), ...fs];
+      }
+      if (sides.length && test.operatorToken.kind === typescript.SyntaxKind.BarBarToken) {
+        const ts2 =
+          left && right ? union(distribute(t, left, true), distribute(t, right, true)) : perInstance(t, sides[0]);
+        return [...ts2, ...sides.reduce((vs, c) => distribute(vs, c, false), f)];
+      }
+    }
+    if (!cond) {
+      return [...t, ...f];
+    }
+
+    // per instance, an arm whose condition is known to be false there can't be taken
+    return [...distribute(t, cond, true), ...distribute(f, cond, false)];
+  }
+
   /** Resolve a field path through object spreads, local bindings and helper arguments. */
   descend(expr: ts.Expression | undefined, rest: string[], depth: number, seen: Set<ts.Node>): Value[] {
     const x = strip(expr) as ts.Expression;
@@ -197,6 +257,50 @@ export class Resolver implements ResolveHooks {
     }
     if (!rest.length) {
       return this.resolve(x, depth + 1, seen);
+    }
+
+    // `undefined`, `null` and `false` have no members: read on its own the value is absent instead of unknown data, and as
+    // one arm of a conditional it is "nothing to read here" (`ok ? {field} : null` followed by `.filter(Boolean)`)
+    if (noMembers(x)) {
+      return [{ k: "absent", at: this.ix.where(x) }];
+    }
+    if (typescript.isConditionalExpression(x)) {
+      if (noMembers(x.whenTrue) && noMembers(x.whenFalse)) {
+        return [{ k: "absent", at: this.ix.where(x) }];
+      }
+      return this.conditional(x, depth, seen, null, (arm) =>
+        noMembers(arm) ? [] : this.descend(arm, rest, depth + 1, seen),
+      );
+    }
+    if (typescript.isBinaryExpression(x)) {
+      const op = x.operatorToken.kind;
+      if (op === typescript.SyntaxKind.AmpersandAmpersandToken) {
+        // `a && {…}`: the member is read only where `a` holds; where it doesn't, `a` has no member to read
+        const cond = this.condition(x.left, depth, seen, null);
+        const right = this.narrowing(x.left, true, () => this.descend(x.right, rest, depth + 1, seen));
+        return cond ? distribute(right, cond, true) : right;
+      }
+      if (op === typescript.SyntaxKind.BarBarToken || op === typescript.SyntaxKind.QuestionQuestionToken) {
+        // `a || b` / `a ?? b`: the member comes from `a` where it is set, and from `b` only where `a` is not
+        const left = this.descend(x.left, rest, depth + 1, seen);
+        const right = this.descend(x.right, rest, depth + 1, seen);
+        const whole = this.resolve(x.left, depth + 1, seen);
+        const taken =
+          op === typescript.SyntaxKind.BarBarToken
+            ? { vals: whole, negate: false }
+            : {
+                vals: whole.map((value): Value =>
+                  value.k === "absent" || value.k === "lit" || value.k === "pat"
+                    ? { ...lit(String(value.k === "absent"), value.via, "boolean"), arms: value.arms }
+                    : value,
+                ),
+                negate: false,
+              };
+        return [
+          ...left.filter((value) => value.k !== "absent"),
+          ...distribute(right, taken, op === typescript.SyntaxKind.QuestionQuestionToken),
+        ];
+      }
     }
     if (typescript.isObjectLiteralExpression(x)) {
       for (let i = x.properties.length - 1; i >= 0; i--) {
@@ -465,42 +569,7 @@ export class Resolver implements ResolveHooks {
       }
     }
     if (typescript.isConditionalExpression(x)) {
-      const cond = this.condition(x.condition, depth, seen, env);
-      const arm = this.arms.armKey(x.condition);
-      const t = withArm(
-        this.narrowing(x.condition, true, () => this.resolve(x.whenTrue, depth + 1, seen, env)),
-        arm,
-        true,
-      );
-      const f = withArm(
-        this.narrowing(x.condition, false, () => this.resolve(x.whenFalse, depth + 1, seen, env)),
-        arm,
-        false,
-      );
-      const test = strip(x.condition);
-      if (!cond && typescript.isBinaryExpression(test)) {
-        // `a && b ? t : f`: t can't be taken where `a` or `b` is false; `a || b ? t : f`: f can't be taken where either is true
-        const left = this.condition(test.left, depth, seen, env);
-        const right = this.condition(test.right, depth, seen, env);
-        const sides = [left, right].filter((c): c is NonNullable<typeof left> => Boolean(c));
-        if (sides.length && test.operatorToken.kind === typescript.SyntaxKind.AmpersandAmpersandToken) {
-          // f is taken where either side can be false
-          const fs =
-            left && right ? union(distribute(f, left, false), distribute(f, right, false)) : perInstance(f, sides[0]);
-          return [...sides.reduce((vs, c) => distribute(vs, c, true), t), ...fs];
-        }
-        if (sides.length && test.operatorToken.kind === typescript.SyntaxKind.BarBarToken) {
-          const ts2 =
-            left && right ? union(distribute(t, left, true), distribute(t, right, true)) : perInstance(t, sides[0]);
-          return [...ts2, ...sides.reduce((vs, c) => distribute(vs, c, false), f)];
-        }
-      }
-      if (!cond) {
-        return [...t, ...f];
-      }
-
-      // per instance, an arm whose condition is known to be false there can't be taken
-      return [...distribute(t, cond, true), ...distribute(f, cond, false)];
+      return this.conditional(x, depth, seen, env, (arm) => this.resolve(arm, depth + 1, seen, env));
     }
 
     const pp = this.props.propsPath(x);
