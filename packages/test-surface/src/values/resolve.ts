@@ -250,7 +250,35 @@ export class Resolver implements ResolveHooks {
         x.kind === typescript.SyntaxKind.FalseKeyword
       );
     };
-    return !chained(strip(e.left)) && !chained(strip(e.right)) && (literal(e.left) || literal(e.right));
+    const fixed = (n: ts.Expression) => literal(n) || this.constantMember(n);
+    return !chained(strip(e.left)) && !chained(strip(e.right)) && (fixed(e.left) || fixed(e.right));
+  }
+
+  /** `Locations.CENTER`: a member of an enum, or of a constant object literal (maybe `as const`, maybe imported) nothing writes to. */
+  private constantMember(n: ts.Expression): boolean {
+    const x = strip(n);
+    if (!typescript.isPropertyAccessExpression(x) || x.questionDotToken) {
+      return false;
+    }
+    const root = strip(x.expression);
+    if (!typescript.isIdentifier(root)) {
+      return false;
+    }
+    const symbol = this.ix.resolveAlias(this.ix.symbolAt(root));
+    const declaration = symbol?.valueDeclaration;
+    if (!symbol || !declaration) {
+      return false;
+    }
+    if (typescript.isEnumDeclaration(declaration)) {
+      return true;
+    }
+    return (
+      typescript.isVariableDeclaration(declaration) &&
+      Boolean(declaration.parent.flags & typescript.NodeFlags.Const) &&
+      Boolean(declaration.initializer) &&
+      typescript.isObjectLiteralExpression(strip(declaration.initializer!)) &&
+      !isWritten(this.ix, symbol)
+    );
   }
 
   /**
@@ -264,7 +292,16 @@ export class Resolver implements ResolveHooks {
     }
     let settled = true;
     const reference = (id: ts.Identifier): boolean => {
-      const symbol = this.ix.symbolAt(id);
+      let symbol = this.ix.symbolAt(id);
+      if (symbol && symbol.flags & typescript.SymbolFlags.Alias) {
+        symbol = this.ix.resolveAlias(symbol);
+        const target = symbol?.valueDeclaration;
+        return Boolean(
+          target &&
+          (typescript.isEnumDeclaration(target) ||
+            (typescript.isVariableDeclaration(target) && this.constantSettled(target, null, seen, depth))),
+        );
+      }
       const declaration = symbol?.valueDeclaration;
       if (!symbol || !declaration) {
         return id.text === "undefined";
@@ -300,7 +337,7 @@ export class Resolver implements ResolveHooks {
       return false;
     };
     const visit = (n: ts.Node): void => {
-      if (!settled) {
+      if (!settled || typescript.isTypeNode(n)) {
         return;
       }
       if (typescript.isPropertyAccessExpression(n) || typescript.isElementAccessExpression(n)) {
@@ -311,6 +348,11 @@ export class Resolver implements ResolveHooks {
         if (typescript.isElementAccessExpression(n)) {
           visit(n.argumentExpression);
         }
+        return;
+      }
+      if (typescript.isPropertyAssignment(n)) {
+        // `{CENTER: 'CENTER'}`: the name is a label, only the value is read
+        visit(n.initializer);
         return;
       }
       if (typescript.isIdentifier(n)) {
@@ -474,6 +516,13 @@ export class Resolver implements ResolveHooks {
       }
     }
     if (typescript.isPropertyAccessExpression(x)) {
+      const member = this.ix.symbolAt(x.name)?.valueDeclaration;
+      if (member && typescript.isEnumMember(member)) {
+        const constant = this.checker.getConstantValue(member);
+        if (constant !== undefined) {
+          return [lit(String(constant), undefined, typeof constant === "number" ? "number" : undefined)];
+        }
+      }
       const cc = this.sourceTrace.constantChain(x);
       if (cc && cc.init) {
         return this.descend(cc.init, [...cc.rest, ...rest], depth + 1, seen);
