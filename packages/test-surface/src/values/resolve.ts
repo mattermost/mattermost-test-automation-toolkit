@@ -366,6 +366,42 @@ export class Resolver implements ResolveHooks {
         }
       }
     }
+
+    // a member of one of this component's own props (`menuButton={given}`, read as `menuButton.testId`): the prop is
+    // followed to what each mount of this component gives it, as a prop read on its own is
+    const own = this.props.propsPath(x);
+    if (own?.comp) {
+      const again = this.reentryMarker(own.comp);
+      if (seen.has(own.comp) && seen.has(again)) {
+        return [{ ...this.keys.gapFor(x), recursive: true } as Value];
+      }
+      const vals = this.props
+        .resolveProps(
+          own.comp,
+          [...own.path, ...rest],
+          depth + 1,
+          new Set([...seen, seen.has(own.comp) ? again : own.comp]),
+        )
+        .map((value): Value => {
+          const unread =
+            (value.k === "unres" && (value.why === "component-has-no-static-usage" || value.why === "from-connect")) ||
+            (value.k === "pat" && value.parts.length === 1 && typeof value.parts[0] !== "string");
+
+          // data a mount gave that the scan can't read is typed by what is read here, as it was before the prop was followed
+          return unread
+            ? {
+                ...dataGap(this.keyDeps, x, rest),
+                ...(value.via ? { via: value.via } : {}),
+                ...(value.arms ? { arms: value.arms } : {}),
+              }
+            : value;
+        });
+
+      // a mount whose object has no such member can't be the one that renders an id read from it (a switch on the
+      // object's `type` sends only the matching mounts here)
+      const present = vals.filter((value) => value.k !== "absent");
+      return present.length ? present : vals;
+    }
     return [dataGap(this.keyDeps, x, rest)];
   }
 
