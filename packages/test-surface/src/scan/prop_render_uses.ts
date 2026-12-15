@@ -5,6 +5,8 @@ import type ts from "typescript";
 
 import { attrValue, enclosingFunctionLike, isJsxTag, strip } from "../ast.ts";
 import type { ProgramIndex } from "../program_index.ts";
+import { isFunctionLike } from "../ast.ts";
+import { isForwardingFactory } from "../dynamic_usages.ts";
 import { typescript } from "../typescript.ts";
 import { isCallUsage } from "../usage.ts";
 import type { Resolver } from "../values/index.ts";
@@ -98,6 +100,17 @@ export class PropRenderUses {
     }
     const root = typescript.isPropertyAccessExpression(callee) ? callee.expression : callee;
     const symbol = this.ix.checker.getSymbolAtLocation(root);
+
+    // a project-local wrapper that only forwards its props (master's `injectIntl`) is as safe as the library's
+    const target = symbol && this.ix.resolveAlias(symbol);
+
+    // overloads are bodiless declarations before the implementation: the one with a body is the wrapper
+    const wrapper =
+      target?.declarations?.find((d) => isFunctionLike(d) && Boolean(d.body)) ??
+      (target ? this.ix.resolveSymbolToNode(target) : undefined);
+    if (wrapper && !this.ix.isLibraryNode(wrapper) && isForwardingFactory(this.ix, wrapper)) {
+      return true;
+    }
     for (const declaration of symbol?.declarations ?? []) {
       let parent: ts.Node | undefined = declaration;
       while (parent && !typescript.isImportDeclaration(parent)) {
