@@ -418,6 +418,12 @@ by lane and PR so the PR budget carries across commits:
 paths are already repository-relative). A run that uploads one report per OS
 passes `report-name` (a prefix such as `e2e-on-windows-2022`).
 
+`report-url` is the report the lane's status already links, such as its TSIO report.
+By default the lane status triage writes moves its link to the run's page, whose
+summary explains each failure. With `report-url` set, the lane status keeps that
+report as its link and triage changes only its text. The triage check always links
+to the run's page.
+
 `use-staging` (default `"false"`) reads the run from the staging TSIO deployment
 (`https://staging-test-io.test.mattermost.com`) instead of production, as TSIO's
 own actions do: `"true"` selects staging, and any other value means production.

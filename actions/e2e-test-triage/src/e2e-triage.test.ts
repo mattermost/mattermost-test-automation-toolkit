@@ -2833,6 +2833,31 @@ test("report-only writes triage's line on the E2E check but keeps the state the 
   assert.equal((await run("failure")).some((s) => s.context.endsWith("/triage")), false);
 });
 
+// The caller can pass the report the lane already links (REPORT_URL), so a verdict changes the lane's text, not its link.
+test("REPORT_URL keeps the lane's report link on the status triage writes, in either mode", async () => {
+  const REPORT = "https://test-io.test.mattermost.com/reports/o/r/pr-5/abc/playwright?gh_run_id=12";
+  const RUN = "https://github.com/o/r/actions/runs/12?status_run_id=12&status_run_attempt=1";
+  const run = async (mode: string, reportUrl: string | undefined): Promise<StatusBody[]> => {
+    const posted: StatusBody[] = [];
+    const routes: Route[] = [
+      ...judgedRoutes({ statuses: posted }),
+      ["/commits/abc/statuses", () => Response.json([{ context: "e2e-test/playwright", state: "failure", description: "98.5% passed (1303/1323)", target_url: `${REPORT}&status_run_id=12&status_run_attempt=1` }])],
+    ];
+    await triage({ env: { ...env, MODE: mode, ...(reportUrl === undefined ? {} : { REPORT_URL: reportUrl }) }, fetchImpl: fakeFetch(routes), log: () => {} });
+    return posted.filter((s) => s.context === "e2e-test/playwright");
+  };
+  for (const mode of ["report-only", "enforce"]) {
+    // The report stays the link, with the run that owns the status marked on it, and the text is still triage's.
+    const kept = await run(mode, REPORT);
+    assert.equal(kept.length, 1, mode);
+    assert.equal(kept[0].target_url, `${REPORT}&status_run_id=12&status_run_attempt=1`, mode);
+    assert.notEqual(kept[0].description, "98.5% passed (1303/1323)", mode);
+    // Without it, or blank, the link moves to this run as before.
+    assert.equal((await run(mode, undefined))[0].target_url, RUN, mode);
+    assert.equal((await run(mode, "  "))[0].target_url, RUN, mode);
+  }
+});
+
 // mattermost#38937 turned ChannelAttributes on by default and broke these specs on master.
 const brokenOnMaster = (): Observation[] => [
   obs({ commit_sha: "bad2", status: "failed", created_at: "2026-09-12T00:00:00Z" }),

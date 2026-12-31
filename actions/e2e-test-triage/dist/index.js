@@ -5071,6 +5071,9 @@ async function triage(options) {
     throw e;
   }
 }
+function laneStatusURL(env, runURL) {
+  return String(env.REPORT_URL ?? "").trim() || runURL;
+}
 async function noteNoResults({ env, fetchImpl = fetch, log = console.error, retryWait }, id) {
   const context = env.STATUS_CONTEXT;
   if (!context || !env.GITHUB_TOKEN) return;
@@ -5079,7 +5082,7 @@ async function noteNoResults({ env, fetchImpl = fetch, log = console.error, retr
     const own = (await readStatuses(api, id)).find((r) => r.context === context);
     if (!own || own.state === "pending") return;
     const runURL = `https://github.com/${id.repository}/actions/runs/${id.gh_run_id}`;
-    await statusPublisher({ api, id, context, env, log }).write({ state: own.state, description: "(not triaged: no results)", target_url: runURL }, "triage");
+    await statusPublisher({ api, id, context, env, log }).write({ state: own.state, description: "(not triaged: no results)", target_url: laneStatusURL(env, runURL) }, "triage");
   } catch (e) {
     log(`not-triaged note not written on ${context}: ${String(e).slice(0, 200)}`);
   }
@@ -5463,13 +5466,13 @@ ai_output_tokens=${spend.output_tokens}
         state: result.verdict === "SUCCESS" ? "success" : "failure",
         context,
         description,
-        target_url: runURL
+        target_url: laneStatusURL(env, runURL)
       }, "triage");
     }
     if (!enforce && context && decides) {
       try {
         const current = (await readStatuses(api, id)).find((r) => r.context === context);
-        if (current && current.state !== "pending") await publisher.write({ state: current.state, description, target_url: runURL }, "triage");
+        if (current && current.state !== "pending") await publisher.write({ state: current.state, description, target_url: laneStatusURL(env, runURL) }, "triage");
         else log(`${context} has no final state yet; its text is left as it is`);
       } catch (e) {
         log(`triage's line not written on ${context}: ${String(e).slice(0, 200)}`);
@@ -5493,7 +5496,7 @@ aggregate-published=${aggregatePublished}
   } catch (e) {
     if (announce && lanes.length && context) {
       try {
-        await publisher.write({ state: "failure", context, description: `(not triaged: triage could not finish) ${passLine(run2.counts)}`, target_url: runURL }, "triage");
+        await publisher.write({ state: "failure", context, description: `(not triaged: triage could not finish) ${passLine(run2.counts)}`, target_url: laneStatusURL(env, runURL) }, "triage");
       } catch {
       }
       const aggregatePublished = await settleLaneSummary();
