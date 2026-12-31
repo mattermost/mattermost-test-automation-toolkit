@@ -106,6 +106,10 @@ inputs:
     description: Informational check, pending while triage runs and then the verdict (enforce mode only). Defaults to "<status-context>/triage"; "off" turns it off
     required: false
     default: ""
+  report-url:
+    description: The report the lane's status already links (the test report). When set, the lane status triage writes keeps this link and changes only its text; empty moves the link to this run's page. The triage check keeps the run's page either way
+    required: false
+    default: ""
   triage-lanes:
     description: Comma-separated required contexts of every lane in the run. When set, the triage check is one for the whole PR (give all lanes the same triage-status-context), summarising every lane
     required: false
@@ -229,6 +233,7 @@ runs:
         HISTORY_REPORT: ${{ inputs.history-report }}
         SUPPORT_PATHS: ${{ inputs.support-paths }}
         INFRA_CLEARS: ${{ inputs.infra-clears }}
+        REPORT_URL: ${{ inputs.report-url }}
         TRIAGE_CONTEXT: ${{ inputs.triage-status-context }}
         TRIAGE_LANES: ${{ inputs.triage-lanes }}
         AI_PRICES: ${{ inputs.ai-prices }}

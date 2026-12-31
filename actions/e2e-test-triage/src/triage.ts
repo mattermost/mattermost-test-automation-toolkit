@@ -161,6 +161,14 @@ export async function triage(options: TriageOptions): Promise<EvaluatedRun> {
 }
 
 /**
+ * The link of the lane's own status: the report the caller passes (REPORT_URL, a test report the lane already
+ * linked), else this run's page. Keeping the report link leaves triage free to change the status's text.
+ */
+function laneStatusURL(env: TriageOptions["env"], runURL: string): string {
+  return String(env.REPORT_URL ?? "").trim() || runURL;
+}
+
+/**
  * The lane's status when TSIO has no results: the note goes on the state it already has, so the lane stays as it
  * was, and only where this run owns the status (the publisher checks that). A failed note is logged, not raised.
  */
@@ -172,7 +180,7 @@ async function noteNoResults({ env, fetchImpl = fetch, log = console.error, retr
     const own = (await readStatuses(api, id)).find((r) => r.context === context);
     if (!own || own.state === "pending") return;
     const runURL = `https://github.com/${id.repository}/actions/runs/${id.gh_run_id}`;
-    await statusPublisher({ api, id, context, env, log }).write({ state: own.state, description: "(not triaged: no results)", target_url: runURL }, "triage");
+    await statusPublisher({ api, id, context, env, log }).write({ state: own.state, description: "(not triaged: no results)", target_url: laneStatusURL(env, runURL) }, "triage");
   } catch (e) {
     log(`not-triaged note not written on ${context}: ${String(e).slice(0, 200)}`);
   }
@@ -622,17 +630,17 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
         state: result.verdict === "SUCCESS" ? "success" : "failure",
         context,
         description,
-        target_url: runURL,
+        target_url: laneStatusURL(env, runURL),
       }, "triage");
     }
     // Report only: triage's line goes on the E2E check, but the check keeps the state it
     // has now. Red stays red, and a check a waiver label turned green stays green. Its link
-    // moves to this run, whose summary explains each failure.
+    // moves to this run, whose summary explains each failure, unless the caller passed the report to keep.
     if (!enforce && context && decides) {
       try {
         const current = (await readStatuses(api, id)).find((r) => r.context === context);
         // The publisher also refuses a check another run or attempt owns.
-        if (current && current.state !== "pending") await publisher.write({ state: current.state, description, target_url: runURL }, "triage");
+        if (current && current.state !== "pending") await publisher.write({ state: current.state, description, target_url: laneStatusURL(env, runURL) }, "triage");
         else log(`${context} has no final state yet; its text is left as it is`);
       } catch (e) {
         log(`triage's line not written on ${context}: ${String(e).slice(0, 200)}`);
@@ -658,7 +666,7 @@ async function decideRun({ env, fetchImpl = fetch, log = console.error, now = ne
     if (announce && lanes.length && context) {
       // Mark the lane as having no verdict, so the PR-wide check stops waiting for it.
       try {
-        await publisher.write({ state: "failure", context, description: `(not triaged: triage could not finish) ${passLine(run.counts)}`, target_url: runURL }, "triage");
+        await publisher.write({ state: "failure", context, description: `(not triaged: triage could not finish) ${passLine(run.counts)}`, target_url: laneStatusURL(env, runURL) }, "triage");
       } catch {
         // The lane's own failure is what the PR shows; a write that fails here changes nothing.
       }
